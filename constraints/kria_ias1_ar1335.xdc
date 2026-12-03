@@ -12,6 +12,11 @@ set_property SLEW SLOW [get_ports {IIC_CAM_scl_io}]           ;# Net name HDA00_
 set_property DRIVE 4   [get_ports {IIC_CAM_sda_io}]           ;# Net name HDA01
 set_property DRIVE 4   [get_ports {IIC_CAM_scl_io}]           ;# Net name HDA00_CC
 
+# Camera I2C is asynchronous (100 kHz open drain). The pads are shared by AXI IIC
+# (pl_clk0) and the isp_ae exposure writer (300 MHz), which sample them through
+# synchronizers: do not time the paths through the bidirectional pads.
+set_false_path -through [get_ports {IIC_CAM_scl_io IIC_CAM_sda_io}]
+
 set_property -dict {PACKAGE_PIN K13 IOSTANDARD LVCMOS33} [get_ports "IAS1_RST[0]"]
 
 # IAS1 MIPI CSI

@@ -1,21 +1,31 @@
 
 #
-# To create Vivado project run create_project.tcl in Vivado "Tcl Console"
+# To create Vivado 2025.2 project run create_project.tcl in Vivado "Tcl Console"
 #
 # source D:/Projects/_github/Xilinx-Kria-CAM/scripts/create_project.tcl
 #
+# To create and build (bitstream + bd_wrapper.xsa) see scripts/build_project.tcl
+#
 
 ########################### Project Configuration ##############################
+# Each setting can be preset before sourcing this script (build_project.tcl does that).
 
 #set CAMERA RPI-IMX219
-set CAMERA IAS-AR1335
+if {![info exists CAMERA]} { set CAMERA IAS-AR1335 }
 #set CAMERA ISP-AR1335
 
 #set MODE FullHD
-set MODE 4K-UHD
+if {![info exists MODE]} { set MODE 4K-UHD }
 
-set JTAG2AXI 1
-set EMMC 1
+if {![info exists JTAG2AXI]} { set JTAG2AXI 1 }
+if {![info exists EMMC]} { set EMMC 1 }
+
+# Auto white balance + auto exposure (sources/isp) in the RAW10 Bayer path, IAS-AR1335 only
+if {![info exists AE_AWB]} { set AE_AWB 1 }
+
+# 10-bit demosaic + gamma LUT; the data is cut to 8 bits only after the gamma LUT, IAS-AR1335 only
+# (0 = cut RAW10 to RAW8 before the demosaic, as before)
+if {![info exists ISP_10BIT]} { set ISP_10BIT 1 }
 
 ######################## Project Global Variables ##############################
 set OS [lindex $tcl_platform(os) 0]
@@ -43,8 +53,8 @@ set Minor [lindex $NameFields end]
 puts stdout "Minor is $Minor"
 set ToolsVersion [version -short]
 
-if {[string compare [version -short] 2023.2] != 0} {
-    return -code error [format "Unsupported Vivado version. Try 2023.2"]
+if {[string compare [version -short] 2025.2] != 0} {
+    return -code error [format "Unsupported Vivado version. Try 2025.2"]
 }
 
 #### Project Local Variables - Don't touch ! ###################################
@@ -233,9 +243,9 @@ if {$BoardConnections != "0"} {
 set_param synth.maxThreads 8
 set_param general.maxThreads 12
 auto_detect_xpm -verbose
-set_param xicom.use_bitstream_version_check false
-set_param synth.elaboration.rodinMoreOptions "rt::set_parameter max_loop_limit 524288"
-set_param synth.elaboration.rodinMoreOptions "rt::set_parameter var_size_limit 4194304"
+catch {set_param xicom.use_bitstream_version_check false}
+catch {set_param synth.elaboration.rodinMoreOptions "rt::set_parameter max_loop_limit 524288"}
+catch {set_param synth.elaboration.rodinMoreOptions "rt::set_parameter var_size_limit 4194304"}
 
 create_bd_design "bd"
 
@@ -252,6 +262,9 @@ if {$::CAM_INTERFACE == "RPI"} {
     set_property used_in_synthesis false [get_files */kria_rpi_imx219.xdc]
     set_property used_in_implementation true [get_files */kria_rpi_imx219.xdc]
 } elseif {$::CAM_INTERFACE == "IAS"} {
+    if {$::AE_AWB == 1} {
+        add_files -norecurse [glob $srcRoot/sources/isp/*.v]
+    }
     add_files -fileset constrs_1 -norecurse $srcRoot/constraints/kria_ias1_ar1335.xdc
     set_property used_in_synthesis false [get_files */kria_ias1_ar1335.xdc]
     set_property used_in_implementation true [get_files */kria_ias1_ar1335.xdc]
@@ -313,9 +326,9 @@ if {$::JTAG2AXI == 1} {
 
 ##### VIDEO PROCESSING PIPELINE ################################################
 
-create_bd_cell -type ip -vlnv xilinx.com:ip:mipi_csi2_rx_subsystem:5.4 mipi_csi2_rx_subsyst_0
+create_bd_cell -type ip -vlnv xilinx.com:ip:mipi_csi2_rx_subsystem:6.0 mipi_csi2_rx_subsyst_0
 
-create_bd_cell -type ip -vlnv xilinx.com:ip:v_frmbuf_wr:2.5 v_frmbuf_wr_0
+create_bd_cell -type ip -vlnv xilinx.com:ip:v_frmbuf_wr:3.0 v_frmbuf_wr_0
 set_property -dict [list CONFIG.HAS_BGR8 {1} CONFIG.HAS_BGRX8 {1} CONFIG.HAS_RGBX8 {1} CONFIG.HAS_UYVY8 {1} \
     CONFIG.HAS_Y8 {1} CONFIG.HAS_YUV8 {1} CONFIG.HAS_YUVX8 {1} CONFIG.HAS_YUYV8 {1} \
     CONFIG.HAS_Y_UV8 {1} CONFIG.HAS_Y_UV8_420 {1} CONFIG.HAS_Y_U_V8 {1} CONFIG.HAS_Y_U_V8_420 {1}] [get_bd_cells v_frmbuf_wr_0]
@@ -482,8 +495,70 @@ make_bd_intf_pins_external  [get_bd_intf_pins iic2cam/IIC]
 set_property name IIC_CAM [get_bd_intf_ports IIC_0]
 #return -code 1
 
+##### AUTO WHITE BALANCE + AUTO EXPOSURE (IAS-AR1335) ##########################
+#
+# mipi_csi2_rx video_out (RAW10) -> isp_awb -> isp_ae -> axis_subset_conv0 -> v_demosaic
+#
+# Both blocks work on the 10-bit Bayer data (ISP_10BIT 0: cut to RAW8 right after them).
+# Control: AXI-Lite on vpss_interconnect (300 MHz), one interrupt each.
+# The sensor I2C passes through isp_ae (AXI IIC wired-AND with its exposure writer).
+# Register map and usage: docs/ISP_AE_AWB.md
+if {($::CAMERA == "IAS-AR1335") && ($::AE_AWB == 1)} {
+
+    # Sensor limits follow the AR1335 mode tables of the KV260 Linux driver (_build_scripts):
+    # 13MP/12MP/4K modes use frame_length_lines 0x0C4E, 1080p60 uses 0x0626.
+    if {$::MODE == "4K-UHD"} {
+        set isp_ppc 2
+        set isp_lines_max 3149
+        set isp_lines 3118
+    } else {
+        set isp_ppc 1
+        set isp_lines_max 1573
+        set isp_lines 1512
+    }
+
+    create_bd_cell -type module -reference isp_awb isp_awb_0
+    create_bd_cell -type module -reference isp_ae isp_ae_0
+    # CFA phase 0 = RGGB, as configure_ar1335_ias.sh sets the pipeline (SRGGB10) and v_demosaic is programmed
+    set_property -dict [list CONFIG.PPC $isp_ppc CONFIG.BPC 10 CONFIG.TUSER_W 1 CONFIG.TDEST_W 10 \
+        CONFIG.BAYER_DEFAULT 0] [get_bd_cells isp_awb_0]
+    set_property -dict [list CONFIG.PPC $isp_ppc CONFIG.BPC 10 CONFIG.TUSER_W 1 CONFIG.TDEST_W 10 \
+        CONFIG.CLK_HZ 300000000 CONFIG.LINES_MAX_DEFAULT $isp_lines_max CONFIG.LINES_DEFAULT $isp_lines] [get_bd_cells isp_ae_0]
+
+    delete_bd_objs [get_bd_intf_nets -of_objects [get_bd_intf_pins axis_subset_conv0/S_AXIS]]
+    connect_bd_intf_net [get_bd_intf_pins mipi_csi2_rx_subsyst_0/video_out] [get_bd_intf_pins isp_awb_0/s_axis]
+    connect_bd_intf_net [get_bd_intf_pins isp_awb_0/m_axis] [get_bd_intf_pins isp_ae_0/s_axis]
+    connect_bd_intf_net [get_bd_intf_pins isp_ae_0/m_axis] [get_bd_intf_pins axis_subset_conv0/S_AXIS]
+
+    set isp_mi [get_property CONFIG.NUM_MI [get_bd_cells vpss_interconnect]]
+    set_property CONFIG.NUM_MI [expr {$isp_mi + 2}] [get_bd_cells vpss_interconnect]
+    foreach isp_cell {isp_awb_0 isp_ae_0} {
+        connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins $isp_cell/aclk]
+        connect_bd_net [get_bd_pins isp_reset/peripheral_aresetn] [get_bd_pins $isp_cell/aresetn]
+        set isp_m M[format %02u $isp_mi]
+        connect_bd_intf_net -boundary_type upper [get_bd_intf_pins vpss_interconnect/${isp_m}_AXI] [get_bd_intf_pins $isp_cell/s_axi]
+        connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins vpss_interconnect/${isp_m}_ACLK]
+        connect_bd_net [get_bd_pins isp_reset/interconnect_aresetn] [get_bd_pins vpss_interconnect/${isp_m}_ARESETN]
+        connect_irq2ps $isp_cell irq 0
+        incr isp_mi
+    }
+
+    # Camera I2C: AXI IIC -> isp_ae_0 (shared with the AE exposure writer) -> IIC_CAM pads
+    delete_bd_objs [get_bd_intf_nets -of_objects [get_bd_intf_ports IIC_CAM]]
+    connect_bd_intf_net [get_bd_intf_pins iic2cam/IIC] [get_bd_intf_pins isp_ae_0/IIC_S]
+    connect_bd_intf_net [get_bd_intf_pins isp_ae_0/IIC_M] [get_bd_intf_ports IIC_CAM]
+
+    regenerate_bd_layout
+    save_bd_design
+}
+
+set isp_extra_cells {}
+if {[llength [get_bd_cells -quiet isp_awb_0]]} {
+    lappend isp_extra_cells [get_bd_cells isp_awb_0] [get_bd_cells isp_ae_0]
+}
+
 group_bd_cells RESET_SLICE [get_bd_cells xlslice_0] [get_bd_cells xlslice_1] [get_bd_cells xlslice_2] [get_bd_cells xlslice_3] [get_bd_cells xlslice_4] [get_bd_cells xlslice_5]
-group_bd_cells ISP [get_bd_cells fb_interconnect]  [get_bd_cells isp_reset] [get_bd_cells v_proc_ss_1] [get_bd_cells mipi_csi2_rx_subsyst_0] [get_bd_cells RESET_SLICE] [get_bd_cells axis_subset_conv0] [get_bd_cells v_frmbuf_wr_0] [get_bd_cells v_demosaic_0] [get_bd_cells concat_irq2ps0] [get_bd_cells v_gamma_lut_0] [get_bd_cells v_proc_ss_0] [get_bd_cells vpss_interconnect]
+group_bd_cells ISP [get_bd_cells fb_interconnect]  [get_bd_cells isp_reset] [get_bd_cells v_proc_ss_1] [get_bd_cells mipi_csi2_rx_subsyst_0] [get_bd_cells RESET_SLICE] [get_bd_cells axis_subset_conv0] [get_bd_cells v_frmbuf_wr_0] [get_bd_cells v_demosaic_0] [get_bd_cells concat_irq2ps0] [get_bd_cells v_gamma_lut_0] [get_bd_cells v_proc_ss_0] [get_bd_cells vpss_interconnect] {*}$isp_extra_cells
 
 regenerate_bd_layout
 save_bd_design
@@ -519,8 +594,8 @@ if {$::CAMERA == "RPI-IMX219"} {
     
     set_property -dict [list CONFIG.MAX_DATA_WIDTH {8} CONFIG.SAMPLES_PER_CLOCK {1} CONFIG.MAX_COLS {3840} CONFIG.MAX_ROWS {2160}] [get_bd_cells ISP/v_demosaic_0]
     set_property -dict [list CONFIG.MAX_DATA_WIDTH {8} CONFIG.SAMPLES_PER_CLOCK {1} CONFIG.MAX_COLS {3840} CONFIG.MAX_ROWS {2160}] [get_bd_cells ISP/v_gamma_lut_0]
-    set_property -dict [list CONFIG.C_MAX_DATA_WIDTH {8} CONFIG.C_SAMPLES_PER_CLK {1} CONFIG.MAX_COLS {3840} CONFIG.MAX_ROWS {2160}] [get_bd_cells ISP/v_proc_ss_0]
-    set_property -dict [list CONFIG.C_MAX_DATA_WIDTH {8} CONFIG.C_SAMPLES_PER_CLK {1} CONFIG.MAX_COLS {3840} CONFIG.MAX_ROWS {2160}] [get_bd_cells ISP/v_proc_ss_1]
+    set_property -dict [list CONFIG.C_MAX_DATA_WIDTH {8} CONFIG.C_SAMPLES_PER_CLK {1} CONFIG.C_MAX_COLS {3840} CONFIG.C_MAX_ROWS {2160}] [get_bd_cells ISP/v_proc_ss_0]
+    set_property -dict [list CONFIG.C_MAX_DATA_WIDTH {8} CONFIG.C_SAMPLES_PER_CLK {1} CONFIG.C_MAX_COLS {3840} CONFIG.C_MAX_ROWS {2160}] [get_bd_cells ISP/v_proc_ss_1]
     set_property -dict [list CONFIG.AXIMM_ADDR_WIDTH {64} CONFIG.SAMPLES_PER_CLOCK {1}  CONFIG.MAX_COLS {3840} CONFIG.MAX_ROWS {2160}] [get_bd_cells ISP/v_frmbuf_wr_0]
 } 
 
@@ -545,8 +620,8 @@ if {$::CAMERA == "IAS-AR1335"} {
     
     set_property -dict [list CONFIG.MAX_DATA_WIDTH {8} CONFIG.SAMPLES_PER_CLOCK {1} CONFIG.MAX_COLS {3840} CONFIG.MAX_ROWS {2160}] [get_bd_cells ISP/v_demosaic_0]
     set_property -dict [list CONFIG.MAX_DATA_WIDTH {8} CONFIG.SAMPLES_PER_CLOCK {1} CONFIG.MAX_COLS {3840} CONFIG.MAX_ROWS {2160}] [get_bd_cells ISP/v_gamma_lut_0]
-    set_property -dict [list CONFIG.C_MAX_DATA_WIDTH {8} CONFIG.C_SAMPLES_PER_CLK {1} CONFIG.MAX_COLS {3840} CONFIG.MAX_ROWS {2160}] [get_bd_cells ISP/v_proc_ss_0]
-    set_property -dict [list CONFIG.C_MAX_DATA_WIDTH {8} CONFIG.C_SAMPLES_PER_CLK {1} CONFIG.MAX_COLS {3840} CONFIG.MAX_ROWS {2160}] [get_bd_cells ISP/v_proc_ss_1]
+    set_property -dict [list CONFIG.C_MAX_DATA_WIDTH {8} CONFIG.C_SAMPLES_PER_CLK {1} CONFIG.C_MAX_COLS {3840} CONFIG.C_MAX_ROWS {2160}] [get_bd_cells ISP/v_proc_ss_0]
+    set_property -dict [list CONFIG.C_MAX_DATA_WIDTH {8} CONFIG.C_SAMPLES_PER_CLK {1} CONFIG.C_MAX_COLS {3840} CONFIG.C_MAX_ROWS {2160}] [get_bd_cells ISP/v_proc_ss_1]
     set_property -dict [list CONFIG.AXIMM_ADDR_WIDTH {64} CONFIG.SAMPLES_PER_CLOCK {1}  CONFIG.MAX_COLS {3840} CONFIG.MAX_ROWS {2160}] [get_bd_cells ISP/v_frmbuf_wr_0]
     set_property CONFIG.C_CSC_ENABLE_WINDOW {false} [get_bd_cells ISP/v_proc_ss_0]
     set_property CONFIG.C_COLORSPACE_SUPPORT {2} [get_bd_cells ISP/v_proc_ss_0]
@@ -558,33 +633,73 @@ if {$::CAMERA == "IAS-AR1335"} {
     make_bd_pins_external  [get_bd_pins ISP/xlslice_0/Dout]
     set_property name IAS1_RST [get_bd_ports Dout_0]
 
+    # ISP_10BIT: v_demosaic and v_gamma_lut work on the full RAW10 data. The gamma LUT is what
+    # spreads the dark codes apart, so the cut to 8 bits moves behind it (axis_subset_conv1 keeps
+    # the upper 8 bits of each colour). CSC, scaler, frame buffer and the Linux media bus formats
+    # (RBG888_1X24) stay 8-bit; Linux only needs xlnx,video-width = <10> on the gamma_lut ports.
+    if {$::ISP_10BIT} {
+        set_property CONFIG.MAX_DATA_WIDTH {10} [get_bd_cells ISP/v_demosaic_0]
+        set_property CONFIG.MAX_DATA_WIDTH {10} [get_bd_cells ISP/v_gamma_lut_0]
+
+        create_bd_cell -type ip -vlnv xilinx.com:ip:axis_subset_converter:1.1 ISP/axis_subset_conv1
+        delete_bd_objs [get_bd_intf_nets -of_objects [get_bd_intf_pins ISP/v_gamma_lut_0/m_axis_video]]
+        connect_bd_intf_net [get_bd_intf_pins ISP/v_gamma_lut_0/m_axis_video] [get_bd_intf_pins ISP/axis_subset_conv1/S_AXIS]
+        connect_bd_intf_net [get_bd_intf_pins ISP/axis_subset_conv1/M_AXIS] [get_bd_intf_pins ISP/v_proc_ss_0/s_axis]
+        connect_bd_net [get_bd_pins ISP/v_gamma_lut_0/ap_clk] [get_bd_pins ISP/axis_subset_conv1/aclk]
+        connect_bd_net [get_bd_pins ISP/v_gamma_lut_0/ap_rst_n] [get_bd_pins ISP/axis_subset_conv1/aresetn]
+        set_property -dict [list CONFIG.S_TDATA_NUM_BYTES.VALUE_SRC USER CONFIG.M_TDATA_NUM_BYTES.VALUE_SRC USER] \
+            [get_bd_cells ISP/axis_subset_conv1]
+    }
+
     if {$::MODE == "4K-UHD"} {
 
-        set_property -dict [list CONFIG.S_TDATA_NUM_BYTES {3} CONFIG.M_TDATA_NUM_BYTES {2}] [get_bd_cells ISP/axis_subset_conv0]
-        set_property -dict [list CONFIG.TDATA_REMAP {tdata[19:12],tdata[9:2]}] [get_bd_cells ISP/axis_subset_conv0]
+        if {$::ISP_10BIT} {
+            # RAW10, 2 pixels per clock: pixel 0 in [9:0], pixel 1 in [19:10]
+            set_property -dict [list CONFIG.S_TDATA_NUM_BYTES {3} CONFIG.M_TDATA_NUM_BYTES {3}] [get_bd_cells ISP/axis_subset_conv0]
+            set_property -dict [list CONFIG.TDATA_REMAP {4'b0000,tdata[19:0]}] [get_bd_cells ISP/axis_subset_conv0]
+            # RGB 3 x 10 bits per pixel, 2 pixels per clock -> upper 8 bits of each component
+            set_property -dict [list CONFIG.S_TDATA_NUM_BYTES {8} CONFIG.M_TDATA_NUM_BYTES {6}] [get_bd_cells ISP/axis_subset_conv1]
+            set_property -dict [list CONFIG.TDATA_REMAP \
+                {tdata[59:52],tdata[49:42],tdata[39:32],tdata[29:22],tdata[19:12],tdata[9:2]}] [get_bd_cells ISP/axis_subset_conv1]
+        } else {
+            set_property -dict [list CONFIG.S_TDATA_NUM_BYTES {3} CONFIG.M_TDATA_NUM_BYTES {2}] [get_bd_cells ISP/axis_subset_conv0]
+            set_property -dict [list CONFIG.TDATA_REMAP {tdata[19:12],tdata[9:2]}] [get_bd_cells ISP/axis_subset_conv0]
+        }
         set_property -dict [list CONFIG.M_TDEST_WIDTH.VALUE_SRC USER] [get_bd_cells ISP/axis_subset_conv0]
         set_property -dict [list CONFIG.M_TDEST_WIDTH {1}] [get_bd_cells ISP/axis_subset_conv0]
         
         set_property CONFIG.C_CSI_FILTER_USERDATATYPE {true} [get_bd_cells ISP/mipi_csi2_rx_subsyst_0]
         set_property CONFIG.CMN_NUM_PIXELS {2} [get_bd_cells ISP/mipi_csi2_rx_subsyst_0]
-        set_property -dict [list CONFIG.SAMPLES_PER_CLOCK {2} CONFIG.CSI_BUF_DEPTH {8192}] [get_bd_cells ISP/mipi_csi2_rx_subsyst_0]
-        set_property -dict [list CONFIG.SAMPLES_PER_CLOCK {2} CONFIG.MAX_COLS {8192} CONFIG.MAX_ROWS {4320}] [get_bd_cells ISP/v_demosaic_0]
-        set_property -dict [list CONFIG.SAMPLES_PER_CLOCK {2} CONFIG.MAX_COLS {8192} CONFIG.MAX_ROWS {4320}] [get_bd_cells ISP/v_gamma_lut_0]
+        # 4096 holds a 13MP RAW10 line several times over; 8192 (cascade of 8 BRAMs in the
+        # CSI-2 RX 6.0 line buffer) misses 300 MHz on the -2LV part (WNS -0.33 ns in 2025.2)
+        set_property -dict [list CONFIG.CSI_BUF_DEPTH {4096}] [get_bd_cells ISP/mipi_csi2_rx_subsyst_0]
+        # Demosaic line buffers are MAX_COLS/2 deep. 4224 covers the AR1335's 4208-pixel lines and
+        # maps each large buffer to one URAM; 8192 gives 4K-deep RAMB36 cascades that barely meet
+        # 300 MHz with 10-bit data.
+        set_property -dict [list CONFIG.SAMPLES_PER_CLOCK {2} CONFIG.MAX_COLS {4224} CONFIG.MAX_ROWS {4320}] [get_bd_cells ISP/v_demosaic_0]
+        set_property -dict [list CONFIG.SAMPLES_PER_CLOCK {2} CONFIG.MAX_COLS {4224} CONFIG.MAX_ROWS {4320}] [get_bd_cells ISP/v_gamma_lut_0]
         set_property -dict [list CONFIG.C_SAMPLES_PER_CLK {2} CONFIG.C_MAX_COLS {8192} CONFIG.C_MAX_ROWS {4320}] [get_bd_cells ISP/v_proc_ss_0]
         set_property -dict [list CONFIG.C_SAMPLES_PER_CLK {2} CONFIG.C_MAX_COLS {8192} CONFIG.C_MAX_ROWS {4320}] [get_bd_cells ISP/v_proc_ss_1]
         set_property -dict [list CONFIG.SAMPLES_PER_CLOCK {2}  CONFIG.MAX_COLS {8192} CONFIG.MAX_ROWS {4320}] [get_bd_cells ISP/v_frmbuf_wr_0]
         
     } else {
-        
-        set_property -dict [list CONFIG.S_TDATA_NUM_BYTES {2} CONFIG.M_TDATA_NUM_BYTES {1}] [get_bd_cells ISP/axis_subset_conv0]
-        set_property -dict [list CONFIG.TDATA_REMAP {tdata[9:2]}] [get_bd_cells ISP/axis_subset_conv0]
-        
+
+        if {$::ISP_10BIT} {
+            set_property -dict [list CONFIG.S_TDATA_NUM_BYTES {2} CONFIG.M_TDATA_NUM_BYTES {2}] [get_bd_cells ISP/axis_subset_conv0]
+            set_property -dict [list CONFIG.TDATA_REMAP {6'b000000,tdata[9:0]}] [get_bd_cells ISP/axis_subset_conv0]
+            set_property -dict [list CONFIG.S_TDATA_NUM_BYTES {4} CONFIG.M_TDATA_NUM_BYTES {3}] [get_bd_cells ISP/axis_subset_conv1]
+            set_property -dict [list CONFIG.TDATA_REMAP {tdata[29:22],tdata[19:12],tdata[9:2]}] [get_bd_cells ISP/axis_subset_conv1]
+        } else {
+            set_property -dict [list CONFIG.S_TDATA_NUM_BYTES {2} CONFIG.M_TDATA_NUM_BYTES {1}] [get_bd_cells ISP/axis_subset_conv0]
+            set_property -dict [list CONFIG.TDATA_REMAP {tdata[9:2]}] [get_bd_cells ISP/axis_subset_conv0]
+        }
+
         set_property CONFIG.C_CSI_FILTER_USERDATATYPE {false} [get_bd_cells ISP/mipi_csi2_rx_subsyst_0]
         set_property -dict [list CONFIG.CSI_BUF_DEPTH {2048}] [get_bd_cells ISP/mipi_csi2_rx_subsyst_0]
         set_property -dict [list CONFIG.SAMPLES_PER_CLOCK {1} CONFIG.MAX_COLS {3840} CONFIG.MAX_ROWS {2160}] [get_bd_cells ISP/v_demosaic_0]
         set_property -dict [list CONFIG.SAMPLES_PER_CLOCK {1} CONFIG.MAX_COLS {3840} CONFIG.MAX_ROWS {2160}] [get_bd_cells ISP/v_gamma_lut_0]
-        set_property -dict [list CONFIG.SAMPLES_PER_CLOCK {1} CONFIG.C_MAX_COLS {3840} CONFIG.C_MAX_ROWS {2160}] [get_bd_cells ISP/v_proc_ss_0]
-        set_property -dict [list CONFIG.SAMPLES_PER_CLOCK {1} CONFIG.C_MAX_COLS {3840} CONFIG.C_MAX_ROWS {2160}] [get_bd_cells ISP/v_proc_ss_1]
+        set_property -dict [list CONFIG.C_SAMPLES_PER_CLK {1} CONFIG.C_MAX_COLS {3840} CONFIG.C_MAX_ROWS {2160}] [get_bd_cells ISP/v_proc_ss_0]
+        set_property -dict [list CONFIG.C_SAMPLES_PER_CLK {1} CONFIG.C_MAX_COLS {3840} CONFIG.C_MAX_ROWS {2160}] [get_bd_cells ISP/v_proc_ss_1]
         set_property -dict [list CONFIG.SAMPLES_PER_CLOCK {1} CONFIG.MAX_COLS {3840} CONFIG.MAX_ROWS {2160}] [get_bd_cells ISP/v_frmbuf_wr_0]
         
     }
@@ -647,7 +762,13 @@ if { ($::CAMERA == "RPI-IMX219") || ($::CAMERA == "IAS-AR1335")} {
     exclude_bd_addr_seg [get_bd_addr_segs cpu/SAXIGP0/HPC0_QSPI] -target_address_space [get_bd_addr_spaces ISP/v_frmbuf_wr_0/Data_m_axi_mm_video]
     exclude_bd_addr_seg [get_bd_addr_segs cpu/SAXIGP0/HPC0_DDR_HIGH] -target_address_space [get_bd_addr_spaces ISP/v_frmbuf_wr_0/Data_m_axi_mm_video]
     exclude_bd_addr_seg [get_bd_addr_segs cpu/SAXIGP0/HPC0_LPS_OCM] -target_address_space [get_bd_addr_spaces ISP/v_frmbuf_wr_0/Data_m_axi_mm_video]
-    
+
+    # Fixed addresses for the device tree (_build_scripts ar1335-ias.dts: isp_awb@a0080000, isp_ae@a0090000)
+    if {[llength [get_bd_cells -quiet ISP/isp_awb_0]]} {
+        assign_bd_address -offset 0xA0080000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_awb_0/s_axi/reg0] -force
+        assign_bd_address -offset 0xA0090000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_ae_0/s_axi/reg0] -force
+    }
+
 } elseif { $::CAMERA == "ISP-AR1335" } {
     
     assign_bd_address -target_address_space /cpu/Data [get_bd_addr_segs iic2cam/S_AXI/Reg] -force
@@ -670,8 +791,12 @@ assign_bd_address
 regenerate_bd_layout
 save_bd_design
 
-make_wrapper -files [get_files ./$ProjectName/$ProjectName.srcs/sources_1/bd/bd/bd.bd] -top
-add_files -norecurse ./$ProjectName/$ProjectName.srcs/sources_1/bd/bd/hdl/bd_wrapper.v
+foreach isp_seg [get_bd_addr_segs -quiet cpu/Data/SEG_isp_*] {
+    puts stdout "AE/AWB register block: $isp_seg at [get_property OFFSET $isp_seg] range [get_property RANGE $isp_seg]"
+}
+
+# make_wrapper returns the wrapper path (<project>.gen/sources_1/bd/bd/hdl/bd_wrapper.v)
+add_files -norecurse [make_wrapper -files [get_files bd.bd] -top]
 update_compile_order -fileset sources_1
 set_property top bd_wrapper [current_fileset]
 
