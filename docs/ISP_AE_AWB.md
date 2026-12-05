@@ -25,8 +25,8 @@ right after the scaler at 0xA004_0000. The interrupts take the next `concat_irq2
 
 Out of reset, with no software involvement:
 
-* AWB runs in auto mode: gray-world with the RGGB CFA phase (the phase `configure_ar1335_ias.sh` gives the
-  pipeline) and black level 0.
+* AWB runs in auto mode: gray-world with the RGGB CFA phase and black level 0. The KV260 pipeline actually
+  runs GRBG (see `BAYER` below), so run `configure_ae_awb.sh`, which sets GRBG, before judging the colours.
 * AE runs in auto mode with digital gain only. The target mean is 256 (25 % of RAW10).
 * Direct sensor writes from AE are **off**. The sensor keeps the integration time its mode table programs
   (3118 of 3150 lines in the 4K/12MP/13MP modes, which is nearly the whole frame time).
@@ -79,10 +79,11 @@ the gains if any channel count is below `MIN_COUNT` or any mean is 0.
 
 The `BAYER` field must match the phase the `xilinx-demosaic` driver programs into v_demosaic:
 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR (the same encoding as v_demosaic). With that, AWB balances exactly the
-channels the demosaic produces. The KV260 scripts (`_build_scripts/_configs_v4l2/configure_ar1335_ias.sh`) set
-`SRGGB10_1X10` and leave the demosaic sink pad at its RGGB default, so the default is 0. The AR1335 driver's
-mode tables declare `BAYER_GRBG`, though, and every mode starts readout at an even x/y address. If the colours
-look wrong (green/magenta swapped), switch the demosaic sink pad and `BAYER` to GRBG (1) together.
+channels the demosaic produces. On the KV260 that is GRBG (1): `configure_ar1335_ias.sh` asks for
+`SRGGB10_1X10`, but the AR1335 driver answers with `SGRBG10_1X10` (its mode tables declare `BAYER_GRBG`), which
+media-ctl propagates through the CSI-2 RX to the demosaic sink pad. `configure_ae_awb.sh` therefore defaults to
+`AWB_BAYER=1`. Checked on the board (2026-12-05): with RGGB the AWB put its R/B gains (0.68) on the green pixels and
+the picture turned magenta; with GRBG the R/G/B output means came out equal (67.7/67.8/67.7 of 255).
 
 `BLACK` must be the sensor's data pedestal in 10-bit units. The driver's register tables do not set
 `data_pedestal` (0x301E), so the sensor default applies. To measure it, cover the lens and read `MEAN_G / 256`
@@ -240,9 +241,18 @@ yavta scripts work unchanged, because the device tree still links `mipi_csi2_rx`
   `uio_pdrv_genirq.of_id=xlnx,generic-uio`, so after `modprobe uio_pdrv_genirq` the blocks appear as
   `/dev/uio*`. That gives interrupt-driven access; devmem works without it (`STRICT_DEVMEM` is off).
 * **`_configs_v4l2/configure_ae_awb.sh`.** Run it after `configure_ar1335_ias.sh`. It checks both IDs, sets
-  AWB (RGGB, black level, speed), and turns AE on with control of the sensor's integration time and analog gain.
+  AWB (GRBG, black level, speed), and turns AE on with control of the sensor's integration time and analog gain.
   Every setting can be overridden through an environment variable
-  (`AE_SENSOR=0`, `AE_AGAIN=0`, `AE_TARGET=320`, `AWB_BAYER=1`, `AE_LINES_MAX=1573` for 1080p60, ...).
+  (`AE_SENSOR=0`, `AE_AGAIN=0`, `AE_TARGET=320`, `AWB_BAYER=0`, `AE_LINES_MAX=1573` for 1080p60, ...).
+* **`_configs_v4l2/v4l2_ar1335.sh`.** Keep the CSC controls at 50, which is unity. The VPSS CSC driver scales the
+  colour matrix by `(2*v+20)/120` for brightness and for each RGB gain, so the old 100/100 setting gave 3.36x
+  and, with AE holding the RAW mean at 25 %, a white picture. The driver also keeps the previous matrix when a
+  stream starts with unity controls after one with other values (`k_hw` is not reset on stream off);
+  re-running `configure_ar1335_ias.sh` (media-ctl resets the CSC) clears it.
+* **media-ctl and AE.** Setting the sensor format reprograms the mode table, including `0x0202 = 3118`. AE
+  sends a new integration time only when its value changes, so after `configure_ar1335_ias.sh` the sensor can
+  sit at 3118 lines while `0x50` still reads AE's last value (3149 at the limit). The loop closes on the
+  measured mean, so the gains absorb the 1 % difference. Starting streams does not touch `0x0202` or `0x305E`.
   `configure_ae_awb.sh status` prints the frame size, the gains (analog gain and its 0x305E code), the AE mean,
   the lines and the I2C counters.
 
@@ -250,7 +260,7 @@ Manual access with devmem2 (`AWB=0xA0080000`, `AE=0xA0090000`):
 
 ```sh
 devmem2 $((AWB + 0x08)) w 42            # black level (measure it first, see above)
-devmem2 $((AWB + 0x00)) w 0x03          # enable | auto | RGGB
+devmem2 $((AWB + 0x00)) w 0x07          # enable | auto | GRBG
 devmem2 $((AE + 0x08))  w 0x00080140    # target 320, tolerance 8
 devmem2 $((AE + 0x00))  w 0x4F          # enable | auto | sensor | hold | analog gain
 devmem2 $((AE + 0x40))                  # mean * 16
@@ -281,8 +291,8 @@ Linux (`_build_scripts`, 6.1 tree):
   its 1024-entry curves, so both `ar1335-ias.dts` files say `<10>` on the demosaic and gamma ports.
   The demosaic driver only programs the Bayer phase.
 * The media bus formats do not change. The gamma driver forces `RBG888_1X24` on both of its pads at any
-  width, so `configure_ar1335_ias.sh` keeps `SRGGB10_1X10` into the demosaic and `RBG888_1X24` after it.
-  The CSC, scaler, frame buffer and all capture formats stay 8-bit.
+  width, so `configure_ar1335_ias.sh` keeps its Bayer format into the demosaic (the driver makes it
+  `SGRBG10_1X10`) and `RBG888_1X24` after it. The CSC, scaler, frame buffer and all capture formats stay 8-bit.
 * Gamma control value N gives `out = in^(N/10)`. The default 10 is linear, and larger values darken.
   `v4l2_ar1335.sh` sets all three to 5 (`in^0.5`, near the 1/2.2 display curve). AE's 25 % target then shows as
   about 50 % brightness instead of 25 %.
