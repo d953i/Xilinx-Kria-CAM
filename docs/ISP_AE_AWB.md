@@ -91,9 +91,9 @@ the picture turned magenta; with GRBG the R/G/B output means came out equal (67.
 `BLACK` must be the sensor's data pedestal in 10-bit units. The driver's register tables do not set
 `data_pedestal` (0x301E), so the sensor default applies. To measure it, cover the lens and read `MEAN_G / 256`
 with `BLACK = 0`. On the KV260 AR1335 0x301E reads 0x2A (42), and `configure_ae_awb.sh` uses 42 by default.
-Without it the pedestal is multiplied by AE's digital gain: on a printed colour chart in a dim room (AE at full
-integration time and analog gain, digital gain 4-13x) black came out at 118 and white at 160 of 255 with
-`BLACK = 0`, at 90 and 226 with `BLACK = 42`.
+Without it the pedestal is multiplied by AE's digital gain: on a printed colour chart in a dim room (digital
+gain 4-13x, which was the AE/sensor desync described under "media-ctl and AE" below) black came out at 118 and
+white at 160 of 255 with `BLACK = 0`, at 90 and 226 with `BLACK = 42`.
 
 ### AWB registers
 
@@ -294,10 +294,16 @@ yavta scripts work unchanged, because the device tree still links `mipi_csi2_rx`
   and, with AE holding the RAW mean at 25 %, a white picture. The driver also keeps the previous matrix when a
   stream starts with unity controls after one with other values (`k_hw` is not reset on stream off);
   re-running `configure_ar1335_ias.sh` (media-ctl resets the CSC) clears it.
-* **media-ctl and AE.** Setting the sensor format reprograms the mode table, including `0x0202 = 3118`. AE
-  sends a new integration time only when its value changes, so after `configure_ar1335_ias.sh` the sensor can
-  sit at 3118 lines while `0x50` still reads AE's last value (3149 at the limit). The loop closes on the
-  measured mean, so the gains absorb the 1 % difference. Starting streams does not touch `0x0202` or `0x305E`.
+* **media-ctl and AE.** Setting the sensor format reprograms the mode table: `0x0202 = 3118` and
+  `0x305E = 0x2010` (analog gain 1.0). AE sends the integration time and the analog gain only when its values
+  change, so after `configure_ar1335_ias.sh` it kept its last values while the sensor ran the mode table's. At
+  its limits (3149 lines, 7.75x) it never wrote again and made up the missing 7.75x with digital gain: on the
+  KV260 (2026-12-06, dim room) the sensor sat at 1x, raw green mean 17, and AE's digital gain at 13-16x, a
+  flat, noisy picture. `configure_ae_awb.sh` therefore passes through manual mode before it enables auto: in
+  manual mode AE takes LINES, AGAIN and DGAIN (3118, 1.0, 1.0) at once and writes them to the sensor, without
+  waiting for a frame, and auto mode starts from the sensor's real state. The same scene afterwards: 3149 lines,
+  7.75x analog, 1.9x digital, sensor registers equal to AE's. Run `configure_ae_awb.sh` after every
+  `configure_ar1335_ias.sh` (`camera_to_dp.sh` does). Starting streams does not touch `0x305E`.
   `configure_ae_awb.sh status` prints the frame size, the gains (analog gain and its 0x305E code), the AE mean,
   the lines and the I2C counters.
 
