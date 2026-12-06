@@ -6,6 +6,8 @@
 #
 #   vivado -mode batch -source D:/Projects/_github/Xilinx-Kria-CAM/scripts/build_project.tcl
 #   vivado -mode batch -source D:/Projects/_github/Xilinx-Kria-CAM/scripts/build_project.tcl -tclargs IAS-AR1335 FullHD
+#   vivado -mode batch -source D:/Projects/_github/Xilinx-Kria-CAM/scripts/build_project.tcl -tclargs DUAL-AR1335 4K-UHD
+#     (both AR1335 cameras: IAS1 direct with FPGA AE/AWB, IAS0 through the AP1302 ISP)
 #
 # A third argument is a suffix for test builds, so they sit next to the main project in the same folder
 # instead of replacing it (the suffix is part of the project and folder name):

@@ -15,8 +15,8 @@ AR1335 --MIPI 4L RAW10--> mipi_csi2_rx_subsyst_0 --video_out--> isp_awb_0 --> is
                                iic2cam (AXI IIC, Linux) --IIC_S--> isp_ae_0 --IIC_M--> IIC_CAM pads --> AR1335
 ```
 
-`scripts/create_project.tcl` inserts the blocks when `CAMERA` is `IAS-AR1335` and `AE_AWB` is `1`
-(the default). Both modes are supported. `4K-UHD` uses 2 pixels per clock (TDATA 24 bits) and
+`scripts/create_project.tcl` inserts the blocks when `CAMERA` is `IAS-AR1335` or `DUAL-AR1335` (the same IAS1
+pipeline plus the AP1302 camera on IAS0) and `AE_AWB` is `1` (the default). Both modes are supported. `4K-UHD` uses 2 pixels per clock (TDATA 24 bits) and
 `FullHD` uses 1 pixel per clock (TDATA 16 bits). The video, the register interfaces and the interrupts all run on
 `cpu_clk/clk_out2` (300 MHz). The AXI-Lite slaves hang off `vpss_interconnect` (M05 = AWB, M06 = AE).
 The register blocks sit at fixed addresses: **AWB at 0xA008_0000** and **AE at 0xA009_0000** (4 KB each),
@@ -90,7 +90,10 @@ the picture turned magenta; with GRBG the R/G/B output means came out equal (67.
 
 `BLACK` must be the sensor's data pedestal in 10-bit units. The driver's register tables do not set
 `data_pedestal` (0x301E), so the sensor default applies. To measure it, cover the lens and read `MEAN_G / 256`
-with `BLACK = 0`.
+with `BLACK = 0`. On the KV260 AR1335 0x301E reads 0x2A (42), and `configure_ae_awb.sh` uses 42 by default.
+Without it the pedestal is multiplied by AE's digital gain: on a printed colour chart in a dim room (AE at full
+integration time and analog gain, digital gain 4-13x) black came out at 118 and white at 160 of 255 with
+`BLACK = 0`, at 90 and 226 with `BLACK = 42`.
 
 ### AWB registers
 
@@ -189,9 +192,16 @@ On the KV260, the AR1335 is at 0x36 behind a PCA9546 I2C mux at 0x74, on channel
 * `grouped_parameter_hold` at 0x0104,
 * mux 0x74 with value 0x02 (channel 1).
 
-Under Linux, leave `MUX` off. The `pca954x` driver has no idle-state in this device tree, so channel 1 stays
+Under Linux, leave `MUX` off. The `pca954x` driver has no idle-state in `ar1335-ias.dts`, so channel 1 stays
 selected after the driver programs the sensor. Turning `MUX` on would leave the driver's cached
 channel stale. Use `MUX = 1` only for bare-metal designs.
+
+With the second camera (`DUAL-AR1335`) Linux also talks to the AP1302 at 0x3C on channel 0. `ar1335-dual.dts`
+therefore sets `idle-state = <1>` on the mux: after every Linux transfer on either channel the driver selects
+channel 1 again, so AE finds the sensor there. An AE sequence that starts while Linux has channel 0 selected
+finds no device at 0x36: it NACKs (counted in I2C_STAT), is aborted with a STOP, and the next frame writes
+again. Measured on the KV260 (2026-12-06): with the AE target toggled every second and Linux reading the AP1302
+about 12 times a second, 3 of 20 AE sequences NACKed and were repeated; no arbitration losses, no lost frames.
 
 The KV260 `ar1335` driver is a VeriSilicon `vvcam` port. Its exposure and gain functions are reachable only through
 `VVSENSORIOC_*` ioctls, which nothing calls on this board, and it has no V4L2 exposure control. So

@@ -13,6 +13,9 @@
 #set CAMERA RPI-IMX219
 if {![info exists CAMERA]} { set CAMERA IAS-AR1335 }
 #set CAMERA ISP-AR1335
+# Both AR1335 cameras: IAS-AR1335 (sensor on IAS1, FPGA AE/AWB, demosaic) plus the AR1335 behind the
+# AP1302 ISP on IAS0 (YUV422, as ISP-AR1335) in a second pipeline
+#set CAMERA DUAL-AR1335
 
 #set MODE FullHD
 if {![info exists MODE]} { set MODE 4K-UHD }
@@ -40,10 +43,14 @@ set BoardConnections {som240_1_connector xilinx.com:kv260_carrier:som240_1_conne
 
 set CAM_INTERFACE IAS
 if {$::CAMERA == "RPI-IMX219"} {
-    set CAM_INTERFACE RPI 
+    set CAM_INTERFACE RPI
 } elseif {$::CAMERA == "ISP-AR1335"} {
     set CAM_INTERFACE ISP
 }
+# IAS_PIPE: the IAS1 AR1335 pipeline (IAS-AR1335, and the first camera of DUAL-AR1335)
+# DUAL_AP1302: the second pipeline for the AP1302 + AR1335 on IAS0 (DUAL-AR1335)
+set IAS_PIPE [expr {$::CAMERA in {IAS-AR1335 DUAL-AR1335}}]
+set DUAL_AP1302 [expr {$::CAMERA == "DUAL-AR1335"}]
 
 #### Version Checking ##########################################################
 set scriptName [file split [file rootname [ info script ]]]
@@ -272,6 +279,11 @@ if {$::CAM_INTERFACE == "RPI"} {
     add_files -fileset constrs_1 -norecurse $srcRoot/constraints/kria_ias1_ar1335.xdc
     set_property used_in_synthesis false [get_files */kria_ias1_ar1335.xdc]
     set_property used_in_implementation true [get_files */kria_ias1_ar1335.xdc]
+    if {$::DUAL_AP1302} {
+        add_files -fileset constrs_1 -norecurse $srcRoot/constraints/kria_ias0_ap1302.xdc
+        set_property used_in_synthesis false [get_files */kria_ias0_ap1302.xdc]
+        set_property used_in_implementation true [get_files */kria_ias0_ap1302.xdc]
+    }
 } elseif {$::CAM_INTERFACE == "ISP"} {
     add_files -fileset constrs_1 -norecurse $srcRoot/constraints/kria_isp_ar1335.xdc
     set_property used_in_synthesis false [get_files */kria_isp_ar1335.xdc]
@@ -507,7 +519,7 @@ set_property name IIC_CAM [get_bd_intf_ports IIC_0]
 # Control: AXI-Lite on vpss_interconnect (300 MHz), one interrupt each.
 # The sensor I2C passes through isp_ae (AXI IIC wired-AND with its exposure writer).
 # Register map and usage: docs/ISP_AE_AWB.md
-if {($::CAMERA == "IAS-AR1335") && ($::AE_AWB == 1)} {
+if {$::IAS_PIPE && ($::AE_AWB == 1)} {
 
     # Sensor limits follow the AR1335 mode tables of the KV260 Linux driver (_build_scripts):
     # 13MP/12MP/4K modes use frame_length_lines 0x0C4E, 1080p60 uses 0x0626.
@@ -557,6 +569,113 @@ if {($::CAMERA == "IAS-AR1335") && ($::AE_AWB == 1)} {
     save_bd_design
 }
 
+##### SECOND CAMERA: AR1335 BEHIND THE AP1302 ISP ON IAS0 (DUAL-AR1335) #######
+#
+# The AP1302 (I2C 0x3C on mux channel 0) sends YUV422 8-bit over 4 MIPI lanes:
+#   mipi_csi2_rx_subsyst_1 -> axis_subset_conv_ias0 -> v_proc_ss_ias0 (scaler + CSC) -> v_frmbuf_wr_ias0
+# Settings as the ISP-AR1335 variant (CSI-2 line buffer 4096: 8192 misses 300 MHz in 2025.2). It shares
+# the camera I2C (mux 0x74), the AXI-Lite (vpss_interconnect), the HPC0 port (fb_interconnect) and the
+# interrupt concats with the IAS1 pipeline; it is grouped as ISP0.
+# Both D-PHYs are in HP bank 66 (all three KV260 camera connectors are). They must share one PLL, as in
+# AMD's two-camera platform kv260_ispMipiRx_rpiMipiRx_DP: this CSI-2 RX keeps the D-PHY shared logic
+# (SupportLevel 1) and the IAS1 one takes clkoutphy/pll_lock from it (SupportLevel 0, see IAS_PIPE below).
+# With a PLL in each core the IAS1 receiver saw no packets after its first stream until the IAS0 D-PHY was
+# reset again (KV260, 2026-12-06). The D-PHY reset is video_aresetn, so this master gets the static PL reset
+# instead of a GPIO: a reset of the shared PLL would also stop the IAS1 receiver. The Linux driver then
+# leaves the core enabled and only soft-resets it (no video-reset-gpios in ar1335-dual.dts).
+# EMIO GPIO (the IAS1 pipeline uses 0..6): 7 IAS0_RST (AP1302 reset), 8 IAS0_STDBY (AP1302 standby),
+# 10 frame buffer reset, 11 scaler reset (9 unused).
+# Fixed addresses for the device tree (_build_scripts ar1335-dual.dts): see the address section below.
+set isp0_cells {}
+if {$::DUAL_AP1302} {
+
+    create_bd_cell -type ip -vlnv xilinx.com:ip:mipi_csi2_rx_subsystem:6.0 mipi_csi2_rx_subsyst_1
+    set_property -dict [list CONFIG.SupportLevel {1} \
+        CONFIG.DPHYRX_BOARD_INTERFACE {som240_1_connector_mipi_csi_isp}] [get_bd_cells mipi_csi2_rx_subsyst_1]
+    set_property -dict [list CONFIG.CMN_PXL_FORMAT {YUV422_8bit} CONFIG.CMN_VC {0} CONFIG.CSI_BUF_DEPTH {4096} \
+        CONFIG.C_CSI_EN_ACTIVELANES {true} CONFIG.C_CSI_FILTER_USERDATATYPE {true} CONFIG.DPY_LINE_RATE {896} \
+        CONFIG.CMN_NUM_PIXELS {2}] [get_bd_cells mipi_csi2_rx_subsyst_1]
+    make_bd_intf_pins_external [get_bd_intf_pins mipi_csi2_rx_subsyst_1/mipi_phy_if]
+    set_property name mipi_phy_if_ias0 [get_bd_intf_ports -of_objects \
+        [get_bd_intf_nets -of_objects [get_bd_intf_pins mipi_csi2_rx_subsyst_1/mipi_phy_if]]]
+
+    connect_bd_net [get_bd_pins cpu_clk/clk_out1] [get_bd_pins mipi_csi2_rx_subsyst_1/dphy_clk_200M]
+    connect_bd_net [get_bd_pins cpu/pl_clk0] [get_bd_pins mipi_csi2_rx_subsyst_1/lite_aclk]
+    connect_bd_net [get_bd_pins cpu_rst/peripheral_aresetn] [get_bd_pins mipi_csi2_rx_subsyst_1/lite_aresetn]
+    connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins mipi_csi2_rx_subsyst_1/video_aclk]
+    connect_bd_net [get_bd_pins isp_reset/peripheral_aresetn] [get_bd_pins mipi_csi2_rx_subsyst_1/video_aresetn]
+    connect_ps2pl MASTER mipi_csi2_rx_subsyst_1 csirxss_s_axi
+
+    # YUV422 2 pixels per clock (32 bits) onto the 48-bit 8-bit 2 ppc video bus of the VPSS
+    create_bd_cell -type ip -vlnv xilinx.com:ip:axis_subset_converter:1.1 axis_subset_conv_ias0
+    connect_bd_intf_net [get_bd_intf_pins mipi_csi2_rx_subsyst_1/video_out] [get_bd_intf_pins axis_subset_conv_ias0/S_AXIS]
+    connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins axis_subset_conv_ias0/aclk]
+    connect_bd_net [get_bd_pins isp_reset/peripheral_aresetn] [get_bd_pins axis_subset_conv_ias0/aresetn]
+    set_property -dict [list CONFIG.S_TDATA_NUM_BYTES.VALUE_SRC USER CONFIG.M_TDATA_NUM_BYTES.VALUE_SRC USER \
+        CONFIG.M_TDEST_WIDTH.VALUE_SRC USER] [get_bd_cells axis_subset_conv_ias0]
+    set_property -dict [list CONFIG.S_TDATA_NUM_BYTES {4} CONFIG.M_TDATA_NUM_BYTES {6} \
+        CONFIG.TDATA_REMAP {16'b0000000000000000,tdata[31:0]} CONFIG.M_TDEST_WIDTH {1}] [get_bd_cells axis_subset_conv_ias0]
+
+    # Scaler with CSC: YUV422 in, RGB (or YUV) out at the display size
+    create_bd_cell -type ip -vlnv xilinx.com:ip:v_proc_ss:2.3 v_proc_ss_ias0
+    set_property -dict [list CONFIG.C_TOPOLOGY {0} CONFIG.C_ENABLE_CSC {true}] [get_bd_cells v_proc_ss_ias0]
+    set_property -dict [list CONFIG.C_MAX_DATA_WIDTH {8} CONFIG.C_SAMPLES_PER_CLK {2} CONFIG.C_MAX_COLS {8192} \
+        CONFIG.C_MAX_ROWS {4320} CONFIG.C_COLORSPACE_SUPPORT {0} CONFIG.C_SCALER_ALGORITHM {2}] [get_bd_cells v_proc_ss_ias0]
+    connect_bd_intf_net [get_bd_intf_pins axis_subset_conv_ias0/M_AXIS] [get_bd_intf_pins v_proc_ss_ias0/s_axis]
+    connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins v_proc_ss_ias0/aclk_axis]
+    connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins v_proc_ss_ias0/aclk_ctrl]
+
+    create_bd_cell -type ip -vlnv xilinx.com:ip:v_frmbuf_wr:3.0 v_frmbuf_wr_ias0
+    set_property -dict [list CONFIG.HAS_BGR8 {1} CONFIG.HAS_BGRX8 {1} CONFIG.HAS_RGBX8 {1} CONFIG.HAS_UYVY8 {1} \
+        CONFIG.HAS_Y8 {1} CONFIG.HAS_YUV8 {1} CONFIG.HAS_YUVX8 {1} CONFIG.HAS_YUYV8 {1} \
+        CONFIG.HAS_Y_UV8 {1} CONFIG.HAS_Y_UV8_420 {1} CONFIG.HAS_Y_U_V8 {1} CONFIG.HAS_Y_U_V8_420 {1}] [get_bd_cells v_frmbuf_wr_ias0]
+    set_property -dict [list CONFIG.AXIMM_ADDR_WIDTH {64} CONFIG.SAMPLES_PER_CLOCK {2} CONFIG.MAX_COLS {8192} \
+        CONFIG.MAX_ROWS {4320}] [get_bd_cells v_frmbuf_wr_ias0]
+    connect_bd_intf_net [get_bd_intf_pins v_proc_ss_ias0/m_axis] [get_bd_intf_pins v_frmbuf_wr_ias0/s_axis_video]
+    connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins v_frmbuf_wr_ias0/ap_clk]
+
+    # AXI-Lite of the scaler and the frame buffer on vpss_interconnect (300 MHz), frames to HPC0
+    set isp0_mi [get_property CONFIG.NUM_MI [get_bd_cells vpss_interconnect]]
+    set_property CONFIG.NUM_MI [expr {$isp0_mi + 2}] [get_bd_cells vpss_interconnect]
+    foreach {isp0_cell isp0_port} {v_frmbuf_wr_ias0 s_axi_CTRL v_proc_ss_ias0 s_axi_ctrl} {
+        set isp0_m M[format %02u $isp0_mi]
+        connect_bd_intf_net -boundary_type upper [get_bd_intf_pins vpss_interconnect/${isp0_m}_AXI] [get_bd_intf_pins $isp0_cell/$isp0_port]
+        connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins vpss_interconnect/${isp0_m}_ACLK]
+        connect_bd_net [get_bd_pins isp_reset/interconnect_aresetn] [get_bd_pins vpss_interconnect/${isp0_m}_ARESETN]
+        incr isp0_mi
+    }
+    set_property CONFIG.NUM_SI {2} [get_bd_cells fb_interconnect]
+    set_property CONFIG.S01_HAS_DATA_FIFO {1} [get_bd_cells fb_interconnect]
+    connect_bd_intf_net [get_bd_intf_pins v_frmbuf_wr_ias0/m_axi_mm_video] -boundary_type upper [get_bd_intf_pins fb_interconnect/S01_AXI]
+    connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins fb_interconnect/S01_ACLK]
+    connect_bd_net [get_bd_pins isp_reset/interconnect_aresetn] [get_bd_pins fb_interconnect/S01_ARESETN]
+
+    # Interrupts after the IAS1 pipeline's seven: CSI-2 RX -> pl_ps_irq0[7], frame buffer -> pl_ps_irq1[0]
+    connect_irq2ps mipi_csi2_rx_subsyst_1 csirxss_csi_irq 0
+    connect_irq2ps v_frmbuf_wr_ias0 interrupt 0
+
+    # EMIO GPIO 7, 8, 10, 11: AP1302 reset and standby (pins), frame buffer / scaler resets
+    foreach {isp0_bit isp0_name} {7 IAS0_RST 8 IAS0_STDBY 10 ap_rst_n 11 aresetn_ctrl} {
+        set isp0_slice xlslice_ias0_$isp0_bit
+        create_bd_cell -type ip -vlnv xilinx.com:ip:xlslice:1.0 $isp0_slice
+        set_property -dict [list CONFIG.DIN_WIDTH {95} CONFIG.DIN_FROM $isp0_bit CONFIG.DIN_TO $isp0_bit] [get_bd_cells $isp0_slice]
+        connect_bd_net [get_bd_pins cpu/emio_gpio_o] [get_bd_pins $isp0_slice/Din]
+        lappend isp0_cells [get_bd_cells $isp0_slice]
+    }
+    foreach isp0_port {IAS0_RST IAS0_STDBY} isp0_bit {7 8} {
+        create_bd_port -dir O -from 0 -to 0 $isp0_port
+        connect_bd_net [get_bd_pins xlslice_ias0_$isp0_bit/Dout] [get_bd_ports $isp0_port]
+    }
+    connect_bd_net [get_bd_pins xlslice_ias0_10/Dout] [get_bd_pins v_frmbuf_wr_ias0/ap_rst_n]
+    connect_bd_net [get_bd_pins xlslice_ias0_11/Dout] [get_bd_pins v_proc_ss_ias0/aresetn_ctrl]
+
+    lappend isp0_cells [get_bd_cells mipi_csi2_rx_subsyst_1] [get_bd_cells axis_subset_conv_ias0] \
+        [get_bd_cells v_proc_ss_ias0] [get_bd_cells v_frmbuf_wr_ias0]
+
+    regenerate_bd_layout
+    save_bd_design
+}
+
 set isp_extra_cells {}
 if {[llength [get_bd_cells -quiet isp_awb_0]]} {
     lappend isp_extra_cells [get_bd_cells isp_awb_0] [get_bd_cells isp_ae_0]
@@ -564,6 +683,9 @@ if {[llength [get_bd_cells -quiet isp_awb_0]]} {
 
 group_bd_cells RESET_SLICE [get_bd_cells xlslice_0] [get_bd_cells xlslice_1] [get_bd_cells xlslice_2] [get_bd_cells xlslice_3] [get_bd_cells xlslice_4] [get_bd_cells xlslice_5]
 group_bd_cells ISP [get_bd_cells fb_interconnect]  [get_bd_cells isp_reset] [get_bd_cells v_proc_ss_1] [get_bd_cells mipi_csi2_rx_subsyst_0] [get_bd_cells RESET_SLICE] [get_bd_cells axis_subset_conv0] [get_bd_cells v_frmbuf_wr_0] [get_bd_cells v_demosaic_0] [get_bd_cells concat_irq2ps0] [get_bd_cells v_gamma_lut_0] [get_bd_cells v_proc_ss_0] [get_bd_cells vpss_interconnect] {*}$isp_extra_cells
+if {[llength $isp0_cells]} {
+    group_bd_cells ISP0 {*}$isp0_cells
+}
 
 regenerate_bd_layout
 save_bd_design
@@ -604,8 +726,8 @@ if {$::CAMERA == "RPI-IMX219"} {
     set_property -dict [list CONFIG.AXIMM_ADDR_WIDTH {64} CONFIG.SAMPLES_PER_CLOCK {1}  CONFIG.MAX_COLS {3840} CONFIG.MAX_ROWS {2160}] [get_bd_cells ISP/v_frmbuf_wr_0]
 } 
 
-if {$::CAMERA == "IAS-AR1335"} {
-    
+if {$::IAS_PIPE} {
+
     set_property -dict [list CONFIG.CLK_LANE_IO_LOC {C1} CONFIG.CMN_NUM_LANES {4} CONFIG.CMN_PXL_FORMAT {RAW10} \
         CONFIG.DATA_LANE0_IO_LOC {A2} CONFIG.DATA_LANE1_IO_LOC {B3} CONFIG.DATA_LANE2_IO_LOC {B4} CONFIG.DATA_LANE3_IO_LOC {D4} \
         CONFIG.DPHYRX_BOARD_INTERFACE {som240_1_connector_mipi_csi_ias} CONFIG.DPY_LINE_RATE {1104} CONFIG.HP_IO_BANK_SELECTION {66} \
@@ -706,9 +828,26 @@ if {$::CAMERA == "IAS-AR1335"} {
         set_property -dict [list CONFIG.C_SAMPLES_PER_CLK {1} CONFIG.C_MAX_COLS {3840} CONFIG.C_MAX_ROWS {2160}] [get_bd_cells ISP/v_proc_ss_0]
         set_property -dict [list CONFIG.C_SAMPLES_PER_CLK {1} CONFIG.C_MAX_COLS {3840} CONFIG.C_MAX_ROWS {2160}] [get_bd_cells ISP/v_proc_ss_1]
         set_property -dict [list CONFIG.SAMPLES_PER_CLOCK {1} CONFIG.MAX_COLS {3840} CONFIG.MAX_ROWS {2160}] [get_bd_cells ISP/v_frmbuf_wr_0]
-        
+
     }
-    
+
+}
+
+# DUAL-AR1335: the IAS1 D-PHY uses the PLL of the IAS0 one (same bank 66, see the ISP0 block above). Like both
+# receivers in AMD's reference it gets the static PL reset instead of its GPIO (EMIO 0 unused): with the GPIO it
+# came out of reset seconds after the shared PLL had locked and never received a packet (KV260, 2026-12-06).
+# The D-PHY register interface (CSI-2 RX base + 0x1000: lane states, init_done, error counters) is on in both.
+if {$::DUAL_AP1302} {
+    set_property CONFIG.SupportLevel {0} [get_bd_cells ISP/mipi_csi2_rx_subsyst_0]
+    connect_bd_net [get_bd_pins ISP0/mipi_csi2_rx_subsyst_1/clkoutphy_out] [get_bd_pins ISP/mipi_csi2_rx_subsyst_0/clkoutphy_in]
+    connect_bd_net [get_bd_pins ISP0/mipi_csi2_rx_subsyst_1/pll_lock_out] [get_bd_pins ISP/mipi_csi2_rx_subsyst_0/pll_lock_in]
+    delete_bd_objs [get_bd_nets -of_objects [get_bd_pins ISP/mipi_csi2_rx_subsyst_0/video_aresetn]]
+    connect_bd_net [get_bd_pins ISP/isp_reset/peripheral_aresetn] [get_bd_pins ISP/mipi_csi2_rx_subsyst_0/video_aresetn]
+    set_property CONFIG.DPY_EN_REG_IF {true} [get_bd_cells ISP/mipi_csi2_rx_subsyst_0]
+    set_property CONFIG.DPY_EN_REG_IF {true} [get_bd_cells ISP0/mipi_csi2_rx_subsyst_1]
+    puts "DUAL-AR1335 D-PHY: IAS1 [get_property CONFIG.SupportLevel [get_bd_cells ISP/mipi_csi2_rx_subsyst_0]] \
+        ([join [get_bd_pins -quiet ISP/mipi_csi2_rx_subsyst_0/*_in] {, }]),\
+        IAS0 [get_property CONFIG.SupportLevel [get_bd_cells ISP0/mipi_csi2_rx_subsyst_1]]"
 }
 
 if {$::CAMERA == "ISP-AR1335"} {
@@ -754,7 +893,7 @@ if {$::CAMERA == "ISP-AR1335"} {
     
 }
 
-if { ($::CAMERA == "RPI-IMX219") || ($::CAMERA == "IAS-AR1335")} {
+if { ($::CAMERA == "RPI-IMX219") || $::IAS_PIPE} {
 
     assign_bd_address -target_address_space /cpu/Data [get_bd_addr_segs iic2cam/S_AXI/Reg] -force
     assign_bd_address -target_address_space /cpu/Data [get_bd_addr_segs ISP/mipi_csi2_rx_subsyst_0/csirxss_s_axi/Reg] -force
@@ -772,6 +911,18 @@ if { ($::CAMERA == "RPI-IMX219") || ($::CAMERA == "IAS-AR1335")} {
     if {[llength [get_bd_cells -quiet ISP/isp_awb_0]]} {
         assign_bd_address -offset 0xA0080000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_awb_0/s_axi/reg0] -force
         assign_bd_address -offset 0xA0090000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_ae_0/s_axi/reg0] -force
+    }
+
+    # Second camera (DUAL-AR1335), fixed for the device tree (_build_scripts ar1335-dual.dts):
+    # CSI-2 RX 0xB0020000 (HPM1, next to the IAS1 one at 0xB0010000), frame buffer 0xA00A0000, scaler 0xA00C0000
+    if {$::DUAL_AP1302} {
+        assign_bd_address -offset 0xB0020000 -target_address_space /cpu/Data [get_bd_addr_segs ISP0/mipi_csi2_rx_subsyst_1/csirxss_s_axi/Reg] -force
+        assign_bd_address -offset 0xA00A0000 -target_address_space /cpu/Data [get_bd_addr_segs ISP0/v_frmbuf_wr_ias0/s_axi_CTRL/Reg] -force
+        assign_bd_address -offset 0xA00C0000 -target_address_space /cpu/Data [get_bd_addr_segs ISP0/v_proc_ss_ias0/s_axi_ctrl/Reg] -force
+        assign_bd_address -target_address_space /ISP0/v_frmbuf_wr_ias0/Data_m_axi_mm_video [get_bd_addr_segs cpu/SAXIGP0/HPC0_DDR_LOW] -force
+        foreach isp0_seg {HPC0_QSPI HPC0_DDR_HIGH HPC0_LPS_OCM} {
+            exclude_bd_addr_seg [get_bd_addr_segs cpu/SAXIGP0/$isp0_seg] -target_address_space [get_bd_addr_spaces ISP0/v_frmbuf_wr_ias0/Data_m_axi_mm_video]
+        }
     }
 
 } elseif { $::CAMERA == "ISP-AR1335" } {
@@ -798,6 +949,10 @@ save_bd_design
 
 foreach isp_seg [get_bd_addr_segs -quiet cpu/Data/SEG_isp_*] {
     puts stdout "AE/AWB register block: $isp_seg at [get_property OFFSET $isp_seg] range [get_property RANGE $isp_seg]"
+}
+# Address map of the PL peripherals, for the device tree
+foreach pl_seg [lsort [get_bd_addr_segs -quiet cpu/Data/SEG_*]] {
+    puts stdout "PL ADDRESS: [get_property OFFSET $pl_seg] [get_property RANGE $pl_seg] $pl_seg"
 }
 
 # make_wrapper returns the wrapper path (<project>.gen/sources_1/bd/bd/hdl/bd_wrapper.v)
