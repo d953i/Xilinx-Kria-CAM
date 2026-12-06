@@ -30,6 +30,7 @@ AE_MAN_DG, AE_MAN_LINES, AE_SAT, AE_MINCNT = 0x18, 0x1C, 0x20, 0x38
 AE_MEAN, AE_COUNT, AE_SATCNT, AE_CUR_DG, AE_CUR_LINES, AE_EXP = 0x40, 0x44, 0x48, 0x4C, 0x50, 0x54
 AE_FRAMES, AE_I2C_STAT, AE_SIZE, AE_ID = 0x58, 0x5C, 0x60, 0x7C
 AE_AGLIM, AE_GAIN_REG, AE_MAN_AG, AE_CUR_AG = 0x3C, 0x64, 0x68, 0x6C
+AWB_BYPASS = AE_BYPASS = 0x78        # [0] requested, [8] in effect for the current frame
 
 
 def again_of(code):
@@ -150,13 +151,14 @@ class Bench:
             if pend_awb:
                 awb_m.append(dict(g_r=int(d.u_awb.act_r.value), g_g=int(d.u_awb.act_g.value),
                                   g_b=int(d.u_awb.act_b.value), black=int(d.u_awb.act_black.value),
-                                  phase=int(d.u_awb.act_bayer.value)))
+                                  phase=int(d.u_awb.act_bayer.value),
+                                  byp_awb=int(d.u_awb.act_bypass.value)))
             if pend_ae:
-                ae_m.append(int(d.u_ae.act_dg.value))
+                ae_m.append((int(d.u_ae.act_dg.value), int(d.u_ae.act_bypass.value)))
             n = min(len(awb_m), len(ae_m))
             while len(self.meta) < n:
                 m = dict(awb_m[len(self.meta)])
-                m["dg"] = ae_m[len(self.meta)]
+                m["dg"], m["byp_ae"] = ae_m[len(self.meta)]
                 self.meta.append(m)
             pend_awb = bool(int(d.u_awb.fire.value) and int(d.u_awb.in_sof.value))
             pend_ae = bool(int(d.u_ae.fire.value) and int(d.u_ae.in_sof.value))
@@ -224,10 +226,14 @@ class Bench:
         d.m_tready.value = 1
 
 
-async def start(dut, **kw):
+async def start(dut, keep_bypass=False, **kw):
     cocotb.start_soon(Clock(dut.aclk, 10, unit="ns").start())
     b = Bench(dut, **kw)
     await b.reset()
+    if not keep_bypass:
+        # both blocks come out of reset bypassed (BYPASS_DEFAULT = 1); processing tests turn it off
+        await axil_write(dut, "awb", AWB_BYPASS, 0)
+        await axil_write(dut, "ae", AE_BYPASS, 0)
     return b
 
 
@@ -241,6 +247,16 @@ async def run_frames(b, gen, n):
 
 def rand_frame(rng, lo=0, hi=PMAX + 1):
     return rng.integers(lo, hi, size=(H, W))
+
+
+async def wait_sensor_commits(dut, n, cycles=120000):
+    """Wait until the sensor model has committed n grouped writes and the writer is idle."""
+    for _ in range(cycles):
+        await RisingEdge(dut.aclk)
+        if int(dut.sens_commits.value) >= n and not int(dut.u_ae.i2c_busy.value) \
+                and not int(dut.u_ae.i2c_req.value):
+            return
+    assert False, f"sensor commits {int(dut.sens_commits.value)} < {n}"
 
 
 # --------------------------------------------------------------------------- tests
@@ -524,3 +540,93 @@ async def test_i2c_shared_bus(dut):
     assert int(dut.mux_reg.value) == 0x02
     st = await axil_read(dut, "ae", AE_I2C_STAT)
     assert (st >> 16) == 0, hex(st)
+
+
+@cocotb.test()
+async def test_bypass_video(dut):
+    """Both blocks come out of reset bypassed. BYPASS (0x78) of each block passes the stream
+    unmodified from the next SOF on; set and cleared mid-frame and independently per block,
+    it never tears a frame."""
+    b = await start(dut, keep_bypass=True, gap=0.3, stall=0.3)
+    rng = np.random.default_rng(8)
+    assert await axil_read(dut, "awb", AWB_BYPASS) == 0x101, "reset: requested + in effect"
+    assert await axil_read(dut, "ae", AE_BYPASS) == 0x101
+    await axil_write(dut, "awb", AWB_BLACK, 16)
+    await axil_write(dut, "awb", AWB_MAN_R, 0x600)      # 1.5
+    await axil_write(dut, "awb", AWB_MAN_B, 0x900)      # 2.25
+    await axil_write(dut, "awb", AWB_CTRL, 0b0101)      # enable, manual, GRBG
+    await axil_write(dut, "ae", AE_MAN_DG, 0x533)       # ~1.3
+    await axil_write(dut, "ae", AE_CTRL, 0b0001)        # enable, manual
+    n = 9
+    frames = [rand_frame(rng) for _ in range(n)]
+    # (frame in which the write lands, block, value) -> flags from the next frame on
+    plan = [(1, ["awb"], 0), (2, ["ae"], 0), (3, ["awb"], 1), (4, ["ae"], 1), (6, ["awb", "ae"], 0)]
+    want = [(1, 1), (1, 1), (0, 1), (0, 0), (1, 0), (1, 1), (1, 1), (0, 0), (0, 0)]
+
+    async def changer():
+        for fr, blocks, v in plan:
+            while len(b.meta) < fr + 1:                 # frame fr has started in both blocks
+                await RisingEdge(dut.aclk)
+            await ClockCycles(dut.aclk, 150)            # somewhere inside frame fr
+            for blk in blocks:
+                await axil_write(dut, blk, 0x78, v)
+
+    ch = cocotb.start_soon(changer())
+    await run_frames(b, lambda f: frames[f], n)
+    await ch
+    got = [(b.meta[f]["byp_awb"], b.meta[f]["byp_ae"]) for f in range(n)]
+    assert got == want, f"bypass per frame {got}"
+    for f in range(n):
+        m = b.meta[f]
+        p = frames[f] if m["byp_awb"] else model(frames[f], m["phase"], m["black"],
+                                                 m["g_r"], m["g_g"], m["g_b"], ONE)
+        exp = p if m["byp_ae"] else np.minimum((p * m["dg"] + 512) >> 10, PMAX)
+        bad = np.argwhere(exp != b.out[f])
+        assert bad.size == 0, f"frame {f} bypass {got[f]}: {len(bad)} mismatches, first {bad[:3].tolist()}"
+        if m["byp_awb"] and m["byp_ae"]:
+            assert np.array_equal(b.out[f], frames[f])
+    assert await axil_read(dut, "awb", AWB_BYPASS) == 0
+    assert await axil_read(dut, "ae", AE_BYPASS) == 0
+
+
+@cocotb.test()
+async def test_bypass_ae_sensor(dut):
+    """AE BYPASS stops every sensor write (manual and auto); clearing it resynchronises and
+    writes the integration time and analog gain again, even if they did not change."""
+    b = await start(dut)
+    rng = np.random.default_rng(9)
+    await axil_write(dut, "awb", AWB_CTRL, 0b0110)              # AWB off
+    await axil_write(dut, "ae", AE_MINCNT, 16)
+    await axil_write(dut, "ae", AE_MAN_LINES, 500)
+    await axil_write(dut, "ae", AE_MAN_AG, 0x0800)              # 2.0 -> coarse 2, fine 0 -> 0x2020
+    await axil_write(dut, "ae", AE_CTRL, 0b1001101)             # enable, manual, sensor, hold, analog
+    await wait_sensor_commits(dut, 1)
+    assert int(dut.sens_exp.value) == 500 and int(dut.sens_gain.value) == 0x2020
+    w0 = (await axil_read(dut, "ae", AE_I2C_STAT)) & 0xFFFF
+    c0 = int(dut.sens_commits.value)
+
+    await axil_write(dut, "ae", AE_BYPASS, 1)
+    await axil_write(dut, "ae", AE_MAN_LINES, 900)              # would be written without BYPASS
+    await axil_write(dut, "ae", AE_MAN_AG, 0x0C00)              # 3.0
+    await run_frames(b, lambda f: rand_frame(rng), 2)
+    await axil_write(dut, "ae", AE_CTRL, 0b1001111)             # auto as well, dark scene
+    await run_frames(b, lambda f: rand_frame(rng, 0, 64), 3)
+    await ClockCycles(dut.aclk, 30000)
+    assert (await axil_read(dut, "ae", AE_I2C_STAT)) & 0xFFFF == w0, "AE wrote while bypassed"
+    assert int(dut.sens_commits.value) == c0
+    assert int(dut.sens_exp.value) == 500 and int(dut.sens_gain.value) == 0x2020
+    assert await axil_read(dut, "ae", AE_BYPASS) == 0x101
+
+    # back to the old manual values, clear BYPASS: both are written once more
+    await axil_write(dut, "ae", AE_MAN_LINES, 500)
+    await axil_write(dut, "ae", AE_MAN_AG, 0x0800)
+    await axil_write(dut, "ae", AE_CTRL, 0b1001101)
+    await axil_write(dut, "ae", AE_BYPASS, 0)
+    await run_frames(b, lambda f: rand_frame(rng), 2)
+    await wait_sensor_commits(dut, c0 + 1)
+    st = await axil_read(dut, "ae", AE_I2C_STAT)
+    assert st & 0xFFFF == w0 + 1, f"writes {st & 0xFFFF}, expected {w0 + 1}"
+    assert (st >> 16) == 0, hex(st)
+    assert int(dut.sens_exp.value) == 500 and int(dut.sens_gain.value) == 0x2020
+    assert await axil_read(dut, "ae", AE_BYPASS) == 0
+    assert int(dut.bus_errors.value) == 0

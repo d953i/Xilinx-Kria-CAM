@@ -13,6 +13,12 @@
 // The parent supplies gain4/offset for the beat entering the pipeline (they
 // may change on an SOF beat) and gets that beat and its position/colour to
 // collect statistics.
+//
+// bypass (also per beat, latched by the parent on SOF): the beat leaves the
+// pipeline unmodified. Its raw TDATA (padding bits included) travels through
+// the same four stages next to the arithmetic and replaces the result at the
+// output, so a frame is either fully processed or fully raw and the latency
+// does not change.
 module isp_px_gain #
 (
     parameter PPC     = 2,
@@ -44,6 +50,7 @@ module isp_px_gain #
     input  wire [1:0]           cfa_phase,
     input  wire [4*GW-1:0]      gain4,      // {B, Gb, Gr, R}
     input  wire [BPC-1:0]       offset,
+    input  wire                 bypass,     // 1: pass this beat through unmodified
 
     // beat entering the pipeline (after the skid buffer)
     output wire                 fire,       // beat accepted into the pipeline
@@ -120,6 +127,9 @@ reg [GW-1:0]   g1   [0:PPC-1];
 reg [PW-1:0]   m2   [0:PPC-1];
 reg [PW-1:0]   p3   [0:PPC-1];
 reg [BPC-1:0]  o4   [0:PPC-1];
+reg [TDATA_W-1:0] td1, td2, td3, td4;       // raw beat, for bypass
+reg            bp1, bp2, bp3, bp4;
+wire [TDATA_W-1:0] o_tdata;                 // processed beat
 
 genvar k;
 generate
@@ -141,12 +151,21 @@ for (k = 0; k < PPC; k = k + 1) begin : g_px
             o4[k]  <= (p_shift > {{GW{1'b0}}, PMAX}) ? PMAX : p_shift[BPC-1:0];
         end
     end
-    assign m_tdata[k*BPC +: BPC] = o4[k];
+    assign o_tdata[k*BPC +: BPC] = o4[k];
 end
 if (TDATA_W > PPC*BPC) begin : g_pad
-    assign m_tdata[TDATA_W-1:PPC*BPC] = {(TDATA_W-PPC*BPC){1'b0}};
+    assign o_tdata[TDATA_W-1:PPC*BPC] = {(TDATA_W-PPC*BPC){1'b0}};
 end
 endgenerate
+
+always @(posedge clk) begin
+    if (ce) begin
+        td1 <= in_tdata; td2 <= td1; td3 <= td2; td4 <= td3;
+        bp1 <= bypass;   bp2 <= bp1; bp3 <= bp2; bp4 <= bp3;
+    end
+end
+
+assign m_tdata = bp4 ? td4 : o_tdata;
 
 always @(posedge clk) begin
     if (rst) begin

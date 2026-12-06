@@ -27,6 +27,10 @@ if {![info exists AE_AWB]} { set AE_AWB 1 }
 # (0 = cut RAW10 to RAW8 before the demosaic, as before)
 if {![info exists ISP_10BIT]} { set ISP_10BIT 1 }
 
+# Appended to the project name Kria-<CAMERA> (and its folder) to keep test builds apart from the main one,
+# e.g. "_bypass" -> Kria-IAS-AR1335_bypass. Empty = the name _build_scripts/configure_UbuntuBase.sh uses.
+if {![info exists PROJECT_SUFFIX]} { set PROJECT_SUFFIX "" }
+
 ######################## Project Global Variables ##############################
 set OS [lindex $tcl_platform(os) 0]
 
@@ -68,7 +72,7 @@ puts stdout "srcRoot is ${srcRoot}"
 #return -code 1
 
 #set origin_dir "."
-set ProjectName Kria-${CAMERA}
+set ProjectName Kria-${CAMERA}${PROJECT_SUFFIX}
 set ProjectFolder $ProjectName
 set ProjectIPRepos ${srcRoot}/_ip_repos/
 
@@ -519,9 +523,10 @@ if {($::CAMERA == "IAS-AR1335") && ($::AE_AWB == 1)} {
 
     create_bd_cell -type module -reference isp_awb isp_awb_0
     create_bd_cell -type module -reference isp_ae isp_ae_0
-    # CFA phase 0 = RGGB, as configure_ar1335_ias.sh sets the pipeline (SRGGB10) and v_demosaic is programmed
+    # CFA phase 1 = GRBG: the AR1335 driver sets SGRBG10 (whatever media-ctl asks for) and v_demosaic is
+    # programmed to match (checked on the KV260). Both blocks come out of reset in BYPASS (Verilog default).
     set_property -dict [list CONFIG.PPC $isp_ppc CONFIG.BPC 10 CONFIG.TUSER_W 1 CONFIG.TDEST_W 10 \
-        CONFIG.BAYER_DEFAULT 0] [get_bd_cells isp_awb_0]
+        CONFIG.BAYER_DEFAULT 1] [get_bd_cells isp_awb_0]
     set_property -dict [list CONFIG.PPC $isp_ppc CONFIG.BPC 10 CONFIG.TUSER_W 1 CONFIG.TDEST_W 10 \
         CONFIG.CLK_HZ 300000000 CONFIG.LINES_MAX_DEFAULT $isp_lines_max CONFIG.LINES_DEFAULT $isp_lines] [get_bd_cells isp_ae_0]
 

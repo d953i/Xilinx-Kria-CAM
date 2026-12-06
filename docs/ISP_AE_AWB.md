@@ -25,11 +25,14 @@ right after the scaler at 0xA004_0000. The interrupts take the next `concat_irq2
 
 Out of reset, with no software involvement:
 
-* AWB runs in auto mode: gray-world with the RGGB CFA phase and black level 0. The KV260 pipeline actually
-  runs GRBG (see `BAYER` below), so run `configure_ae_awb.sh`, which sets GRBG, before judging the colours.
-* AE runs in auto mode with digital gain only. The target mean is 256 (25 % of RAW10).
-* Direct sensor writes from AE are **off**. The sensor keeps the integration time its mode table programs
-  (3118 of 3150 lines in the 4K/12MP/13MP modes, which is nearly the whole frame time).
+* Both blocks are in **BYPASS** (`BYPASS_DEFAULT = 1`): the video passes unmodified and AE writes nothing to
+  the sensor, so the raw sensor image reaches the demosaic. Statistics run. `configure_ae_awb.sh` clears BYPASS
+  and sets up the blocks; see [Bypass](#bypass-0x78-in-both-blocks).
+* Once BYPASS is cleared without further setup: AWB runs in auto mode, gray-world with black level 0 and the CFA
+  phase of `BAYER_DEFAULT` (GRBG in the KV260 build, see `BAYER` below). AE runs in auto mode with digital gain
+  only, target mean 256 (25 % of RAW10).
+* Direct sensor writes from AE are **off** (CTRL.SENSOR = 0). The sensor keeps the integration time its mode table
+  programs (3118 of 3150 lines in the 4K/12MP/13MP modes, which is nearly the whole frame time).
   Once SENSOR is on, AE also drives the sensor's analog gain (CTRL.AGAIN, on out of reset).
 
 ## Files
@@ -93,7 +96,7 @@ with `BLACK = 0`.
 
 | Offset | Name | Bits | Reset | Description |
 | --- | --- | --- | --- | --- |
-| 0x00 | CTRL | [0] ENABLE, [1] AUTO, [3:2] BAYER, [4] IRQ_EN | 0x03 | ENABLE = 0 is pass-through. AUTO = 0 applies the GAIN_R/G/B registers. |
+| 0x00 | CTRL | [0] ENABLE, [1] AUTO, [3:2] BAYER, [4] IRQ_EN | 0x03 (KV260 build 0x07: `BAYER_DEFAULT` 1) | ENABLE = 0 is pass-through. AUTO = 0 applies the GAIN_R/G/B registers. |
 | 0x04 | STATUS | [0] FRAME (W1C), [1] UPDATED (W1C), [8] BUSY (RO) | 0 | FRAME: new statistics are ready. `irq = IRQ_EN & FRAME`. |
 | 0x08 | BLACK | [9:0] | 0 | Black level subtracted before the gains |
 | 0x0C | THRESH | [9:0] LOW, [25:16] HIGH | 8 / 999 | Raw value range counted in the statistics |
@@ -110,6 +113,7 @@ with `BLACK = 0`.
 | 0x4C/50/54 | COUNT_R/G/B | RO | | Last frame's pixel counts |
 | 0x58 | FRAME_COUNT | RO | | Frames seen |
 | 0x5C | FRAME_SIZE | [15:0] width, [31:16] lines, RO | | Measured from the stream |
+| 0x78 | BYPASS | [0] BYPASS, [8] ACTIVE (RO) | 0x101 | See [Bypass](#bypass-0x78-in-both-blocks) |
 | 0x7C | ID | RO | 0x41574231 | "AWB1" |
 
 ## Auto exposure (`isp_ae`)
@@ -227,7 +231,38 @@ integration time and (with AGAIN) the analog gain. `ar1335_set_fps()` used to wr
 | 0x64 | GAIN_REG | [15:0] register, [31:16] GAIN_BASE | 0x305E / 0x2000 | Sensor gain register and the value the analog code (bits [6:0]) is ORed into |
 | 0x68 | AGAIN | [15:0] | 1.0 | Manual analog gain, Q6.10, rounded down to a sensor step |
 | 0x6C | CUR_AGAIN | [15:0] gain, [31:16] code, RO | | Analog gain commanded (Q6.10, after rounding) and the last value written to GAIN_REG (0 = none yet) |
+| 0x78 | BYPASS | [0] BYPASS, [8] ACTIVE (RO) | 0x101 | See below |
 | 0x7C | ID | RO | 0x41455F31 | "AE_1" |
+
+### Bypass (0x78 in both blocks)
+
+BYPASS takes a block out of the picture completely, for image tests:
+
+* **Video.** From the next frame start the block outputs each beat exactly as it came in: TDATA bit for bit
+  (padding included), TUSER, TDEST and TLAST unchanged. The raw beat travels through the same four pipeline
+  stages next to the arithmetic and replaces its result at the output, so the latency stays the same and a
+  frame is never mixed: it is either fully processed or fully raw. ACTIVE (bit 8) shows the state of the frame
+  in the block now; it follows BYPASS at the next SOF.
+* **AE and the sensor.** While BYPASS is set, AE stops its control loop and writes nothing to the sensor,
+  in auto or manual mode (a sequence already started finishes). The sensor keeps its last values; Linux can
+  set exposure and gain through the driver or `i2ctransfer` without AE undoing it. Clearing BYPASS
+  resynchronises: AE computes E from its last lines and gains and writes the integration time and the analog
+  gain again on the next update, even if they did not change.
+* **Statistics** keep running in both blocks (they are taken from the input), so the raw means, counts and
+  frame size can still be read.
+* ENABLE = 0 is different: the block still runs its datapath with unity gains (also bit-exact), and AE in
+  manual sensor mode still writes the sensor.
+
+`_build_scripts/_configs_v4l2/configure_ae_awb.sh bypass [awb|ae]` and `... normal [awb|ae]` set and clear it;
+the normal setup also clears it. Out of reset both blocks are bypassed (`BYPASS_DEFAULT = 1` in both modules;
+set it to 0 to start with processing on).
+
+Checked on the KV260 (2026-12-05, `Kria-IAS-AR1335_bypass`, 4208x3120 at 30 fps): after boot both blocks read
+0x101, AE had sent no I2C sequence and the sensor kept the driver's 3118 lines and gain; the image was the raw
+sensor picture (dark, green). `configure_ae_awb.sh` turned processing on (R/G/B output means 123/121/123).
+`configure_ae_awb.sh bypass` while streaming took effect at the next frame and the AE sequence count and the
+sensor's 0x0202/0x305E stayed unchanged for the next 4 s; `bypass awb` alone kept AE converging (mean 255) with
+raw colours.
 
 ## Using it on the KV260 (Ubuntu from `_build_scripts`)
 
@@ -307,6 +342,9 @@ vivado -mode batch -source D:/Projects/_github/Xilinx-Kria-CAM/scripts/build_pro
 
 This creates `Kria-IAS-AR1335/` (it deletes an existing folder of that name first) and builds
 `Kria-IAS-AR1335.runs/impl_1/bd_wrapper.bit`, `bd_wrapper.xsa`, `timing_summary.rpt` and `utilization.rpt`.
+Test builds keep the standard name with a suffix (third argument), next to the main project in the same folder:
+`-tclargs IAS-AR1335 4K-UHD _bypass` builds `Kria-IAS-AR1335_bypass/` and leaves `Kria-IAS-AR1335/` alone;
+`_build_scripts` picks it with `VivadoProject=Kria-IAS-AR1335_bypass ./configure_UbuntuBase.sh`.
 The 4K-UHD build needs `CSI_BUF_DEPTH 4096`. With 8192 the CSI-2 RX 6.0 line buffer becomes a cascade of 8 block RAMs,
 which misses 300 MHz on the -2LV part by 0.33 ns. A 4096-word buffer still holds a full 13MP line.
 For the same reason `v_demosaic` and `v_gamma_lut` use `MAX_COLS 4224` (the AR1335's widest line is 4208 pixels).
@@ -324,7 +362,8 @@ python run_sim.py               # PPC=2 (4K-UHD configuration)
 ISP_PPC=1 python run_sim.py     # PPC=1 (FullHD configuration)
 ```
 
-The tests cover the following, each with random input gaps and random output back-pressure:
+The tests cover the following, each with random input gaps and random output back-pressure. Except for
+`test_bypass_video`, each test first clears BYPASS in both blocks (they come out of reset bypassed).
 
 * `test_ids_and_bypass`: register IDs, bit-exact pass-through when disabled, and TUSER/TLAST/TDEST handling.
 * `test_manual_gains_exact`: manual WB gains, black level, CFA phase and digital gain, bit-exact against a
@@ -340,3 +379,9 @@ The tests cover the following, each with random input gaps and random output bac
   lines, in one grouped hold.
 * `test_i2c_shared_bus`: the writer waits while the other master owns the bus, then writes correctly.
   Also covers the optional mux select.
+* `test_bypass_video`: both blocks come out of reset bypassed (BYPASS reads 0x101, the first frames are raw).
+  BYPASS of each block is then cleared and set in the middle of frames, separately and together.
+  Every frame is either processed or raw as a whole, the switch lands on the next SOF, the output matches the
+  model of the blocks that were active (raw input when both are bypassed), and ACTIVE reads back.
+* `test_bypass_ae_sensor`: with AE bypassed, new manual values and then auto mode on a dark scene produce no
+  I2C sequence. Clearing BYPASS writes the unchanged integration time and analog gain once more.

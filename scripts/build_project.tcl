@@ -7,13 +7,18 @@
 #   vivado -mode batch -source D:/Projects/_github/Xilinx-Kria-CAM/scripts/build_project.tcl
 #   vivado -mode batch -source D:/Projects/_github/Xilinx-Kria-CAM/scripts/build_project.tcl -tclargs IAS-AR1335 FullHD
 #
+# A third argument is a suffix for test builds, so they sit next to the main project in the same folder
+# instead of replacing it (the suffix is part of the project and folder name):
+#   vivado -mode batch -source .../build_project.tcl -tclargs IAS-AR1335 4K-UHD _bypass   -> Kria-IAS-AR1335_bypass
+#
 # Outputs, where _build_scripts/configure_UbuntuBase.sh picks them up ($VivadoFolder/$VivadoProject):
-#   Kria-<CAMERA>/Kria-<CAMERA>.runs/impl_1/bd_wrapper.bit
-#   Kria-<CAMERA>/bd_wrapper.xsa
+#   Kria-<CAMERA><SUFFIX>/Kria-<CAMERA><SUFFIX>.runs/impl_1/bd_wrapper.bit
+#   Kria-<CAMERA><SUFFIX>/bd_wrapper.xsa
 #
 
 if {[info exists argv] && [llength $argv] >= 1} { set CAMERA [lindex $argv 0] }
 if {[info exists argv] && [llength $argv] >= 2} { set MODE   [lindex $argv 1] }
+if {[info exists argv] && [llength $argv] >= 3} { set PROJECT_SUFFIX [lindex $argv 2] }
 if {![info exists BUILD_JOBS]} { set BUILD_JOBS 8 }
 
 source [file join [file dirname [file normalize [info script]]] create_project.tcl]

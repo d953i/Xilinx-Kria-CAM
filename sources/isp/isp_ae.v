@@ -28,6 +28,12 @@
 // the AXI IIC pins, IIC_M goes to the pads; the two masters are wired-AND and
 // the internal writer waits for bus free / handles arbitration loss.
 //
+// BYPASS (0x78) bit 0: from the next SOF the video leaves unmodified (raw TDATA,
+// TUSER/TDEST/TLAST as received, same latency), and from now on the control loop
+// stops and nothing is written to the sensor (auto or manual); statistics keep
+// running. Clearing it resynchronises E from the sensor state and rewrites both
+// the integration time and the analog gain on the next update.
+//
 // Gains are unsigned Q6.10 (0x0400 = 1.0). Register map: docs/ISP_AE_AWB.md.
 module isp_ae #
 (
@@ -49,6 +55,8 @@ module isp_ae #
     parameter GAIN_REG_DEFAULT = 16'h305E, // AR1335 global_gain (as the driver's set_gain)
     parameter GAIN_BASE_DEFAULT = 16'h2000,// global_gain bits [15:7]: sensor digital gain 64/64
     parameter AGAIN_MAX_DEFAULT = 16'h1F00,// 7.75 = 4 x (1 + 15/16), the driver's max_again
+    parameter BYPASS_DEFAULT   = 1,        // 1: bypassed out of reset (video raw, no sensor writes)
+                                           //    until software clears BYPASS
     parameter I2C_HZ           = 100000
 )
 (
@@ -166,6 +174,8 @@ isp_axil_regs #(.AW(8)) u_regs (
 );
 
 reg            c_en, c_auto, c_sensor, c_hold, c_irq_en, c_mux, c_again;
+reg            c_bypass;        // BYPASS[0]: video raw from the next SOF, no sensor writes
+reg            act_bypass;      // bypass state of the current frame
 reg  [GW-1:0]  c_agmin, c_agmax, man_ag;
 reg  [15:0]    c_gain_reg, c_gain_base;
 reg  [BPC-1:0] c_target, c_sat_th;
@@ -215,6 +225,7 @@ always @(posedge aclk) begin
         c_irq_en   <= 1'b0;
         c_mux      <= 1'b0;
         c_again    <= 1'b1;
+        c_bypass   <= (BYPASS_DEFAULT != 0);
         c_agmin    <= ONE;
         c_agmax    <= AGMX_D;
         man_ag     <= ONE;
@@ -279,6 +290,7 @@ always @(posedge aclk) begin
             6'd15: begin c_agmin <= wr_data[15:0]; c_agmax <= wr_data[31:16]; end
             6'd25: begin c_gain_reg <= wr_data[15:0]; c_gain_base <= wr_data[31:16]; end
             6'd26: man_ag <= wr_data[15:0];
+            6'd30: c_bypass <= wr_data[0];
             default: ;
             endcase
         end
@@ -315,6 +327,7 @@ always @(*) begin
     6'd25: rd_data = {c_gain_base, c_gain_reg};
     6'd26: rd_data = {16'd0, man_ag};
     6'd27: rd_data = {code_valid ? code_wr : 16'd0, again_cur};
+    6'd30: rd_data = {23'd0, act_bypass, 7'd0, c_bypass};
     6'd31: rd_data = ID;
     default: rd_data = 32'd0;
     endcase
@@ -332,12 +345,20 @@ wire          dg_apply = !c_en || !c_auto || (dg_wait == 8'd0);
 wire [GW-1:0] pend_dg  = !c_en ? ONE : (c_auto ? dg_next : man_dg);
 wire [GW-1:0] use_dg   = (in_sof && dg_apply) ? pend_dg : act_dg;
 wire          sof_fire = fire && in_sof;
+wire          use_bypass = in_sof ? c_bypass : act_bypass;
 
 always @(posedge aclk) begin
     if (rst)
         act_dg <= ONE;
     else if (sof_fire && dg_apply)
         act_dg <= pend_dg;
+end
+
+always @(posedge aclk) begin
+    if (rst)
+        act_bypass <= (BYPASS_DEFAULT != 0);
+    else if (sof_fire)
+        act_bypass <= c_bypass;
 end
 
 isp_px_gain #(
@@ -352,6 +373,7 @@ isp_px_gain #(
     .cfa_phase(2'b00),
     .gain4({4{use_dg}}),
     .offset({BPC{1'b0}}),
+    .bypass(use_bypass),
     .fire(fire), .in_tdata(in_tdata), .in_tlast(in_tlast), .in_sof(in_sof), .in_x(in_x), .in_y(in_y), .in_color(in_color)
 );
 
@@ -526,6 +548,7 @@ reg  [4:0]  fst;
 reg         issued;
 reg  [7:0]  per_cnt;
 reg         sensor_prev, auto_prev, again_prev;
+reg         bypass_prev;        // the loop was halted by BYPASS since the last resync
 reg  [47:0] num;
 reg  [39:0] e_tgt, e_next, e_min, e_max, e_bo;
 reg  [39:0] la;                 // lines x analog gain in effect (Q.10)
@@ -580,6 +603,7 @@ always @(posedge aclk) begin
     if (rst) begin
         fst <= F_IDLE; issued <= 1'b0; alu_op <= 1'b0; alu_a <= 48'd0; alu_b <= 32'd0;
         per_cnt <= 8'd0; sensor_prev <= 1'b0; auto_prev <= 1'b0; again_prev <= 1'b0;
+        bypass_prev <= 1'b0;
         num <= 48'd0; e_tgt <= 40'd0; e_next <= 40'd0; e_min <= 40'd0; e_max <= 40'd0; e_bo <= 40'd0;
         la <= 40'd0; g_min <= 32'd0; g_max <= 32'd0; g_tot <= 24'd0;
         a_req <= ONE; a_q <= ONE; a_code <= 7'd0; a_full <= 16'd0;
@@ -612,7 +636,7 @@ always @(posedge aclk) begin
                 dg_wait <= 8'd0;
                 if (again_on)
                     again_cur <= man_aq[15:0];
-                if (c_sensor && !i2c_req && !i2c_busy &&
+                if (c_sensor && !c_bypass && !i2c_req && !i2c_busy &&
                     (man_lines != lines_wr || (c_again && (!code_valid || man_code != code_wr)))) begin
                     i2c_val     <= man_lines;           // manual sensor exposure / analog gain
                     i2c_gval    <= man_code;
@@ -651,15 +675,22 @@ always @(posedge aclk) begin
         F_CHK: begin
             sat_over  <= sat_hit;
             converged <= (err_r <= tol_q4);
-            if (!c_en) begin
+            if (!c_en || c_bypass) begin
+                if (c_bypass)
+                    bypass_prev <= 1'b1;                 // resync when BYPASS is cleared
                 fst <= F_IDLE;
-            end else if (!c_auto || c_sensor != sensor_prev || c_auto != auto_prev || c_again != again_prev) begin
+            end else if (!c_auto || c_sensor != sensor_prev || c_auto != auto_prev || c_again != again_prev ||
+                         bypass_prev) begin
                 sensor_prev <= c_sensor;
                 auto_prev   <= c_auto;
                 again_prev  <= c_again;
+                bypass_prev <= 1'b0;
                 per_cnt     <= 8'd0;
-                if (c_sensor != sensor_prev || c_again != again_prev)
+                if (c_sensor != sensor_prev || c_again != again_prev || bypass_prev)
                     code_valid <= 1'b0;                  // (re)write the analog gain
+                if (bypass_prev)
+                    lines_wr <= 16'd0;                   // and the integration time: the sensor
+                                                         // may have been set by hand meanwhile
                 fst <= F_RESYNC;                         // E = L * A * current gain
             end else if (per_cnt + 8'd1 < per_eff) begin
                 per_cnt <= per_cnt + 8'd1;

@@ -9,6 +9,9 @@
 // clamped to [GAIN_MIN, GAIN_MAX] and smoothed (gain += (target - gain) >> SPEED).
 // New gains take effect at a frame start (SOF), never mid-frame.
 //
+// BYPASS (0x78) bit 0: from the next SOF the video leaves unmodified (raw TDATA,
+// TUSER/TDEST/TLAST as received, same latency); statistics keep running.
+//
 // Gains are unsigned Q6.10 (0x0400 = 1.0). Register map: docs/ISP_AE_AWB.md.
 module isp_awb #
 (
@@ -19,7 +22,9 @@ module isp_awb #
     parameter ENABLE_DEFAULT = 1,
     parameter AUTO_DEFAULT   = 1,
     parameter BAYER_DEFAULT  = 0,      // 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR (match v_demosaic)
-    parameter BLACK_DEFAULT  = 0
+    parameter BLACK_DEFAULT  = 0,
+    parameter BYPASS_DEFAULT = 1       // 1: video passes through unmodified out of reset until
+                                       //    software clears BYPASS (configure_ae_awb.sh does)
 )
 (
     (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axis:m_axis:s_axi, ASSOCIATED_RESET aresetn" *)
@@ -96,6 +101,7 @@ isp_axil_regs #(.AW(8)) u_regs (
 );
 
 reg            c_en, c_auto, c_irq_en;
+reg            c_bypass;                  // BYPASS[0]: requested, takes effect at the next SOF
 reg  [1:0]     c_bayer;
 reg  [BPC-1:0] c_black, c_lo, c_hi;
 reg  [2:0]     c_speed;
@@ -117,6 +123,7 @@ reg  [GW-1:0]  a_r, a_b;                  // auto gains (R, B; G = man_g)
 reg  [GW-1:0]  act_r, act_g, act_b;       // applied in the current frame
 reg  [BPC-1:0] act_black;
 reg  [1:0]     act_bayer;
+reg            act_bypass;                // bypass state of the current frame
 reg            upd_pulse;
 wire           fsm_busy;
 
@@ -124,6 +131,7 @@ always @(posedge aclk) begin
     if (rst) begin
         c_en      <= (ENABLE_DEFAULT != 0);
         c_auto    <= (AUTO_DEFAULT != 0);
+        c_bypass  <= (BYPASS_DEFAULT != 0);
         c_irq_en  <= 1'b0;
         c_bayer   <= BAYER_D;
         c_black   <= BLACK_D;
@@ -162,6 +170,7 @@ always @(posedge aclk) begin
             6'd12: begin roi_x0 <= wr_data[15:0]; roi_x1 <= wr_data[31:16]; end
             6'd13: begin roi_y0 <= wr_data[15:0]; roi_y1 <= wr_data[31:16]; end
             6'd14: c_min_cnt <= wr_data;
+            6'd30: c_bypass <= wr_data[0];
             default: ;
             endcase
         end
@@ -193,6 +202,7 @@ always @(*) begin
     6'd21: rd_data = snap_cb;
     6'd22: rd_data = frame_cnt;
     6'd23: rd_data = {snap_h, snap_w};
+    6'd30: rd_data = {23'd0, act_bypass, 7'd0, c_bypass};
     6'd31: rd_data = ID;
     default: rd_data = 32'd0;
     endcase
@@ -217,16 +227,19 @@ wire [GW-1:0]  use_g     = in_sof ? pend_g     : act_g;
 wire [GW-1:0]  use_b     = in_sof ? pend_b     : act_b;
 wire [BPC-1:0] use_black = in_sof ? pend_black : act_black;
 wire [1:0]     use_bayer = in_sof ? c_bayer    : act_bayer;
+wire           use_bypass = in_sof ? c_bypass  : act_bypass;
 
 always @(posedge aclk) begin
     if (rst) begin
         act_r <= ONE; act_g <= ONE; act_b <= ONE;
         act_black <= {BPC{1'b0}};
         act_bayer <= BAYER_D;
+        act_bypass <= (BYPASS_DEFAULT != 0);
     end else if (fire && in_sof) begin
         act_r <= pend_r; act_g <= pend_g; act_b <= pend_b;
         act_black <= pend_black;
         act_bayer <= c_bayer;
+        act_bypass <= c_bypass;
     end
 end
 
@@ -242,6 +255,7 @@ isp_px_gain #(
     .cfa_phase(use_bayer),
     .gain4({use_b, use_g, use_g, use_r}),
     .offset(use_black),
+    .bypass(use_bypass),
     .fire(fire), .in_tdata(in_tdata), .in_tlast(in_tlast), .in_sof(in_sof), .in_x(in_x), .in_y(in_y), .in_color(in_color)
 );
 
