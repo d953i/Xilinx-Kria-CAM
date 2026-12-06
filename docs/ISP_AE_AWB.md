@@ -8,8 +8,8 @@ gamma LUT stay 10-bit too, and the data is cut to 8 bits only after the gamma LU
 
 ```
 AR1335 --MIPI 4L RAW10--> mipi_csi2_rx_subsyst_0 --video_out--> isp_awb_0 --> isp_ae_0 --> axis_subset_conv0 (RAW10)
-                                                                   |            |   --> v_demosaic (10) --> v_gamma_lut (10) --> axis_subset_conv1 (10->8)
-                                                                   |            |   --> CSC --> scaler --> v_frmbuf_wr
+                                                                   |            |   --> v_demosaic (10) --> isp_ccm_0 (10) --> v_gamma_lut (10)
+                                                                   |            |   --> axis_subset_conv1 (10->8) --> scaler --> v_frmbuf_wr
                                                          AXI-Lite + irq   AXI-Lite + irq
                                                                                 |
                                iic2cam (AXI IIC, Linux) --IIC_S--> isp_ae_0 --IIC_M--> IIC_CAM pads --> AR1335
@@ -289,11 +289,11 @@ yavta scripts work unchanged, because the device tree still links `mipi_csi2_rx`
   AWB (GRBG, black level, speed), and turns AE on with control of the sensor's integration time and analog gain.
   Every setting can be overridden through an environment variable
   (`AE_SENSOR=0`, `AE_AGAIN=0`, `AE_TARGET=320`, `AWB_BAYER=0`, `AE_LINES_MAX=1573` for 1080p60, ...).
-* **`_configs_v4l2/v4l2_ar1335.sh`.** Keep the CSC controls at 50, which is unity. The VPSS CSC driver scales the
-  colour matrix by `(2*v+20)/120` for brightness and for each RGB gain, so the old 100/100 setting gave 3.36x
-  and, with AE holding the RAW mean at 25 %, a white picture. The driver also keeps the previous matrix when a
-  stream starts with unity controls after one with other values (`k_hw` is not reset on stream off);
-  re-running `configure_ar1335_ias.sh` (media-ctl resets the CSC) clears it.
+* **`_configs_v4l2/v4l2_ar1335.sh`.** The colour correction matrix (`isp_ccm`, [ISP_CCM.md](ISP_CCM.md)) replaced
+  the VPSS CSC; on bitstreams from before it, keep the CSC controls at 50, which is unity. The VPSS CSC driver
+  scales the colour matrix by `(2*v+20)/120` for brightness and for each RGB gain, so the old 100/100 setting
+  gave 3.36x and, with AE holding the RAW mean at 25 %, a white picture. The script only sets them when the
+  CSC exists.
 * **media-ctl and AE.** Setting the sensor format reprograms the mode table: `0x0202 = 3118` and
   `0x305E = 0x2010` (analog gain 1.0). AE sends the integration time and the analog gain only when its values
   change, so after `configure_ar1335_ias.sh` it kept its last values while the sensor ran the mode table's. At
@@ -327,7 +327,8 @@ bitstream of any size works. The old fixed `bit_size=0x7723bc` is gone.
 
 `ISP_10BIT 1` (the default in `create_project.tcl`) builds `v_demosaic` and `v_gamma_lut` with
 `MAX_DATA_WIDTH 10`. `axis_subset_conv0` passes the RAW10 data through unchanged, and a new
-`axis_subset_conv1` between the gamma LUT and the CSC keeps the upper 8 bits of each colour.
+`axis_subset_conv1` between the gamma LUT and the scaler keeps the upper 8 bits of each colour (the colour
+matrix before the gamma LUT works on the 10 bits).
 `ISP_10BIT 0` gives the old pipeline: RAW10 cut to RAW8 before the demosaic.
 
 Why: a gamma curve stretches the dark end. When the cut to 8 bits comes before the LUT, the darkest
@@ -343,7 +344,7 @@ Linux (`_build_scripts`, 6.1 tree):
   The demosaic driver only programs the Bayer phase.
 * The media bus formats do not change. The gamma driver forces `RBG888_1X24` on both of its pads at any
   width, so `configure_ar1335_ias.sh` keeps its Bayer format into the demosaic (the driver makes it
-  `SGRBG10_1X10`) and `RBG888_1X24` after it. The CSC, scaler, frame buffer and all capture formats stay 8-bit.
+  `SGRBG10_1X10`) and `RBG888_1X24` after it. The scaler, frame buffer and all capture formats stay 8-bit.
 * Gamma control value N gives `out = in^(N/10)`. The default 10 is linear, and larger values darken.
   `v4l2_ar1335.sh` sets all three to 5 (`in^0.5`, near the 1/2.2 display curve). AE's 25 % target then shows as
   about 50 % brightness instead of 25 %.

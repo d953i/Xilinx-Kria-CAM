@@ -21,6 +21,9 @@ AE can also set the sensor integration time over I2C. See [docs/ISP_AE_AWB.md](d
 Both blocks come out of reset in bypass (raw video, no sensor writes) until software clears their BYPASS
 register; `_build_scripts/_configs_v4l2/configure_ae_awb.sh` does.
 The demosaic and gamma LUT are 10-bit (`ISP_10BIT`); the data is cut to 8 bits after the gamma LUT.
+Between them a colour correction matrix (sources/isp/isp_ccm.v) corrects the sensor's colour crosstalk on the
+linear RGB; it replaced the VPSS CSC that sat after the gamma LUT. `_build_scripts/_configs_v4l2/configure_ccm.sh`
+loads the matrix. See [docs/ISP_CCM.md](docs/ISP_CCM.md).
 
 How to use (Vivado 2025.2):
   - Select camera by uncommenting appropriate define in create_project.tcl script

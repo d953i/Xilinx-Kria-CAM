@@ -30,6 +30,10 @@ if {![info exists AE_AWB]} { set AE_AWB 1 }
 # (0 = cut RAW10 to RAW8 before the demosaic, as before)
 if {![info exists ISP_10BIT]} { set ISP_10BIT 1 }
 
+# IAS-AR1335 and DUAL-AR1335 have a colour correction matrix (sources/isp/isp_ccm.v, docs/ISP_CCM.md) on the
+# linear RGB between v_demosaic and v_gamma_lut, in place of the VPSS CSC that sat after the gamma LUT; it takes
+# over the CSC's AXI-Lite port and address (0xA0030000). RPI-IMX219 keeps the CSC.
+
 # Appended to the project name Kria-<CAMERA> (and its folder) to keep test builds apart from the main one,
 # e.g. "_bypass" -> Kria-IAS-AR1335_bypass. Empty = the name _build_scripts/configure_UbuntuBase.sh uses.
 if {![info exists PROJECT_SUFFIX]} { set PROJECT_SUFFIX "" }
@@ -428,24 +432,40 @@ connect_bd_net [get_bd_pins xlslice_2/Dout] [get_bd_pins v_proc_ss_1/aresetn_ctr
 connect_bd_intf_net -boundary_type upper [get_bd_intf_pins vpss_interconnect/M01_AXI] [get_bd_intf_pins v_proc_ss_1/s_axi_ctrl]
 
 
+set csc_cell v_proc_ss_0             ;# colour stage after the demosaic: VPSS CSC, or isp_ccm_0 (IAS_PIPE)
 if {$::CAM_INTERFACE != "ISP"} {
     create_bd_cell -type ip -vlnv xilinx.com:ip:v_demosaic:1.1 v_demosaic_0
 
     create_bd_cell -type ip -vlnv xilinx.com:ip:v_gamma_lut:1.1 v_gamma_lut_0
 
-    create_bd_cell -type ip -vlnv xilinx.com:ip:v_proc_ss:2.3 v_proc_ss_0
-    set_property CONFIG.C_TOPOLOGY {3} [get_bd_cells v_proc_ss_0]
-
-
     connect_bd_intf_net [get_bd_intf_pins axis_subset_conv0/M_AXIS] [get_bd_intf_pins v_demosaic_0/s_axis_video]
-    connect_bd_intf_net [get_bd_intf_pins v_demosaic_0/m_axis_video] [get_bd_intf_pins v_gamma_lut_0/s_axis_video]
-    connect_bd_intf_net [get_bd_intf_pins v_gamma_lut_0/m_axis_video] [get_bd_intf_pins v_proc_ss_0/s_axis]
-    connect_bd_intf_net [get_bd_intf_pins v_proc_ss_0/m_axis] [get_bd_intf_pins v_proc_ss_1/s_axis]
+    if {$::IAS_PIPE} {
+        # Colour correction matrix on the linear RGB from the demosaic (10 bits with ISP_10BIT), before the
+        # gamma LUT; the gamma LUT then feeds the scaler directly (no VPSS CSC). Static reset like isp_awb/isp_ae.
+        create_bd_cell -type module -reference isp_ccm isp_ccm_0
+        set_property -dict [list CONFIG.PPC [expr {$::MODE == "4K-UHD" ? 2 : 1}] \
+            CONFIG.BPC [expr {$::ISP_10BIT ? 10 : 8}]] [get_bd_cells isp_ccm_0]
+        connect_bd_intf_net [get_bd_intf_pins v_demosaic_0/m_axis_video] [get_bd_intf_pins isp_ccm_0/s_axis]
+        connect_bd_intf_net [get_bd_intf_pins isp_ccm_0/m_axis] [get_bd_intf_pins v_gamma_lut_0/s_axis_video]
+        connect_bd_intf_net [get_bd_intf_pins v_gamma_lut_0/m_axis_video] [get_bd_intf_pins v_proc_ss_1/s_axis]
+        connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins isp_ccm_0/aclk]
+        connect_bd_net [get_bd_pins isp_reset/peripheral_aresetn] [get_bd_pins isp_ccm_0/aresetn]
+        set csc_cell isp_ccm_0
+        set csc_axi  isp_ccm_0/s_axi
+    } else {
+        create_bd_cell -type ip -vlnv xilinx.com:ip:v_proc_ss:2.3 v_proc_ss_0
+        set_property CONFIG.C_TOPOLOGY {3} [get_bd_cells v_proc_ss_0]
+        connect_bd_intf_net [get_bd_intf_pins v_demosaic_0/m_axis_video] [get_bd_intf_pins v_gamma_lut_0/s_axis_video]
+        connect_bd_intf_net [get_bd_intf_pins v_gamma_lut_0/m_axis_video] [get_bd_intf_pins v_proc_ss_0/s_axis]
+        connect_bd_intf_net [get_bd_intf_pins v_proc_ss_0/m_axis] [get_bd_intf_pins v_proc_ss_1/s_axis]
+        connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins v_proc_ss_0/aclk]
+        set csc_cell v_proc_ss_0
+        set csc_axi  v_proc_ss_0/s_axi_ctrl
+    }
     connect_bd_intf_net [get_bd_intf_pins v_proc_ss_1/m_axis] [get_bd_intf_pins v_frmbuf_wr_0/s_axis_video]
-    
+
     connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins v_demosaic_0/ap_clk]
     connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins v_gamma_lut_0/ap_clk]
-    connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins v_proc_ss_0/aclk]
 
     connect_irq2ps v_demosaic_0 interrupt 0
     connect_irq2ps v_gamma_lut_0 interrupt 0
@@ -475,7 +495,9 @@ if {$::CAM_INTERFACE != "ISP"} {
 
     connect_bd_net [get_bd_pins xlslice_3/Dout] [get_bd_pins v_demosaic_0/ap_rst_n]
     connect_bd_net [get_bd_pins xlslice_4/Dout] [get_bd_pins v_gamma_lut_0/ap_rst_n]
-    connect_bd_net [get_bd_pins xlslice_5/Dout] [get_bd_pins v_proc_ss_0/aresetn]
+    if {!$::IAS_PIPE} {
+        connect_bd_net [get_bd_pins xlslice_5/Dout] [get_bd_pins v_proc_ss_0/aresetn]   ;# EMIO 5 unused with isp_ccm
+    }
     
     #create_bd_cell -type ip -vlnv xilinx.com:ip:axi_interconnect:2.1 vpss_interconnect
     set_property CONFIG.NUM_MI {5} [get_bd_cells vpss_interconnect]
@@ -486,7 +508,7 @@ if {$::CAM_INTERFACE != "ISP"} {
     connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins vpss_interconnect/M04_ACLK]
     connect_bd_intf_net -boundary_type upper [get_bd_intf_pins vpss_interconnect/M02_AXI] [get_bd_intf_pins v_demosaic_0/s_axi_CTRL]
     connect_bd_intf_net -boundary_type upper [get_bd_intf_pins vpss_interconnect/M03_AXI] [get_bd_intf_pins v_gamma_lut_0/s_axi_CTRL]
-    connect_bd_intf_net -boundary_type upper [get_bd_intf_pins vpss_interconnect/M04_AXI] [get_bd_intf_pins v_proc_ss_0/s_axi_ctrl]
+    connect_bd_intf_net -boundary_type upper [get_bd_intf_pins vpss_interconnect/M04_AXI] [get_bd_intf_pins $csc_axi]
 
     connect_bd_net [get_bd_pins isp_reset/interconnect_aresetn] [get_bd_pins vpss_interconnect/M02_ARESETN]
     connect_bd_net [get_bd_pins isp_reset/interconnect_aresetn] [get_bd_pins vpss_interconnect/M03_ARESETN]
@@ -682,7 +704,7 @@ if {[llength [get_bd_cells -quiet isp_awb_0]]} {
 }
 
 group_bd_cells RESET_SLICE [get_bd_cells xlslice_0] [get_bd_cells xlslice_1] [get_bd_cells xlslice_2] [get_bd_cells xlslice_3] [get_bd_cells xlslice_4] [get_bd_cells xlslice_5]
-group_bd_cells ISP [get_bd_cells fb_interconnect]  [get_bd_cells isp_reset] [get_bd_cells v_proc_ss_1] [get_bd_cells mipi_csi2_rx_subsyst_0] [get_bd_cells RESET_SLICE] [get_bd_cells axis_subset_conv0] [get_bd_cells v_frmbuf_wr_0] [get_bd_cells v_demosaic_0] [get_bd_cells concat_irq2ps0] [get_bd_cells v_gamma_lut_0] [get_bd_cells v_proc_ss_0] [get_bd_cells vpss_interconnect] {*}$isp_extra_cells
+group_bd_cells ISP [get_bd_cells fb_interconnect]  [get_bd_cells isp_reset] [get_bd_cells v_proc_ss_1] [get_bd_cells mipi_csi2_rx_subsyst_0] [get_bd_cells RESET_SLICE] [get_bd_cells axis_subset_conv0] [get_bd_cells v_frmbuf_wr_0] [get_bd_cells v_demosaic_0] [get_bd_cells concat_irq2ps0] [get_bd_cells v_gamma_lut_0] [get_bd_cells $csc_cell] [get_bd_cells vpss_interconnect] {*}$isp_extra_cells
 if {[llength $isp0_cells]} {
     group_bd_cells ISP0 {*}$isp0_cells
 }
@@ -747,11 +769,8 @@ if {$::IAS_PIPE} {
     
     set_property -dict [list CONFIG.MAX_DATA_WIDTH {8} CONFIG.SAMPLES_PER_CLOCK {1} CONFIG.MAX_COLS {3840} CONFIG.MAX_ROWS {2160}] [get_bd_cells ISP/v_demosaic_0]
     set_property -dict [list CONFIG.MAX_DATA_WIDTH {8} CONFIG.SAMPLES_PER_CLOCK {1} CONFIG.MAX_COLS {3840} CONFIG.MAX_ROWS {2160}] [get_bd_cells ISP/v_gamma_lut_0]
-    set_property -dict [list CONFIG.C_MAX_DATA_WIDTH {8} CONFIG.C_SAMPLES_PER_CLK {1} CONFIG.C_MAX_COLS {3840} CONFIG.C_MAX_ROWS {2160}] [get_bd_cells ISP/v_proc_ss_0]
     set_property -dict [list CONFIG.C_MAX_DATA_WIDTH {8} CONFIG.C_SAMPLES_PER_CLK {1} CONFIG.C_MAX_COLS {3840} CONFIG.C_MAX_ROWS {2160}] [get_bd_cells ISP/v_proc_ss_1]
     set_property -dict [list CONFIG.AXIMM_ADDR_WIDTH {64} CONFIG.SAMPLES_PER_CLOCK {1}  CONFIG.MAX_COLS {3840} CONFIG.MAX_ROWS {2160}] [get_bd_cells ISP/v_frmbuf_wr_0]
-    set_property CONFIG.C_CSC_ENABLE_WINDOW {false} [get_bd_cells ISP/v_proc_ss_0]
-    set_property CONFIG.C_COLORSPACE_SUPPORT {2} [get_bd_cells ISP/v_proc_ss_0]
     set_property CONFIG.C_COLORSPACE_SUPPORT {2} [get_bd_cells ISP/v_proc_ss_1]
     
     create_bd_cell -type ip -vlnv xilinx.com:ip:xlslice:1.0 ISP/xlslice_0
@@ -762,8 +781,9 @@ if {$::IAS_PIPE} {
 
     # ISP_10BIT: v_demosaic and v_gamma_lut work on the full RAW10 data. The gamma LUT is what
     # spreads the dark codes apart, so the cut to 8 bits moves behind it (axis_subset_conv1 keeps
-    # the upper 8 bits of each colour). CSC, scaler, frame buffer and the Linux media bus formats
-    # (RBG888_1X24) stay 8-bit; Linux only needs xlnx,video-width = <10> on the gamma_lut ports.
+    # the upper 8 bits of each colour). isp_ccm runs at 10 bits before the gamma LUT; scaler, frame buffer
+    # and the Linux media bus formats (RBG888_1X24) stay 8-bit; Linux only needs xlnx,video-width = <10> on
+    # the gamma_lut ports.
     if {$::ISP_10BIT} {
         set_property CONFIG.MAX_DATA_WIDTH {10} [get_bd_cells ISP/v_demosaic_0]
         set_property CONFIG.MAX_DATA_WIDTH {10} [get_bd_cells ISP/v_gamma_lut_0]
@@ -771,7 +791,7 @@ if {$::IAS_PIPE} {
         create_bd_cell -type ip -vlnv xilinx.com:ip:axis_subset_converter:1.1 ISP/axis_subset_conv1
         delete_bd_objs [get_bd_intf_nets -of_objects [get_bd_intf_pins ISP/v_gamma_lut_0/m_axis_video]]
         connect_bd_intf_net [get_bd_intf_pins ISP/v_gamma_lut_0/m_axis_video] [get_bd_intf_pins ISP/axis_subset_conv1/S_AXIS]
-        connect_bd_intf_net [get_bd_intf_pins ISP/axis_subset_conv1/M_AXIS] [get_bd_intf_pins ISP/v_proc_ss_0/s_axis]
+        connect_bd_intf_net [get_bd_intf_pins ISP/axis_subset_conv1/M_AXIS] [get_bd_intf_pins ISP/v_proc_ss_1/s_axis]
         connect_bd_net [get_bd_pins ISP/v_gamma_lut_0/ap_clk] [get_bd_pins ISP/axis_subset_conv1/aclk]
         connect_bd_net [get_bd_pins ISP/v_gamma_lut_0/ap_rst_n] [get_bd_pins ISP/axis_subset_conv1/aresetn]
         set_property -dict [list CONFIG.S_TDATA_NUM_BYTES.VALUE_SRC USER CONFIG.M_TDATA_NUM_BYTES.VALUE_SRC USER] \
@@ -805,7 +825,6 @@ if {$::IAS_PIPE} {
         # 300 MHz with 10-bit data.
         set_property -dict [list CONFIG.SAMPLES_PER_CLOCK {2} CONFIG.MAX_COLS {4224} CONFIG.MAX_ROWS {4320}] [get_bd_cells ISP/v_demosaic_0]
         set_property -dict [list CONFIG.SAMPLES_PER_CLOCK {2} CONFIG.MAX_COLS {4224} CONFIG.MAX_ROWS {4320}] [get_bd_cells ISP/v_gamma_lut_0]
-        set_property -dict [list CONFIG.C_SAMPLES_PER_CLK {2} CONFIG.C_MAX_COLS {8192} CONFIG.C_MAX_ROWS {4320}] [get_bd_cells ISP/v_proc_ss_0]
         set_property -dict [list CONFIG.C_SAMPLES_PER_CLK {2} CONFIG.C_MAX_COLS {8192} CONFIG.C_MAX_ROWS {4320}] [get_bd_cells ISP/v_proc_ss_1]
         set_property -dict [list CONFIG.SAMPLES_PER_CLOCK {2}  CONFIG.MAX_COLS {8192} CONFIG.MAX_ROWS {4320}] [get_bd_cells ISP/v_frmbuf_wr_0]
         
@@ -825,7 +844,6 @@ if {$::IAS_PIPE} {
         set_property -dict [list CONFIG.CSI_BUF_DEPTH {2048}] [get_bd_cells ISP/mipi_csi2_rx_subsyst_0]
         set_property -dict [list CONFIG.SAMPLES_PER_CLOCK {1} CONFIG.MAX_COLS {3840} CONFIG.MAX_ROWS {2160}] [get_bd_cells ISP/v_demosaic_0]
         set_property -dict [list CONFIG.SAMPLES_PER_CLOCK {1} CONFIG.MAX_COLS {3840} CONFIG.MAX_ROWS {2160}] [get_bd_cells ISP/v_gamma_lut_0]
-        set_property -dict [list CONFIG.C_SAMPLES_PER_CLK {1} CONFIG.C_MAX_COLS {3840} CONFIG.C_MAX_ROWS {2160}] [get_bd_cells ISP/v_proc_ss_0]
         set_property -dict [list CONFIG.C_SAMPLES_PER_CLK {1} CONFIG.C_MAX_COLS {3840} CONFIG.C_MAX_ROWS {2160}] [get_bd_cells ISP/v_proc_ss_1]
         set_property -dict [list CONFIG.SAMPLES_PER_CLOCK {1} CONFIG.MAX_COLS {3840} CONFIG.MAX_ROWS {2160}] [get_bd_cells ISP/v_frmbuf_wr_0]
 
@@ -900,7 +918,12 @@ if { ($::CAMERA == "RPI-IMX219") || $::IAS_PIPE} {
     assign_bd_address -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_demosaic_0/s_axi_CTRL/Reg] -force
     assign_bd_address -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_frmbuf_wr_0/s_axi_CTRL/Reg] -force
     assign_bd_address -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_gamma_lut_0/s_axi_CTRL/Reg] -force
-    assign_bd_address -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_proc_ss_0/s_axi_ctrl/Reg] -force
+    if {$::IAS_PIPE} {
+        # isp_ccm at the old CSC address (_build_scripts ar1335-ias.dts: isp_ccm@a0030000)
+        assign_bd_address -offset 0xA0030000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_ccm_0/s_axi/reg0] -force
+    } else {
+        assign_bd_address -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_proc_ss_0/s_axi_ctrl/Reg] -force
+    }
     assign_bd_address -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_proc_ss_1/s_axi_ctrl/Reg] -force
     assign_bd_address -target_address_space /ISP/v_frmbuf_wr_0/Data_m_axi_mm_video [get_bd_addr_segs cpu/SAXIGP0/HPC0_DDR_LOW] -force
     exclude_bd_addr_seg [get_bd_addr_segs cpu/SAXIGP0/HPC0_QSPI] -target_address_space [get_bd_addr_spaces ISP/v_frmbuf_wr_0/Data_m_axi_mm_video]
