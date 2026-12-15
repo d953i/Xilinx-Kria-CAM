@@ -387,11 +387,11 @@ after the write response, as in the other cores).
 Review of all clock pairs on the routed d9isp_dpc design (report_cdc, methodology, synchronizer MTBF 1.3e13 years) and of
 the sources, 2026-12-15. No unsafe data crossing reported, no pin without a clock; the streams cross in FIFOs at one
 beat per clock, and no crossing looked superfluous. The first three were found by reading the code. **1 to 6 are fixed
-in the sources and simulated (2026-12-15), not yet built and not on the board; 7 is open.**
+in the sources, simulated and on the board (2026-12-15); 7 is open.**
 
 | # | Point | Fix |
 |---|---|---|
-| 1 | d9isp_csi2rx, reset while the byte clock stands still (the driver's soft reset at every stream start, sensor still off): the read side of the line buffer resets at once, the write pointer only when the byte clock returns. The pointers then differ, so the read side sends old words into the pipeline. Possibly the cause of the "Stream Line Buffer Full" at nearly every IAS1 stream start | **Done**: four-phase handshake (video `v_req` -> byte `b_ack`, both through ASYNC_REG pairs): the read side stays in reset until the write side has been in reset and has left it. New test `test_soft_reset_clock_stopped` (frame, clock stopped, soft reset, clock back, frame, three times): the committed receiver fails it ("old words with the byte clock stopped"), the new one passes |
+| 1 | d9isp_csi2rx, reset while the byte clock stands still (the driver's soft reset at every stream start, sensor still off): the read side of the line buffer resets at once, the write pointer only when the byte clock returns. The pointers then differ, so the read side sends old words into the pipeline. Suspected cause of the "Stream Line Buffer Full" at nearly every IAS1 stream start (it was not: stale ISR from the stream stop, kernel patch 0010) | **Done**: four-phase handshake (video `v_req` -> byte `b_ack`, both through ASYNC_REG pairs): the read side stays in reset until the write side has been in reset and has left it. New test `test_soft_reset_clock_stopped` (frame, clock stopped, soft reset, clock back, frame, three times): the committed receiver fails it ("old words with the byte clock stopped"), the new one passes |
 | 2 | d9isp_csi2rx event toggles are cleared by the reset on the byte side only: each one that was 1 looks like a new event in the register block (false error bits and counts) | **Done**: the toggles are not reset (initial value 0), they only stop changing in reset. The same test leaves a CRC toggle at 1 before the reset and checks that ISR stays clear |
 | 3 | d9isp_frmbuf_wr: `ap_rst_n` comes from a PS GPIO (asynchronous) into a single flop that drives about 400 others. report_cdc cannot see it (the GPIO has no clock). Gamma, demosaic and scaler synchronize theirs | **Done**: two ASYNC_REG flops, then the register that drives the core (as in d9isp_gamma) |
 | 4 | `kria_isp_csi2rx.tcl` allows the Gray-coded pointers one period of the destination clock; towards the slower byte clock that is more than one source period, so two pointer steps could overlap | **Done**: the shorter of the two periods |
@@ -408,9 +408,16 @@ Not a problem: CDC-11 (one reset into the two receivers' own synchronizers), CDC
 synchronized toggle, AMD FIFOs), CDC-6 (Gray pointers, independent toggles, quasi-static settings), TIMING-2 / -4 (clock
 wizard redefines pl_clk0, which only feeds the MMCM).
 
-Next: one build with everything (`Kria-TRIPLE-CAM_cdc`, started 2026-12-15), check that the `<cell>_cc` converters have
-the right clocks in the netlist, board test (test patterns, 30 start/stop cycles: before, 29 overflow messages on IAS1), soak.
-Then lens shading.
+Board 2026-12-15 (`Kria-TRIPLE-CAM_cdc`, WNS +0.225 / WHS +0.010 ns, all constraints met; BIN md5 99929830): test patterns
+8 of 8 identical to the earlier captures, DPC on against off identical; all three cameras 30.0 / 9.2 / 9.0 fps; 20 min soak
+and 30 start/stop cycles without a failure or receiver error bit. The receiver change did not stop the "Stream Line Buffer
+Full" at stream start (still 29 in 30 cycles): it is not a start overflow but the stale status of the frame the sensor
+finishes after stream off ([ISP_CSI2RX.md](ISP_CSI2RX.md#dropped-lines)). Fixed in the driver (_build_scripts 6.18 patch
+0010, kernel #10): 10 min soak (17999 / 5399 / 5195 frames at 29.95 / 8.98 / 8.64 fps) and 30 start/stop cycles, 0
+failures, 0 messages (the SLBF bit is still set at each stop, as expected, and cleared at the next start).
+
+Still open: check that the `<cell>_cc` converters have the right clocks in the netlist; point 7. Then lens shading
+(`Kria-TRIPLE-CAM_lsc` building).
 
 ## Phase 3: software and system features
 
