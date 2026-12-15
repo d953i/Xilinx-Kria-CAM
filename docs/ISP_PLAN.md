@@ -189,7 +189,7 @@ uses or used (CSI-2 RX, v_demosaic, VPSS, v_gamma_lut, v_frmbuf_wr).
 | HDR decompanding (PWL) | - | - | ✓ | - | - | - | ✓ |
 | RGB-IR separation | - | - | - | - | - | - | ✓ |
 | Black level correction | ✓ (one level) | - | ✓ | ✓ | - | ✓ (per channel) | ✓ |
-| Defect pixel correction | - | - | p | ✓ (dynamic) | ✓ | ✓ (5x5 median) | ✓ |
+| Defect pixel correction | ✓ (dynamic) | - | p | ✓ (dynamic) | ✓ | ✓ (5x5 median) | ✓ |
 | Linearisation / OECF / degamma LUT | - | - | - | ✓ | - | - | ✓ |
 | Lens shading correction | - | - | p | - | ✓ | - | ✓ |
 | Green imbalance (Gr/Gb) | - | - | - | - | ✓ | - | - |
@@ -297,7 +297,7 @@ Phase 1b: `Kria-TRIPLE-CAM_p1b`, every video core ours in all three pipelines, I
 | Three cameras, AE | all three at once 30.01 / 8.60 / 9.00 fps; every AE sensor request answered, none lapsed; sensor registers = V4L2 controls = AE state; IMX519 16 MP -> 1080p -> 16 MP round trip and IAS1 restart as before (kv_kae_test.sh) |
 | Resources | 52.2k LUT, 35 BRAM, 25 URAM, 276 DSP (was 60.1k / 59 / 27 / 400); the IAS1 pipeline 17.5k LUT, 62 % below the AMD cores (ISP_RESOURCES.md) |
 | IAS0 | own scaler (on the receiver's bus) and own writer together for the first time (earlier builds had one of them AMD); frame by frame against the scaler model (kv_p1_ias0.sh, model_states.py on u4x; ISP_SCALER.md "IAS0"): the AP1302 noise pattern **140 of 140 frames exact** in RGB, 4:4:4, 4:2:2 and 4:2:0 at 1:1, 960x540, 1280x720, 1366x768, 960x1080 and 1920x540. Colour bars as in the AMD-era checks: 122 of 188 (1080p in) and 63 of 88 (4096x3072 in) exact; every other frame is within 1..5 levels of a caught input picture all over the frame and repeats byte for byte (input pictures the AP1302 renders differently from stream to stream, not caught in that stream's 1:1 frames) |
-| Soak | **passed** (kv_p1_soak.sh, 2026-12-08 21:15-22:26): all three cameras in full modes, both raw ones at full resolution into memory (IAS1 4208x3120 RGB24 30.01 fps, RPi 4656x3496 RGB24 9.00 fps, IAS0 1920x1080 8.60 fps), 70.5 min: 126928 / 38081 / 36392 frames, no CSI-2 error bit on any receiver (read every minute), both AE blocks switching between two manual exposure / gain settings every 10 s: 751 + 791 sensor requests, all answered, none lapsed, the last one in the sensor registers; Linux reading both sensors' IDs over the mux meanwhile: 18482 reads, 0 failed; PL 25..28 C. Then 50 start/stop cycles of all three together: 0 failures (one "Stream Line Buffer Full" on IAS1 at the very last stop, the known stop-time message). IAS1 also keeps 30.01 fps at 5120x3840 XR30 with IAS0 streaming 3840x2160 alongside (about 2.7 GB/s into DDR) |
+| Soak | **passed** (kv_p1_soak.sh, 2026-12-08 21:15-22:26): all three cameras in full modes, both raw ones at full resolution into memory (IAS1 4208x3120 RGB24 30.01 fps, RPi 4656x3496 RGB24 9.00 fps, IAS0 1920x1080 8.60 fps), 70.5 min: 126928 / 38081 / 36392 frames, no CSI-2 error bit on any receiver (read every minute), both AE blocks switching between two manual exposure / gain settings every 10 s: 751 + 791 sensor requests, all answered, none lapsed, the last one in the sensor registers; Linux reading both sensors' IDs over the mux meanwhile: 18482 reads, 0 failed; PL 25..28 C. Then 50 start/stop cycles of all three together: 0 failures. Corrected 2026-12-15: the kernel log of those cycles has about 50 "Stream Line Buffer Full" messages on IAS1, one at nearly every stream start, not only one at the last stop; the soak itself had none (ISR bit 18 clear in all 59 minutes). See ISP_DPC.md "Receiver line buffer" for what such a start could lead to and the fix. IAS1 also keeps 30.01 fps at 5120x3840 XR30 with IAS0 streaming 3840x2160 alongside (about 2.7 GB/s into DDR) |
 
 **Phase 1 is complete**, and with this soak the exit criteria of Phase 1b too (three cameras in their full modes, AE / AWB on both
 raw pipelines, a soak with all three, timing met).
@@ -347,9 +347,13 @@ Chosen for these sensors (AR1335 and IMX519: linear 10-bit, no HDR, no IR; the I
 400 MHz video clock (streaming, small context) and what the current pictures show (low-light noise on IAS1,
 vignetting). In both raw pipelines (IAS1 and RPi).
 
+Their register ports are on `isp_lite`, an AXI interconnect of their own on a ps2pl port (HPM1), because the 16 ports of
+vpss_interconnect are all used in TRIPLE-CAM: IAS1 blocks from 0xB0080000, the RPi pipeline's 0x00100000 higher. The
+raw-domain filters share the 5x5 window `d9isp_win5.v`.
+
 | Module | Where | Why | Reference / reuse |
 |---|---|---|---|
-| Defect pixel correction (dynamic, same-colour 3x3/5x5 neighbours) | before d9isp_awb | hot pixels show in low light and long exposures | zynqmp-demo isp_dpc (MIT), Infinite RM |
+| Defect pixel correction: **d9isp_dpc** (ISP_DPC.md), dynamic, 8 same-colour neighbours in 5x5; on the board 2026-12-15 | before d9isp_awb | hot pixels show in low light and long exposures | zynqmp-demo isp_dpc (MIT), Infinite RM |
 | Lens shading correction (grid of per-channel gains, bilinear) | after DPC | corner fall-off of the IAS module; needs a flat-field calibration (with the colour chart session) | xk-isp lsc (MIT), Vitis Vision |
 | Bayer noise reduction (edge-preserving, 5x5 same colour) | before demosaic | IAS1 low-light noise; Malvar-He-Cutler keeps noise (sharper than v_demosaic) | Infinite RM (green-guided), zynqmp-demo isp_bnr (MIT) |
 | Sharpening (unsharp mask on luma) | after gamma | restores detail after noise reduction | Infinite RM, xk-isp ee (MIT) |

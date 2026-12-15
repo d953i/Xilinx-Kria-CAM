@@ -18,6 +18,8 @@
     ISP_TOP=d9isp_csi2rx python run_sim.py     # CSI-2 RX controller (test_csi2rx.py): ISP_DT=0x2B (RAW10, default),
                                                # 0x1E (YUV422 8-bit), 0x2A (RAW8), 0x2C (RAW12); ISP_LANES=4
     ISP_TOP=d9isp_demosaic python run_sim.py   # demosaic (test_demosaic.py): ISP_PPC=1/2/4, ISP_BPC=10 or 8
+    ISP_TOP=tb_raw_chain python run_sim.py     # CSI-2 RX -> DPC -> demosaic (test_raw_chain.py): ISP_AW=12 or 11
+    ISP_TOP=d9isp_dpc python run_sim.py        # defect pixel correction (test_dpc.py): ISP_PPC=1/2/4
     ISP_TOP=d9isp_scaler python run_sim.py     # scaler (test_scaler.py): ISP_PPC=1/2/4, ISP_BPC=10 or 8
     ISP_TOP=d9isp_scaler ISP_IN422=1 python run_sim.py
                                                # the IAS0 scaler, YUV 4:2:2 in (test_scaler422.py): ISP_PPC=2/4;
@@ -38,7 +40,8 @@ RTL = HERE.parent.parent / "sources" / "isp"
 
 TESTS = {"tb_d9isp": "test_isp", "tb_d9isp_ccm": "test_ccm", "d9isp_csi2rx": "test_csi2rx",
          "d9isp_demosaic": "test_demosaic", "d9isp_gamma": "test_gamma", "d9isp_scaler": "test_scaler",
-         "d9isp_frmbuf_wr": "test_frmbuf"}
+         "d9isp_frmbuf_wr": "test_frmbuf", "d9isp_dpc": "test_dpc",
+         "tb_raw_chain": "test_raw_chain"}
 
 
 def main():
@@ -56,6 +59,9 @@ def main():
     elif top == "d9isp_gamma":
         params.update({"IN_BPC": bpc, "OUT_BPC": obpc})
         tag = f"{top}_ppc{ppc}_in{bpc}_out{obpc}"
+    elif top == "tb_raw_chain":
+        params["AW"] = int(os.environ.get("ISP_AW", "12"))
+        tag = f"{top}_ppc{ppc}_aw{params['AW']}"
     elif top != "tb_d9isp":
         params["BPC"] = bpc
         tag = f"{top}_ppc{ppc}_bpc{bpc}"

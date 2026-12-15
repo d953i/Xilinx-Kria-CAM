@@ -24,6 +24,8 @@ The whole design: 52207 LUT (45 %), 67190 FF, 35 BRAM (24 %), 25 URAM (39 %), 27
 (4 ppc, AMD IAS0 scaler) had 60137 LUT, 59 BRAM, 27 URAM, 400 DSP. AMD IP left: PS, MIPI D-PHYs, clocking, resets,
 AXI interconnect parts, one AXI4-Stream clock converter, AXI IIC, JTAG-to-AXI, slice / concat / constant glue.
 
+Phase 2 on top of it: `d9isp_dpc` in both raw pipelines, its `isp_lite` interconnect and the raw receivers' larger line buffer
+(`Kria-TRIPLE-CAM_dpc`, 2026-12-15, WNS +0.002 ns): 55126 LUT (47 %), 40 BRAM (28 %), 29 URAM (45 %), 280 DSP (22 %).
 ## IAS1 pipeline, placed and routed, 4 pixels per clock (2026-12-08)
 
 Same settings on both sides: 4 ppc, 4K-UHD, 5120-pixel lines (`ISP_MAX_COLS`), 10 bits to the writer, writer clock

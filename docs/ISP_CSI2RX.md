@@ -38,7 +38,7 @@ PPI (rxbyteclkhs) -> d9isp_csi2_lanes -> d9isp_csi2_pkt -> d9isp_csi2_unpack -> 
 | d9isp_csi2_lanes.v | byte | registered PPI; per-lane 8-deep FIFOs align lanes that start on different byte clocks (the D-PHY does not); 1/2/4 lanes packed into 32-bit words; burst end after 3 idle cycles clears the D-PHY trailer bytes |
 | d9isp_csi2_pkt.v | byte | header ECC (correct 1, detect 2 bits), short packets (FS/FE per VC with frame level / sync errors, generic short packets), long packets: payload of the selected data type, CRC-16 on every long packet, truncated packet = word count corruption; one packet per HS burst |
 | d9isp_csi2_unpack.v | byte | RAW8 / RAW10 / RAW12 / YUV422 8-bit to words of 4 pixels; a line is taken only if the line buffer has room for all of it, otherwise dropped whole (SLBF); a frame whose first line is dropped is dropped whole, later dropped lines go in pairs (see Dropped lines) |
-| d9isp_afifo.v | byte -> video | 2048 x 4-pixel line buffer in BRAM with output register, Gray-coded pointers |
+| d9isp_afifo.v | byte -> video | line buffer of 2^AW words of 4 pixels in BRAM with output register, Gray-coded pointers; AW 11, since 2026-12-15 12 (3.9 AR1335 lines) for the raw cameras: ISP_DPC.md "Receiver line buffer" |
 | d9isp_csi2rx.v | video | 4-pixel words to PPC beats, registered `video_out`; reset synchronisers (the byte clock may stop between bursts); D-PHY `core_rst` from `video_aresetn` |
 | d9isp_csi2_regs.v | AXI-Lite | registers below; events cross as toggles, image information and short packets as snapshots |
 

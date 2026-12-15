@@ -42,6 +42,8 @@ memory formats and can also write 10-bit RGB (`ISP_8BIT_AT writer`; `gamma` cuts
 Between them a colour correction matrix (sources/isp/d9isp_ccm.v) corrects the sensor's colour crosstalk on the
 linear RGB; it replaced the VPSS CSC that sat after the gamma LUT. `_build_scripts/_configs_v4l2/configure_ccm.sh`
 loads the matrix. See [docs/ISP_CCM.md](docs/ISP_CCM.md).
+In front of AWB a defect pixel correction (sources/isp/d9isp_dpc.v, `DPC`) replaces hot and dead pixels in both raw
+pipelines, see [docs/ISP_DPC.md](docs/ISP_DPC.md) (first module of Phase 2).
 Every video core of the AR1335 pipelines is ours by default (since 2026-12-08), each selectable against the AMD
 one it replaced (`amd` in create_project.tcl): CSI-2 receiver (`CSI_RX`, [docs/ISP_CSI2RX.md](docs/ISP_CSI2RX.md)),
 demosaic (`DEMOSAIC`, [docs/ISP_DEMOSAIC.md](docs/ISP_DEMOSAIC.md)), gamma LUT (`GAMMA`,
