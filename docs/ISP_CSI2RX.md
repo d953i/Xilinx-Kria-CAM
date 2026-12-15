@@ -109,6 +109,17 @@ virtual channel, `d9isp_csi2_unpack` keeps the frame's row parity (Bayer CFA pha
   and the scaler end a short frame at the next SOF; the scaler repeats the last line to the output height).
 - SLBF is set only for lines dropped for want of room, not for the ones dropped on purpose.
 
+**At stream off** (found 2026-12-15): the sensor finishes the frame it is sending (AR1335: up to one frame, ~30 ms) after
+the stream bit is cleared, while the drivers have already reset the demosaic, gamma and scaler behind the receiver. The
+demosaic holds that frame's SOF until it is started again, so the receiver fills up and drops the rest of the frame: SLBF
+set with the interrupts already off. Neither this core nor AMD's clears ISR on a soft reset, so the next stream start
+enabled the interrupts on the stale bit and the driver logged "Stream Line Buffer Full!" as if the new stream had
+overflowed (29 of 30 start/stop cycles). Register samples during the start (`M:\kria_isp_check\slbf`, slbf_probe.py:
+receiver ISR / CSR packet count, DPC, ap_ctrl of demosaic, gamma, CSC, scaler, writer every ~30 us) show no overflow there
+and whole frames; the first frame of a stream equals the next ones. The stale fragment in front of the demosaic starts a
+frame that the new SOF cuts short at once (demosaic ap_done 4 lines in); the scaler and the writer drop it. Fix in the
+driver (_build_scripts 6.18 patch 0010): the ISR is cleared after the soft reset, before the interrupts are enabled.
+
 Before the fix (found 2026-12-07 with the 10-bit 4800x3600 scaler output, which overloads the IAS1 write path by
 about 2 %, [ISP_SCALER.md](ISP_SCALER.md)), the frame start stayed pending over a dropped line and SOF went on
 the next line taken. A frame whose first line was dropped started one sensor row late, and the demosaic decoded

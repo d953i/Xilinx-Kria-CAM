@@ -135,9 +135,11 @@ only the stalled frame is short. In the receiver's ISR such drops are bit 18 (0x
 Second build with it (same day, WNS +0.002 / WHS +0.008 ns, all constraints met, 55.1k LUT, 40 BRAM; the tightest path is an
 AXI-Lite write from vpss_interconnect, 200 MHz, into d9isp_gamma at 400 MHz): 3120 rows in every stream, also the first one
 after a setup (3 of 3), no overflow while streaming; test patterns with the correction off and on equal to the captures of
-the design without d9isp_dpc (8 of 8, one differed before in its last row). At a stream start the receiver still drops
-lines of the first frame (kernel message "Stream Line Buffer Full", STATUS.LATE here), without consequences for the
-next ones.
+the design without d9isp_dpc (8 of 8, one differed before in its last row). The kernel message "Stream Line Buffer Full"
+at nearly every stream start (STATUS.LATE here) turned out to belong to the stream before (2026-12-15): at stream off the
+sensor finishes its frame after the pipeline has stopped, the receiver drops those lines, and the driver reported the
+stale status at the next start ([ISP_CSI2RX.md](ISP_CSI2RX.md#dropped-lines), kernel patch 0010). The frames of the new
+stream are whole.
 
 Soak with the correction on (kv_p1_soak.sh, 20 min, all three cameras, both raw ones at full resolution into memory, exposure
 and gain switched every 10 s): 36002 / 10800 / 10339 frames at 30.0 / 9.0 / 8.6 fps (IAS1 / RPi / IAS0), no receiver error
