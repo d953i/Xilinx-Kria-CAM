@@ -574,6 +574,59 @@ async def test_ae_digital(dut):
 
 
 @cocotb.test()
+async def test_ae_limits(dut):
+    """AE without sensor control against its gain limits (DGLIM): a scene too dark for DGMAX ends at exactly DGMAX,
+    one too bright for DGMIN at exactly DGMIN (the clamps of E in F_CLO / F_CHI; without SENSOR, E is the gain),
+    and the output is the model with that gain; limits changed while running take effect at the next update."""
+    b = await start(dut, gap=0.05, stall=0.05, blank=50)
+    rng = np.random.default_rng(14)
+    scale = {"s": 0.05}
+
+    def gen(f):
+        base = rng.uniform(0.5, 1.5, size=(H, W)) * 240 * scale["s"]
+        return np.clip(np.round(base), 0, PMAX).astype(np.int64)
+
+    dgmin, dgmax = 0x300, 0x800                          # 0.75 .. 2.0
+    await axil_write(dut, "awb", AWB_CTRL, 0b0110)      # AWB off
+    await axil_write(dut, "ae", AE_MINCNT, 16)
+    await axil_write(dut, "ae", AE_TARGET, (4 << 16) | 256)
+    await axil_write(dut, "ae", AE_DGLIM, (dgmax << 16) | dgmin)
+    await axil_write(dut, "ae", AE_LOOP, 1)             # speed 1/2, every frame
+    await axil_write(dut, "ae", AE_CTRL, EN | AUTO)
+    frames = []
+
+    def keep(f):
+        frames.append(gen(f))
+        return frames[-1]
+
+    await run_frames(b, keep, 15)                       # needs ~20x: ends at DGMAX
+    dg = await axil_read(dut, "ae", AE_CUR_DG)
+    dut._log.info(f"dark scene: dgain 0x{dg:X} (DGMAX 0x{dgmax:X}), output mean {b.out[-1].mean():.1f}")
+    assert dg == dgmax, hex(dg)
+    m = b.meta[-1]
+    assert m["dg"] == dgmax
+    exp = model(frames[-1], m["phase"], m["black"], m["g_r"], m["g_g"], m["g_b"], m["dg"])
+    assert np.array_equal(exp, b.out[-1])
+
+    dgmax2 = 0x600                                       # lower DGMAX while at the limit
+    await axil_write(dut, "ae", AE_DGLIM, (dgmax2 << 16) | dgmin)
+    b.out.clear()
+    await run_frames(b, keep, 4)
+    dg = await axil_read(dut, "ae", AE_CUR_DG)
+    assert dg == dgmax2, hex(dg)
+
+    scale["s"] = 3.0                                     # needs ~0.35x: ends at DGMIN
+    b.out.clear()
+    await run_frames(b, keep, 15)
+    dg = await axil_read(dut, "ae", AE_CUR_DG)
+    dut._log.info(f"bright scene: dgain 0x{dg:X} (DGMIN 0x{dgmin:X}), output mean {b.out[-1].mean():.1f}")
+    assert dg == dgmin, hex(dg)
+    m = b.meta[-1]
+    exp = model(frames[-1], m["phase"], m["black"], m["g_r"], m["g_g"], m["g_b"], m["dg"])
+    assert np.array_equal(exp, b.out[-1])
+
+
+@cocotb.test()
 async def test_ae_sensor_lines(dut):
     """AE with sensor integration time: requests answered by the driver model, sensor with 2-frame latency;
     converges with residual digital gain ~1.0, the lines in effect are the sensor's."""

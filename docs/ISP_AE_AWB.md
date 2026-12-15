@@ -226,6 +226,13 @@ because two masters shared one bus and the FPGA had to know each sensor's regist
 them: `d9isp_ae` went from 3927 to 2988 LUTs (out of context, 4 ppc, 400 MHz: WNS +0.073 -> +0.286 ns). The old
 design is in the git history (docs and soak results in this file's history).
 
+**2026-12-15:** in the TRIPLE-CAM build with lens shading (`Kria-TRIPLE-CAM_lsc`, WNS +0.026 ns at 400 MHz) the
+tightest path was IAS1's `d9isp_ae`: `e_next` through the 40-bit compares with E_MIN / E_MAX (F_CLO / F_CHI) into
+`e_next`'s clock enable, 6 logic levels. The two compares are now registered every clock (`e_lt_min`, `e_gt_max`) and
+a wait state F_CHW between the two clamps lets the second compare see the clamped E: same results, one clock more
+in a loop that runs once per frame. The committed and the new block pass the same 13 tests (with the new
+`test_ae_limits`, the first to reach those clamps).
+
 ### AE registers
 
 | Offset | Name | Bits | Reset | Description |
@@ -404,6 +411,10 @@ The tests cover the following, each with random input gaps and random output bac
 * `test_awb_gray_world`: a scene with a colour cast, a sensor pedestal and clipped pixels. The gains settle
   within 0.05 % of the ideal gray-world gains, and the R/G/B output means come out equal.
 * `test_ae_digital`: a dark scene (gain about 4.3) and a bright scene (gain about 0.48) both converge to the target.
+* `test_ae_limits`: digital gain only, DGLIM 0.75 .. 2.0. A scene that needs about 20x ends at exactly DGMAX
+  (output bit-exact against the model with that gain), a lower DGMAX written at the limit takes effect, and a scene
+  that needs about 0.35x ends at exactly DGMIN. Without SENSOR, E is the gain, so this exercises the clamps of E
+  (F_CLO / F_CHI), which no other test reached.
 Sensor tests run against `Kernel` in `test_isp.py`, a model of the `d9isp-ae` driver and the sensor: on the
 interrupt it reads the request after a random 20-1500 clocks, clamps the lines to its exposure range, rounds the
 gain to an AR1335 or Sony code, answers through APPLY and keeps those values as the sensor's (visible 2 frames
@@ -434,4 +445,5 @@ values are not what it last told the AE) and writes the limits and SYNC at start
 * `test_bypass_ae_sensor`: with AE bypassed, new manual values and then auto mode on a dark scene post no sensor
   request. Clearing BYPASS requests the unchanged integration time and analog gain once more.
 
-All 12 tests pass at PPC 4, 2 and 1 (u4x, Verilator 5.048, cocotb 2.1, 2026-12-08).
+All 12 tests pass at PPC 4, 2 and 1 (u4x, Verilator 5.048, cocotb 2.1, 2026-12-08); all 13 (with `test_ae_limits`)
+on 2026-12-15, after the registered limit compares.

@@ -462,7 +462,8 @@ localparam F_IDLE  = 5'd0,  F_MEAN = 5'd1,  F_PRE  = 5'd2,  F_CHK  = 5'd3,  F_RE
            F_ADD   = 5'd10, F_EMIN = 5'd11, F_EMAX = 5'd12, F_CLO  = 5'd13, F_CHI    = 5'd14,
            F_DG    = 5'd15, F_LCL  = 5'd16, F_DG2  = 5'd17, F_GHI  = 5'd18, F_GLO    = 5'd19,
            F_APPLY = 5'd20, F_LA   = 5'd21, F_GMIN = 5'd22, F_GMAX = 5'd23, F_AREQ   = 5'd24,
-           F_RQC   = 5'd25, F_ADIV = 5'd26, F_RES2 = 5'd27, F_REQ  = 5'd28, F_REQW   = 5'd29;
+           F_RQC   = 5'd25, F_ADIV = 5'd26, F_RES2 = 5'd27, F_REQ  = 5'd28, F_REQW   = 5'd29,
+           F_CHW   = 5'd30;
 
 reg  [4:0]  fst;
 reg         issued;
@@ -517,6 +518,14 @@ reg  [7:0]  per_last, tmo_last;
 always @(posedge aclk) begin
     per_last <= per_eff - 8'd1;
     tmo_last <= c_tmo - 8'd1;
+end
+// E against its limits, registered (40-bit compares in front of e_next's clock enable missed 400 MHz by a hair):
+// e_min is set at least two clocks before F_CLO (F_EMAX takes an ALU run), e_next and e_max one clock before F_CHI
+// (F_CHW between them), so the flags are current where they are used
+reg         e_lt_min, e_gt_max;
+always @(posedge aclk) begin
+    e_lt_min <= (e_next < e_min);
+    e_gt_max <= (e_next > e_max);
 end
 wire [23:0] tgt_q4     = {10'd0, c_target, 4'd0};
 wire [23:0] tol_q4     = {4'd0, c_tol, 4'd0};
@@ -765,13 +774,15 @@ always @(posedge aclk) begin
             end
         end
 
-        F_CLO: begin
-            if (e_next < e_min) e_next <= e_min;
-            fst <= F_CHI;
+        F_CLO: begin                                     // e_lt_min: registered compare (see above)
+            if (e_lt_min) e_next <= e_min;
+            fst <= F_CHW;
         end
 
+        F_CHW: fst <= F_CHI;                             // e_gt_max takes the clamped e_next in
+
         F_CHI: begin
-            if (e_next > e_max) e_next <= e_max;
+            if (e_gt_max) e_next <= e_max;
             fst <= F_DG;
         end
 
