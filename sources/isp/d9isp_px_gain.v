@@ -1,3 +1,13 @@
+// This file is part of d9ISP.
+// Copyright (C) 2026 Dmitriy Ivashin
+// SPDX-License-Identifier: CERN-OHL-S-2.0 OR LicenseRef-d9ISP-Commercial
+//
+// This source describes Open Hardware and is licensed under the CERN-OHL-S v2 (LICENSE), or under a commercial
+// license from the copyright holder (COMMERCIAL.md). You may redistribute and modify this source and make products
+// using it under the terms of the CERN-OHL-S v2 (https://ohwr.org/cern_ohl_s_v2.txt). This source is distributed
+// WITHOUT ANY EXPRESS OR IMPLIED WARRANTY, INCLUDING OF MERCHANTABILITY, SATISFACTORY QUALITY AND FITNESS FOR A
+// PARTICULAR PURPOSE. Please see the CERN-OHL-S v2 for applicable conditions.
+
 // Bayer pixel gain pipeline: out = clamp(((max(in - offset, 0) * gain) + 0.5) >> GF)
 //
 // AXI4-Stream video in/out (TUSER[0] = SOF, TLAST = EOL), PPC pixels of BPC bits
@@ -6,9 +16,12 @@
 // 2 = Gb, 3 = B), derived from the pixel position and the CFA phase
 // (0 = RGGB, 1 = GRBG, 2 = GBRG, 3 = BGGR, same encoding as v_demosaic).
 //
-// A skid buffer makes s_tready a register, so back-pressure does not form a
-// combinational path through cascaded blocks. Behind it, a 4-stage pipeline
-// (DSP-friendly: A/B, M, P, clamp registers) stalls as a whole.
+// Handshake (d9isp_axis_stage.v): a fully registered input slice (s_tready and
+// the beat entering the pipeline are flops), a free-running 4-stage pipeline
+// (DSP-friendly: A/B, M, P, clamp registers; no clock enable) and a 16-deep
+// output FIFO whose free space decides when the pipeline takes the next beat.
+// Back-pressure therefore reaches only the output register, the FIFO pointers
+// and the input slice, never the pipeline registers (400+ MHz).
 //
 // The parent supplies gain4/offset for the beat entering the pipeline (they
 // may change on an SOF beat) and gets that beat and its position/colour to
@@ -19,7 +32,7 @@
 // the same four stages next to the arithmetic and replaces the result at the
 // output, so a frame is either fully processed or fully raw and the latency
 // does not change.
-module isp_px_gain #
+module d9isp_px_gain #
 (
     parameter PPC     = 2,
     parameter BPC     = 10,
@@ -52,7 +65,7 @@ module isp_px_gain #
     input  wire [BPC-1:0]       offset,
     input  wire                 bypass,     // 1: pass this beat through unmodified
 
-    // beat entering the pipeline (after the skid buffer)
+    // beat entering the pipeline (from the input slice)
     output wire                 fire,       // beat accepted into the pipeline
     output wire [TDATA_W-1:0]   in_tdata,
     output wire                 in_tlast,
@@ -69,33 +82,18 @@ localparam [BPC-1:0] PMAX  = {BPC{1'b1}};
 localparam [15:0]    PPC16 = PPC;
 localparam [PW-1:0]  RND   = 1 << (GF - 1);
 
-// ---------------------------------------------------------------- skid buffer
-wire          ce;
-reg           v4;
-reg           skid_v;
-reg  [BW-1:0] skid_d;
-wire [BW-1:0] s_beat = {s_tdata, s_tuser, s_tdest, s_tlast};
-wire [BW-1:0] i_beat = skid_v ? skid_d : s_beat;
-wire          i_valid = skid_v || s_tvalid;
+// ---------------------------------------------------------------- input slice
+wire [BW-1:0] i_beat;
+wire          i_valid;
+wire          room;                          // output FIFO has space for one more beat in flight
 
-assign s_tready = !skid_v;
-assign ce       = !v4 || m_tready;
-assign fire     = i_valid && ce;
+d9isp_axis_in #(.W(BW)) u_in (
+    .clk(clk), .rst(rst),
+    .s_data({s_tdata, s_tuser, s_tdest, s_tlast}), .s_valid(s_tvalid), .s_ready(s_tready),
+    .m_data(i_beat), .m_valid(i_valid), .m_ready(room)
+);
 
-always @(posedge clk) begin
-    if (rst) begin
-        skid_v <= 1'b0;
-    end else if (skid_v) begin
-        if (ce) skid_v <= 1'b0;                  // pipeline took the stored beat
-    end else if (s_tvalid && !ce) begin
-        skid_v <= 1'b1;                          // accepted but pipeline stalled
-    end
-end
-
-always @(posedge clk) begin
-    if (!skid_v)
-        skid_d <= s_beat;
-end
+assign fire = i_valid && room;
 
 wire [TUSER_W-1:0] i_tuser = i_beat[SW-1:TDEST_W+1];
 assign in_tdata = i_beat[BW-1:SW];
@@ -119,8 +117,8 @@ always @(posedge clk) begin
     end
 end
 
-// ---------------------------------------------------------------- pipeline
-reg            v1, v2, v3;
+// ---------------------------------------------------------------- pipeline (free running)
+reg            v1, v2, v3, v4;
 reg [SW-1:0]   sb1, sb2, sb3, sb4;
 reg [BPC-1:0]  px1  [0:PPC-1];
 reg [GW-1:0]   g1   [0:PPC-1];
@@ -143,13 +141,11 @@ for (k = 0; k < PPC; k = k + 1) begin : g_px
     assign in_color[2*k +: 2] = color;
 
     always @(posedge clk) begin
-        if (ce) begin
-            px1[k] <= (px_in > offset) ? (px_in - offset) : {BPC{1'b0}};
-            g1[k]  <= gain4[color*GW +: GW];
-            m2[k]  <= px1[k] * g1[k];
-            p3[k]  <= m2[k] + RND;
-            o4[k]  <= (p_shift > {{GW{1'b0}}, PMAX}) ? PMAX : p_shift[BPC-1:0];
-        end
+        px1[k] <= (px_in > offset) ? (px_in - offset) : {BPC{1'b0}};
+        g1[k]  <= gain4[color*GW +: GW];
+        m2[k]  <= px1[k] * g1[k];
+        p3[k]  <= m2[k] + RND;
+        o4[k]  <= (p_shift > {{GW{1'b0}}, PMAX}) ? PMAX : p_shift[BPC-1:0];
     end
     assign o_tdata[k*BPC +: BPC] = o4[k];
 end
@@ -159,34 +155,25 @@ end
 endgenerate
 
 always @(posedge clk) begin
-    if (ce) begin
-        td1 <= in_tdata; td2 <= td1; td3 <= td2; td4 <= td3;
-        bp1 <= bypass;   bp2 <= bp1; bp3 <= bp2; bp4 <= bp3;
-    end
+    td1 <= in_tdata; td2 <= td1; td3 <= td2; td4 <= td3;
+    bp1 <= bypass;   bp2 <= bp1; bp3 <= bp2; bp4 <= bp3;
+    sb1 <= i_beat[SW-1:0]; sb2 <= sb1; sb3 <= sb2; sb4 <= sb3;
 end
-
-assign m_tdata = bp4 ? td4 : o_tdata;
 
 always @(posedge clk) begin
     if (rst) begin
         v1 <= 1'b0; v2 <= 1'b0; v3 <= 1'b0; v4 <= 1'b0;
-    end else if (ce) begin
-        v1 <= i_valid; v2 <= v1; v3 <= v2; v4 <= v3;
+    end else begin
+        v1 <= fire; v2 <= v1; v3 <= v2; v4 <= v3;
     end
 end
 
-always @(posedge clk) begin
-    if (ce) begin
-        sb1 <= i_beat[SW-1:0];
-        sb2 <= sb1;
-        sb3 <= sb2;
-        sb4 <= sb3;
-    end
-end
-
-assign m_tvalid = v4;
-assign m_tlast  = sb4[0];
-assign m_tdest  = sb4[TDEST_W:1];
-assign m_tuser  = sb4[SW-1:TDEST_W+1];
+// ---------------------------------------------------------------- output FIFO
+d9isp_axis_out #(.W(TDATA_W + SW), .AW(4)) u_out (
+    .clk(clk), .rst(rst),
+    .room(room), .take(fire),
+    .wr_data({bp4 ? td4 : o_tdata, sb4}), .wr_en(v4),
+    .m_data({m_tdata, m_tuser, m_tdest, m_tlast}), .m_valid(m_tvalid), .m_ready(m_tready)
+);
 
 endmodule

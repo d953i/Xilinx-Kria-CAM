@@ -1,10 +1,20 @@
+// This file is part of d9ISP.
+// Copyright (C) 2026 Dmitriy Ivashin
+// SPDX-License-Identifier: CERN-OHL-S-2.0 OR LicenseRef-d9ISP-Commercial
+//
+// This source describes Open Hardware and is licensed under the CERN-OHL-S v2 (LICENSE), or under a commercial
+// license from the copyright holder (COMMERCIAL.md). You may redistribute and modify this source and make products
+// using it under the terms of the CERN-OHL-S v2 (https://ohwr.org/cern_ohl_s_v2.txt). This source is distributed
+// WITHOUT ANY EXPRESS OR IMPLIED WARRANTY, INCLUDING OF MERCHANTABILITY, SATISFACTORY QUALITY AND FITNESS FOR A
+// PARTICULAR PURPOSE. Please see the CERN-OHL-S v2 for applicable conditions.
+
 // Colour correction matrix for linear RGB video (between v_demosaic and v_gamma_lut).
 //
 //   [R']   [M00 M01 M02] [R]   [OFF_R]
 //   [G'] = [M10 M11 M12] [G] + [OFF_G]      each result rounded and clamped to [0, 2^BPC - 1]
 //   [B']   [M20 M21 M22] [B]   [OFF_B]
 //
-// The matrix is only meaningful on linear data: after white balance (isp_awb) and demosaic, before
+// The matrix is only meaningful on linear data: after white balance (d9isp_awb) and demosaic, before
 // the gamma LUT. With every row summing to 1.0, neutral colours stay neutral and AWB is not undone.
 //
 // Coefficients: signed 16 bit, 10 fractional bits (0x0400 = 1.0, range -32.0 .. +31.999).
@@ -19,13 +29,13 @@
 // bits above 3 * PPC * BPC leave as zero.
 //
 // BYPASS (0x78) bit 0: from the next SOF the video leaves unmodified (raw TDATA, padding included,
-// same latency). Out of reset BYPASS = BYPASS_DEFAULT (1), like isp_awb and isp_ae.
+// same latency). Out of reset BYPASS = BYPASS_DEFAULT (1), like d9isp_awb and d9isp_ae.
 //
 // Pipeline: a skid buffer (registered s_tready), then six stages that stall together:
 //   1 pixel and coefficient registers, 2 products, 3 product registers (DSP48E2 M and P),
 //   4 partial sums, 5 sums, 6 round, shift and clamp.
 // 9 multipliers per pixel, one DSP48E2 each. Register map: docs/ISP_CCM.md.
-module isp_ccm #
+module d9isp_ccm #
 (
     parameter PPC            = 2,      // pixels per clock (1, 2, 4)
     parameter BPC            = 10,     // bits per colour component
@@ -94,7 +104,10 @@ localparam [BPC-1:0] PMAX = {BPC{1'b1}};
 localparam signed [SUMW-1:0] RND  = 1 <<< (CF - 1);
 localparam signed [SUMW-1:0] SMAX = {{(SUMW-BPC-CF){1'b0}}, PMAX, {CF{1'b0}}};   // PMAX << CF
 
-wire rst = !aresetn;
+// Reset registered here and replicated: aresetn comes from one proc_sys_reset flop for the whole pipeline, whose
+// route across the die does not fit one cycle of a 400+ MHz pipeline clock
+(* max_fanout = 50 *) reg rst = 1'b1;
+always @(posedge aclk) rst <= !aresetn;
 integer i;
 
 // ------------------------------------------------------------------ registers
@@ -104,7 +117,7 @@ wire [31:0] wr_data;
 wire [3:0]  wr_strb;
 reg  [31:0] rd_data;
 
-isp_axil_regs #(.AW(8)) u_regs (
+d9isp_axil_regs #(.AW(8)) u_regs (
     .clk(aclk), .rstn(aresetn),
     .s_axi_awaddr(s_axi_awaddr), .s_axi_awvalid(s_axi_awvalid), .s_axi_awready(s_axi_awready),
     .s_axi_wdata(s_axi_wdata), .s_axi_wstrb(s_axi_wstrb), .s_axi_wvalid(s_axi_wvalid), .s_axi_wready(s_axi_wready),
@@ -190,35 +203,23 @@ always @(*) begin
     else if (rd_idx == 6'd31)                   rd_data = ID;
 end
 
-// ------------------------------------------------------------------ skid buffer
+// ------------------------------------------------------------------ input slice
+// Handshake (d9isp_axis_stage.v): registered input slice, free-running pipeline (no clock enable on its registers
+// or DSPs), 16-deep output FIFO whose free space decides when the pipeline takes the next beat.
 localparam BW = TDATA_W + SBW;
 
-wire          ce;
-reg           v6;
-reg           skid_v;
-reg  [BW-1:0] skid_d;
-wire [SBW-1:0] s_sb   = {s_axis_tkeep, s_axis_tstrb, s_axis_tid, s_axis_tdest, s_axis_tuser, s_axis_tlast};
-wire [BW-1:0]  s_beat = {s_axis_tdata, s_sb};
-wire [BW-1:0]  i_beat = skid_v ? skid_d : s_beat;
-wire           i_valid = skid_v || s_axis_tvalid;
+wire [BW-1:0]  i_beat;
+wire           i_valid;
+wire           room;                     // output FIFO has space for one more beat in flight
 
-assign s_axis_tready = !skid_v;
-assign ce            = !v6 || m_axis_tready;
-assign fire          = i_valid && ce;
+d9isp_axis_in #(.W(BW)) u_in (
+    .clk(aclk), .rst(rst),
+    .s_data({s_axis_tdata, s_axis_tkeep, s_axis_tstrb, s_axis_tid, s_axis_tdest, s_axis_tuser, s_axis_tlast}),
+    .s_valid(s_axis_tvalid), .s_ready(s_axis_tready),
+    .m_data(i_beat), .m_valid(i_valid), .m_ready(room)
+);
 
-always @(posedge aclk) begin
-    if (rst)
-        skid_v <= 1'b0;
-    else if (skid_v) begin
-        if (ce) skid_v <= 1'b0;                  // pipeline took the stored beat
-    end else if (s_axis_tvalid && !ce)
-        skid_v <= 1'b1;                          // accepted while the pipeline stalls
-end
-
-always @(posedge aclk) begin
-    if (!skid_v)
-        skid_d <= s_beat;
-end
+assign fire = i_valid && room;
 
 wire [TDATA_W-1:0] in_tdata = i_beat[BW-1:SBW];
 wire [SBW-1:0]     in_sb    = i_beat[SBW-1:0];
@@ -229,35 +230,30 @@ wire use_new = in_sof && pd_v;
 wire en_b    = in_sof ? c_en     : act_en;
 wire byp_b   = in_sof ? c_bypass : act_bypass;
 
-// ------------------------------------------------------------------ pipeline
-reg                 v1, v2, v3, v4, v5;
+// ------------------------------------------------------------------ pipeline (free running)
+reg                 v1, v2, v3, v4, v5, v6;
 reg  [SBW-1:0]      sb1, sb2, sb3, sb4, sb5, sb6;
 reg  [TDATA_W-1:0]  td1, td2, td3, td4, td5, td6;     // raw beat, for bypass
 reg                 bp1, bp2, bp3, bp4, bp5, bp6;
-reg  signed [CW-1:0] c1 [0:8];                         // coefficients with the beat
 reg  signed [OW-1:0] o1 [0:2], o2 [0:2], o3 [0:2];     // offsets with the beat
 wire [TDATA_W-1:0]  o_tdata;
 
 always @(posedge aclk) begin
-    if (ce) begin
-        for (i = 0; i < 9; i = i + 1)
-            c1[i] <= !en_b ? ((i % 4 == 0) ? ONE : {CW{1'b0}}) : (use_new ? pd_m[i] : act_m[i]);
-        for (i = 0; i < 3; i = i + 1) begin
-            o1[i] <= !en_b ? {OW{1'b0}} : (use_new ? pd_o[i] : act_o[i]);
-            o2[i] <= o1[i];
-            o3[i] <= o2[i];
-        end
-        td1 <= in_tdata; td2 <= td1; td3 <= td2; td4 <= td3; td5 <= td4; td6 <= td5;
-        bp1 <= byp_b;    bp2 <= bp1; bp3 <= bp2; bp4 <= bp3; bp5 <= bp4; bp6 <= bp5;
-        sb1 <= in_sb;    sb2 <= sb1; sb3 <= sb2; sb4 <= sb3; sb5 <= sb4; sb6 <= sb5;
+    for (i = 0; i < 3; i = i + 1) begin
+        o1[i] <= !en_b ? {OW{1'b0}} : (use_new ? pd_o[i] : act_o[i]);
+        o2[i] <= o1[i];
+        o3[i] <= o2[i];
     end
+    td1 <= in_tdata; td2 <= td1; td3 <= td2; td4 <= td3; td5 <= td4; td6 <= td5;
+    bp1 <= byp_b;    bp2 <= bp1; bp3 <= bp2; bp4 <= bp3; bp5 <= bp4; bp6 <= bp5;
+    sb1 <= in_sb;    sb2 <= sb1; sb3 <= sb2; sb4 <= sb3; sb5 <= sb4; sb6 <= sb5;
 end
 
 always @(posedge aclk) begin
     if (rst) begin
         v1 <= 1'b0; v2 <= 1'b0; v3 <= 1'b0; v4 <= 1'b0; v5 <= 1'b0; v6 <= 1'b0;
-    end else if (ce) begin
-        v1 <= i_valid; v2 <= v1; v3 <= v2; v4 <= v3; v5 <= v4; v6 <= v5;
+    end else begin
+        v1 <= fire; v2 <= v1; v3 <= v2; v4 <= v3; v5 <= v4; v6 <= v5;
     end
 end
 
@@ -270,6 +266,9 @@ for (k = 0; k < PPC; k = k + 1) begin : g_px
     wire [BPC-1:0] in_b = in_tdata[(3*k+1)*BPC +: BPC];
 
     reg  signed [BPC:0]    x1 [0:2];             // pixel, as signed (one zero bit on top)
+    reg  signed [CW-1:0]   c1 [0:8];             // coefficients with the beat, one copy per pixel so that each
+                                                 // can sit in its DSP's B input register (a shared copy feeds
+                                                 // PPC DSPs from the fabric and missed 450 MHz in the design)
     reg  signed [PW-1:0]   m2 [0:8];             // products (DSP M register)
     reg  signed [PW-1:0]   p3 [0:8];             // products (DSP P register)
     reg  signed [SUMW-1:0] a4 [0:2], b4 [0:2];   // partial sums
@@ -278,20 +277,20 @@ for (k = 0; k < PPC; k = k + 1) begin : g_px
 
     integer r, c;
     always @(posedge aclk) begin
-        if (ce) begin
-            x1[0] <= $signed({1'b0, in_r});
-            x1[1] <= $signed({1'b0, in_g});
-            x1[2] <= $signed({1'b0, in_b});
-            for (r = 0; r < 3; r = r + 1) begin
-                for (c = 0; c < 3; c = c + 1) begin
-                    m2[3*r+c] <= x1[c] * c1[3*r+c];
-                    p3[3*r+c] <= m2[3*r+c];
-                end
-                a4[r] <= p3[3*r] + p3[3*r+1];
-                b4[r] <= p3[3*r+2] + ($signed(o3[r]) <<< CF) + RND;
-                s5[r] <= a4[r] + b4[r];
-                q6[r] <= (s5[r] < 0) ? {BPC{1'b0}} : (s5[r] >= SMAX) ? PMAX : s5[r][CF +: BPC];
+        for (r = 0; r < 9; r = r + 1)
+            c1[r] <= !en_b ? ((r % 4 == 0) ? ONE : {CW{1'b0}}) : (use_new ? pd_m[r] : act_m[r]);
+        x1[0] <= $signed({1'b0, in_r});
+        x1[1] <= $signed({1'b0, in_g});
+        x1[2] <= $signed({1'b0, in_b});
+        for (r = 0; r < 3; r = r + 1) begin
+            for (c = 0; c < 3; c = c + 1) begin
+                m2[3*r+c] <= x1[c] * c1[3*r+c];
+                p3[3*r+c] <= m2[3*r+c];
             end
+            a4[r] <= p3[3*r] + p3[3*r+1];
+            b4[r] <= p3[3*r+2] + ($signed(o3[r]) <<< CF) + RND;
+            s5[r] <= a4[r] + b4[r];
+            q6[r] <= (s5[r] < 0) ? {BPC{1'b0}} : (s5[r] >= SMAX) ? PMAX : s5[r][CF +: BPC];
         end
     end
 
@@ -304,8 +303,13 @@ if (TDATA_W > 3*PPC*BPC) begin : g_pad
 end
 endgenerate
 
-assign m_axis_tvalid = v6;
-assign m_axis_tdata  = bp6 ? td6 : o_tdata;
-assign {m_axis_tkeep, m_axis_tstrb, m_axis_tid, m_axis_tdest, m_axis_tuser, m_axis_tlast} = sb6;
+// ------------------------------------------------------------------ output FIFO
+d9isp_axis_out #(.W(BW), .AW(4)) u_out (
+    .clk(aclk), .rst(rst),
+    .room(room), .take(fire),
+    .wr_data({bp6 ? td6 : o_tdata, sb6}), .wr_en(v6),
+    .m_data({m_axis_tdata, m_axis_tkeep, m_axis_tstrb, m_axis_tid, m_axis_tdest, m_axis_tuser, m_axis_tlast}),
+    .m_valid(m_axis_tvalid), .m_ready(m_axis_tready)
+);
 
 endmodule

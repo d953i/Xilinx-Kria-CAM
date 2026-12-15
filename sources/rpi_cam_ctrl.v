@@ -1,4 +1,13 @@
-// Dual video frame buffer memory with accumulation
+// Copyright (C) 2023 Dmitriy Ivashin
+// SPDX-License-Identifier: CERN-OHL-S-2.0 OR LicenseRef-d9ISP-Commercial
+//
+// This source describes Open Hardware and is licensed under the CERN-OHL-S v2 (LICENSE), or under a commercial
+// license from the copyright holder (COMMERCIAL.md). You may redistribute and modify this source and make products
+// using it under the terms of the CERN-OHL-S v2 (https://ohwr.org/cern_ohl_s_v2.txt). This source is distributed
+// WITHOUT ANY EXPRESS OR IMPLIED WARRANTY, INCLUDING OF MERCHANTABILITY, SATISFACTORY QUALITY AND FITNESS FOR A
+// PARTICULAR PURPOSE. Please see the CERN-OHL-S v2 for applicable conditions.
+
+// KV260 camera connector enables (IAS0, IAS1, RPi camera power) and a 1 Hz blink on the RPi LED
 module RPI_CAM_CTRL # 
 (
     parameter CLOCK_VALUE = 300000000

@@ -1,3 +1,13 @@
+// This file is part of d9ISP.
+// Copyright (C) 2026 Dmitriy Ivashin
+// SPDX-License-Identifier: CERN-OHL-S-2.0 OR LicenseRef-d9ISP-Commercial
+//
+// This source describes Open Hardware and is licensed under the CERN-OHL-S v2 (LICENSE), or under a commercial
+// license from the copyright holder (COMMERCIAL.md). You may redistribute and modify this source and make products
+// using it under the terms of the CERN-OHL-S v2 (https://ohwr.org/cern_ohl_s_v2.txt). This source is distributed
+// WITHOUT ANY EXPRESS OR IMPLIED WARRANTY, INCLUDING OF MERCHANTABILITY, SATISFACTORY QUALITY AND FITNESS FOR A
+// PARTICULAR PURPOSE. Please see the CERN-OHL-S v2 for applicable conditions.
+
 // Auto Exposure for a raw Bayer AXI4-Stream (after AWB, before demosaic).
 //
 // Statistics (per frame, inside the ROI): sum and count of all Bayer pixels
@@ -12,52 +22,47 @@
 //   E     += (E_tgt - E) >> SPEED,  clamped to [Lmin * Amin * Gmin, Lmax * Amax * Gmax]
 //   no update while |mean - TARGET| <= TOL (and highlights are not saturated)
 //
-// SENSOR_EN = 0: E is the digital gain applied by this block (Q6.10).
-// SENSOR_EN = 1: E is split, in this order of preference, into
-//   - sensor integration lines (EXP_REG),
-//   - with AGAIN_EN, sensor analog gain (GAIN_REG): G = E / lines, clamped to
-//     [Amin, Amax] and rounded down to the AR1335 steps 2^(c-1) * (1 + f/16)
-//     (coarse c = 1..3 in code bits [6:4], fine f = 0..15 in bits [3:0], ORed into
-//     GAIN_BASE, whose bits [15:7] are the sensor's own digital gain, 0x2000 = 1.0),
-//   - a residual digital gain (G / A, about 1.0..1.0625 while A is in range),
-//     which is applied SENSOR_DELAY frames later so that it lands on the same
-//     frame as the new sensor exposure.
-//   Lines and gain are written over I2C inside one grouped-parameter hold.
+// SENSOR = 0: E is the digital gain applied by this block (Q6.10).
+// SENSOR = 1: E is split, in this order of preference, into
+//   - sensor integration lines: floor(E) within [Lmin, Lmax],
+//   - with AGAIN, sensor analog gain: G = E / lines within [Amin, Amax],
+//   - a residual digital gain G / A, A being the analog gain the sensor really gets (a sensor step at or
+//     below G), applied DELAY frames later so that it lands on the same frame as the new sensor exposure.
 //
-// The sensor I2C bus is shared with the AXI IIC that Linux uses: IIC_S takes
-// the AXI IIC pins, IIC_M goes to the pads; the two masters are wired-AND and
-// the internal writer waits for bus free / handles arbitration loss.
+// This block does not talk to the sensor. When the lines or the analog gain change it posts a sensor request
+// (REQ, REQ_AGAIN; STATUS.REQ, interrupt with CTRL.REQ_IRQ) and software, the d9isp-ae Linux driver, sets
+// them on the sensor through the sensor's own driver. Software answers through APPLY with the values it sets
+// (lines within the sensor driver's exposure range, the analog gain rounded down to a sensor step); the
+// residual digital gain is worked out from that answer. Without an answer within REQ_TMO frames the request
+// lapses (STATUS.TMO) and the requested values count as applied. SYNC tells the block the sensor's values when
+// something else changed them (the sensor driver at a mode change, a user): they become the values in effect, a
+// pending request stays pending, and the next frame recomputes E from them. A write to LINES_LIMIT or AGAIN_LIMIT
+// (new sensor ranges) makes the next frame split the unchanged E again within the new limits.
+// Manual mode (AUTO = 0) requests MAN_LINES / MAN_AGAIN whenever they differ from the last request.
 //
 // BYPASS (0x78) bit 0: from the next SOF the video leaves unmodified (raw TDATA,
 // TUSER/TDEST/TLAST as received, same latency), and from now on the control loop
-// stops and nothing is written to the sensor (auto or manual); statistics keep
-// running. Clearing it resynchronises E from the sensor state and rewrites both
-// the integration time and the analog gain on the next update.
+// stops and no sensor request is posted (auto or manual); statistics keep
+// running. Clearing it resynchronises E from the values in effect and requests both
+// the integration time and the analog gain again on the next update.
 //
 // Gains are unsigned Q6.10 (0x0400 = 1.0). Register map: docs/ISP_AE_AWB.md.
-module isp_ae #
+module d9isp_ae #
 (
     parameter PPC              = 2,
     parameter BPC              = 10,
     parameter TUSER_W          = 1,
     parameter TDEST_W          = 10,
-    parameter CLK_HZ           = 300000000,
     parameter ENABLE_DEFAULT   = 1,
     parameter AUTO_DEFAULT     = 1,
     parameter TARGET_DEFAULT   = 256,      // mean target, pixel units (25% of RAW10)
-    parameter I2C_DEV_DEFAULT  = 7'h36,    // sensor 7-bit I2C address
-    parameter EXP_REG_DEFAULT  = 16'h0202, // coarse_integration_time (CCS address, as the AR1335 driver)
-    parameter HOLD_REG_DEFAULT = 16'h0104, // grouped_parameter_hold
-    parameter MUX_ADDR_DEFAULT = 7'h74,    // KV260 camera I2C mux (PCA9546)
-    parameter MUX_VAL_DEFAULT  = 8'h02,    // channel 1 = IAS1 AR1335
-    parameter LINES_MAX_DEFAULT = 3149,    // AR1335 13MP/12MP/4K: frame_length_lines 0x0C4E - 1
-    parameter LINES_DEFAULT    = 3118,     // integration lines the driver's mode tables program
-    parameter GAIN_REG_DEFAULT = 16'h305E, // AR1335 global_gain (as the driver's set_gain)
-    parameter GAIN_BASE_DEFAULT = 16'h2000,// global_gain bits [15:7]: sensor digital gain 64/64
-    parameter AGAIN_MAX_DEFAULT = 16'h1F00,// 7.75 = 4 x (1 + 15/16), the driver's max_again
-    parameter BYPASS_DEFAULT   = 1,        // 1: bypassed out of reset (video raw, no sensor writes)
+    parameter LINES_MAX_DEFAULT = 3149,    // Lmax out of reset (the Linux driver sets the sensor's exposure range)
+    parameter LINES_DEFAULT    = 3118,     // integration lines in effect out of reset
+    parameter AGAIN_MAX_DEFAULT = 16'h1F00,// Amax out of reset (the Linux driver sets the sensor's gain range)
+    parameter AGAIN_DEFAULT    = 1,        // CTRL.AGAIN out of reset: 1 = analog gain requested from the sensor,
+                                           //    0 = lines and digital gain only
+    parameter BYPASS_DEFAULT  = 1         // 1: bypassed out of reset (video raw, no sensor requests)
                                            //    until software clears BYPASS
-    parameter I2C_HZ           = 100000
 )
 (
     (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axis:m_axis:s_axi, ASSOCIATED_RESET aresetn" *)
@@ -98,62 +103,26 @@ module isp_ae #
 
     (* X_INTERFACE_INFO = "xilinx.com:signal:interrupt:1.0 irq INTERRUPT" *)
     (* X_INTERFACE_PARAMETER = "SENSITIVITY LEVEL_HIGH" *)
-    output wire                                irq,
-
-    // I2C from AXI IIC (mirrored master interface)
-    (* X_INTERFACE_INFO = "xilinx.com:interface:iic:1.0 IIC_S SCL_I" *)
-    (* X_INTERFACE_MODE = "slave" *)
-    output wire                                iic_s_scl_i,
-    (* X_INTERFACE_INFO = "xilinx.com:interface:iic:1.0 IIC_S SCL_O" *)
-    input  wire                                iic_s_scl_o,
-    (* X_INTERFACE_INFO = "xilinx.com:interface:iic:1.0 IIC_S SCL_T" *)
-    input  wire                                iic_s_scl_t,
-    (* X_INTERFACE_INFO = "xilinx.com:interface:iic:1.0 IIC_S SDA_I" *)
-    output wire                                iic_s_sda_i,
-    (* X_INTERFACE_INFO = "xilinx.com:interface:iic:1.0 IIC_S SDA_O" *)
-    input  wire                                iic_s_sda_o,
-    (* X_INTERFACE_INFO = "xilinx.com:interface:iic:1.0 IIC_S SDA_T" *)
-    input  wire                                iic_s_sda_t,
-
-    // I2C to the camera pads
-    (* X_INTERFACE_INFO = "xilinx.com:interface:iic:1.0 IIC_M SCL_I" *)
-    (* X_INTERFACE_MODE = "master" *)
-    input  wire                                iic_m_scl_i,
-    (* X_INTERFACE_INFO = "xilinx.com:interface:iic:1.0 IIC_M SCL_O" *)
-    output wire                                iic_m_scl_o,
-    (* X_INTERFACE_INFO = "xilinx.com:interface:iic:1.0 IIC_M SCL_T" *)
-    output wire                                iic_m_scl_t,
-    (* X_INTERFACE_INFO = "xilinx.com:interface:iic:1.0 IIC_M SDA_I" *)
-    input  wire                                iic_m_sda_i,
-    (* X_INTERFACE_INFO = "xilinx.com:interface:iic:1.0 IIC_M SDA_O" *)
-    output wire                                iic_m_sda_o,
-    (* X_INTERFACE_INFO = "xilinx.com:interface:iic:1.0 IIC_M SDA_T" *)
-    output wire                                iic_m_sda_t
+    output wire                                irq
 );
 
 localparam TDATA_W = ((PPC*BPC+7)/8)*8;
 localparam GW      = 16;
 localparam GF      = 10;
 localparam [GW-1:0]  ONE    = 16'h0400;
-localparam [31:0]    ID     = 32'h41455F31;     // "AE_1"
+localparam [31:0]    ID     = 32'h41455F32;     // "AE_2": sensor requests (no I2C writer)
 localparam [BPC-1:0] PMAX   = {BPC{1'b1}};
 localparam [BPC-1:0] TGT_D  = TARGET_DEFAULT;
 localparam [BPC-1:0] SAT_D  = PMAX - 8;
-localparam [6:0]     DEV_D  = I2C_DEV_DEFAULT;
-localparam [15:0]    EXPR_D = EXP_REG_DEFAULT;
-localparam [15:0]    HLDR_D = HOLD_REG_DEFAULT;
-localparam [6:0]     MUXA_D = MUX_ADDR_DEFAULT;
-localparam [7:0]     MUXV_D = MUX_VAL_DEFAULT;
 localparam [15:0]    LMAX_D = LINES_MAX_DEFAULT;
 localparam [15:0]    LINE_D = LINES_DEFAULT;
-localparam [15:0]    GREG_D = GAIN_REG_DEFAULT;
-localparam [15:0]    GBAS_D = GAIN_BASE_DEFAULT;
 localparam [15:0]    AGMX_D = AGAIN_MAX_DEFAULT;
-localparam [31:0]    TQ_32  = CLK_HZ / (4 * I2C_HZ);
-localparam [15:0]    TQ_D   = TQ_32[15:0];
 localparam [15:0]    PPC16  = PPC;
 
-wire rst = !aresetn;
+// Reset registered here and replicated: aresetn comes from one proc_sys_reset flop for the whole pipeline, whose
+// route across the die does not fit one cycle of a 400+ MHz pipeline clock
+(* max_fanout = 50 *) reg rst = 1'b1;
+always @(posedge aclk) rst <= !aresetn;
 
 // ------------------------------------------------------------------ registers
 wire        wr_en;
@@ -162,7 +131,7 @@ wire [31:0] wr_data;
 wire [3:0]  wr_strb;
 reg  [31:0] rd_data;
 
-isp_axil_regs #(.AW(8)) u_regs (
+d9isp_axil_regs #(.AW(8)) u_regs (
     .clk(aclk), .rstn(aresetn),
     .s_axi_awaddr(s_axi_awaddr), .s_axi_awvalid(s_axi_awvalid), .s_axi_awready(s_axi_awready),
     .s_axi_wdata(s_axi_wdata), .s_axi_wstrb(s_axi_wstrb), .s_axi_wvalid(s_axi_wvalid), .s_axi_wready(s_axi_wready),
@@ -173,24 +142,27 @@ isp_axil_regs #(.AW(8)) u_regs (
     .rd_idx(rd_idx), .rd_data(rd_data)
 );
 
-reg            c_en, c_auto, c_sensor, c_hold, c_irq_en, c_mux, c_again;
-reg            c_bypass;        // BYPASS[0]: video raw from the next SOF, no sensor writes
+reg            c_en, c_auto, c_sensor, c_req_irq, c_irq_en, c_again;
+reg            c_bypass;        // BYPASS[0]: video raw from the next SOF, no sensor requests
 reg            act_bypass;      // bypass state of the current frame
 reg  [GW-1:0]  c_agmin, c_agmax, man_ag;
-reg  [15:0]    c_gain_reg, c_gain_base;
 reg  [BPC-1:0] c_target, c_sat_th;
 reg  [15:0]    c_tol;
 reg  [2:0]     c_speed;
-reg  [7:0]     c_period, c_delay;
+reg  [7:0]     c_period, c_delay, c_tmo;
 reg  [GW-1:0]  c_dgmin, c_dgmax, man_dg;
 reg  [15:0]    c_lmin, c_lmax, man_lines;
 reg  [3:0]     c_sat_sh;
 reg  [15:0]    roi_x0, roi_x1, roi_y0, roi_y1;
-reg  [6:0]     c_dev, c_mux_addr;
-reg  [7:0]     c_mux_val;
-reg  [15:0]    c_tq, c_exp_reg, c_hold_reg;
 reg  [31:0]    c_min_cnt;
-reg            st_frame, st_upd, st_nack, st_arb;
+reg            st_frame, st_upd, st_tmo;
+reg  [15:0]    ap_lines;        // APPLY: lines and analog gain software has set on the sensor
+reg  [GW-1:0]  ap_ag;
+reg            ap_pulse;        // APPLY was written (the clock after the write, with ap_* updated)
+reg  [15:0]    sy_lines;        // SYNC: the sensor's values, changed by someone else
+reg  [GW-1:0]  sy_ag;
+reg            sy_pulse;        // SYNC was written
+reg            lim_pulse;       // LINES_LIMIT or AGAIN_LIMIT was written
 
 reg  [39:0]    snap_sum;
 reg  [31:0]    snap_cnt, snap_sat;
@@ -201,41 +173,45 @@ reg  [23:0]    mean;            // Q.4
 reg            converged;
 
 reg  [39:0]    exp_q;           // total exposure, Q.10
-reg  [15:0]    lines_cur;       // sensor lines in effect / commanded
-reg  [15:0]    lines_wr;        // last value written to the sensor
+reg  [15:0]    lines_cur;       // sensor lines in effect
 reg  [GW-1:0]  dg_next;         // auto digital gain waiting to be applied
 reg  [7:0]     dg_wait;         // frame starts to wait before applying dg_next
 reg  [GW-1:0]  act_dg;          // digital gain of the current frame
-reg  [GW-1:0]  again_cur;       // sensor analog gain in effect / commanded (quantized)
-reg  [15:0]    code_wr;         // last gain code written to the sensor
-reg            code_valid;      // code_wr was written since the last (re)start
+reg  [GW-1:0]  again_cur;       // sensor analog gain in effect
 reg            upd_pulse;
 wire           fsm_busy;
 
-wire           i2c_busy, i2c_done, i2c_nack, i2c_arb;
-reg  [15:0]    i2c_writes;
-reg  [7:0]     i2c_nacks, i2c_arbs;
+// sensor request
+reg            rq_pend;         // posted, no answer yet (STATUS.REQ)
+reg            rq_valid;        // rq_* hold the last request since the last resync
+reg            rq_gain_v;       // the request includes the analog gain (AGAIN)
+reg  [15:0]    rq_lines;
+reg  [GW-1:0]  rq_ag;
+reg            tmo_pulse;       // the pending request lapsed
+reg  [15:0]    rq_cnt;          // requests posted
+reg  [7:0]     rq_tmos;         // requests lapsed (saturating)
 
 always @(posedge aclk) begin
+    ap_pulse  <= 1'b0;
+    sy_pulse  <= 1'b0;
+    lim_pulse <= 1'b0;
     if (rst) begin
         c_en       <= (ENABLE_DEFAULT != 0);
         c_auto     <= (AUTO_DEFAULT != 0);
         c_sensor   <= 1'b0;
-        c_hold     <= 1'b1;
+        c_req_irq  <= 1'b0;
         c_irq_en   <= 1'b0;
-        c_mux      <= 1'b0;
-        c_again    <= 1'b1;
+        c_again    <= (AGAIN_DEFAULT != 0);
         c_bypass   <= (BYPASS_DEFAULT != 0);
         c_agmin    <= ONE;
         c_agmax    <= AGMX_D;
         man_ag     <= ONE;
-        c_gain_reg <= GREG_D;
-        c_gain_base <= GBAS_D;
         c_target   <= TGT_D;
         c_tol      <= 16'd8;
         c_speed    <= 3'd2;
         c_period   <= 8'd1;
         c_delay    <= 8'd2;
+        c_tmo      <= 8'd8;
         c_dgmin    <= 16'h0100;         // 0.25
         c_dgmax    <= 16'h4000;         // 16.0
         c_lmin     <= 16'd8;
@@ -248,48 +224,42 @@ always @(posedge aclk) begin
         roi_x1     <= 16'hFFFF;
         roi_y0     <= 16'd0;
         roi_y1     <= 16'hFFFF;
-        c_dev      <= DEV_D;
-        c_tq       <= TQ_D;
-        c_exp_reg  <= EXPR_D;
-        c_hold_reg <= HLDR_D;
-        c_mux_addr <= MUXA_D;
-        c_mux_val  <= MUXV_D;
         c_min_cnt  <= 32'd1024;
-        st_frame <= 1'b0; st_upd <= 1'b0; st_nack <= 1'b0; st_arb <= 1'b0;
+        ap_lines   <= LINE_D;
+        ap_ag      <= ONE;
+        sy_lines   <= LINE_D;
+        sy_ag      <= ONE;
+        st_frame <= 1'b0; st_upd <= 1'b0; st_tmo <= 1'b0;
     end else begin
         if (snap_pulse) st_frame <= 1'b1;
         if (upd_pulse)  st_upd   <= 1'b1;
-        if (i2c_nack)   st_nack  <= 1'b1;
-        if (i2c_arb)    st_arb   <= 1'b1;
+        if (tmo_pulse)  st_tmo   <= 1'b1;
         if (wr_en) begin
             case (wr_idx)
             6'd0:  begin
                        c_en <= wr_data[0]; c_auto <= wr_data[1]; c_sensor <= wr_data[2];
-                       c_hold <= wr_data[3]; c_irq_en <= wr_data[4]; c_mux <= wr_data[5];
-                       c_again <= wr_data[6];
+                       c_req_irq <= wr_data[3]; c_irq_en <= wr_data[4]; c_again <= wr_data[6];
                    end
             6'd1:  begin
                        if (wr_data[0]) st_frame <= 1'b0;
                        if (wr_data[1]) st_upd   <= 1'b0;
-                       if (wr_data[2]) st_nack  <= 1'b0;
-                       if (wr_data[3]) st_arb   <= 1'b0;
+                       if (wr_data[3]) st_tmo   <= 1'b0;
                    end
             6'd2:  begin c_target <= wr_data[BPC-1:0]; c_tol <= wr_data[31:16]; end
             6'd3:  begin c_speed <= wr_data[2:0]; c_period <= wr_data[15:8]; c_delay <= wr_data[23:16]; end
             6'd4:  begin c_dgmin <= wr_data[15:0]; c_dgmax <= wr_data[31:16]; end
-            6'd5:  begin c_lmin <= wr_data[15:0]; c_lmax <= wr_data[31:16]; end
+            6'd5:  begin c_lmin <= wr_data[15:0]; c_lmax <= wr_data[31:16]; lim_pulse <= 1'b1; end
             6'd6:  man_dg <= wr_data[15:0];
             6'd7:  man_lines <= wr_data[15:0];
             6'd8:  begin c_sat_th <= wr_data[BPC-1:0]; c_sat_sh <= wr_data[19:16]; end
             6'd9:  begin roi_x0 <= wr_data[15:0]; roi_x1 <= wr_data[31:16]; end
             6'd10: begin roi_y0 <= wr_data[15:0]; roi_y1 <= wr_data[31:16]; end
-            6'd11: begin c_dev <= wr_data[6:0]; c_tq <= wr_data[31:16]; end
-            6'd12: begin c_exp_reg <= wr_data[15:0]; c_hold_reg <= wr_data[31:16]; end
-            6'd13: begin c_mux_addr <= wr_data[6:0]; c_mux_val <= wr_data[15:8]; end
+            6'd13: begin ap_lines <= wr_data[15:0]; ap_ag <= wr_data[31:16]; ap_pulse <= 1'b1; end
             6'd14: c_min_cnt <= wr_data;
-            6'd15: begin c_agmin <= wr_data[15:0]; c_agmax <= wr_data[31:16]; end
-            6'd25: begin c_gain_reg <= wr_data[15:0]; c_gain_base <= wr_data[31:16]; end
+            6'd15: begin c_agmin <= wr_data[15:0]; c_agmax <= wr_data[31:16]; lim_pulse <= 1'b1; end
+            6'd25: c_tmo <= wr_data[7:0];
             6'd26: man_ag <= wr_data[15:0];
+            6'd28: begin sy_lines <= wr_data[15:0]; sy_ag <= wr_data[31:16]; sy_pulse <= 1'b1; end
             6'd30: c_bypass <= wr_data[0];
             default: ;
             endcase
@@ -299,8 +269,8 @@ end
 
 always @(*) begin
     case (rd_idx)
-    6'd0:  rd_data = {25'd0, c_again, c_mux, c_irq_en, c_hold, c_sensor, c_auto, c_en};
-    6'd1:  rd_data = {22'd0, fsm_busy, i2c_busy, 3'd0, converged, st_arb, st_nack, st_upd, st_frame};
+    6'd0:  rd_data = {25'd0, c_again, 1'b0, c_irq_en, c_req_irq, c_sensor, c_auto, c_en};
+    6'd1:  rd_data = {22'd0, fsm_busy, 4'd0, converged, st_tmo, rq_pend, st_upd, st_frame};
     6'd2:  rd_data = {c_tol, {(16-BPC){1'b0}}, c_target};
     6'd3:  rd_data = {8'd0, c_delay, c_period, 5'd0, c_speed};
     6'd4:  rd_data = {c_dgmax, c_dgmin};
@@ -310,9 +280,9 @@ always @(*) begin
     6'd8:  rd_data = {12'd0, c_sat_sh, {(16-BPC){1'b0}}, c_sat_th};
     6'd9:  rd_data = {roi_x1, roi_x0};
     6'd10: rd_data = {roi_y1, roi_y0};
-    6'd11: rd_data = {c_tq, 9'd0, c_dev};
-    6'd12: rd_data = {c_hold_reg, c_exp_reg};
-    6'd13: rd_data = {16'd0, c_mux_val, 1'b0, c_mux_addr};
+    6'd11: rd_data = {rq_pend, 14'd0, rq_gain_v, rq_lines};
+    6'd12: rd_data = {16'd0, rq_ag};
+    6'd13: rd_data = {ap_ag, ap_lines};
     6'd14: rd_data = c_min_cnt;
     6'd15: rd_data = {c_agmax, c_agmin};
     6'd16: rd_data = {8'd0, mean};
@@ -322,18 +292,19 @@ always @(*) begin
     6'd20: rd_data = {16'd0, lines_cur};
     6'd21: rd_data = exp_q[31:0];
     6'd22: rd_data = frame_cnt;
-    6'd23: rd_data = {i2c_arbs, i2c_nacks, i2c_writes};
+    6'd23: rd_data = {8'd0, rq_tmos, rq_cnt};
     6'd24: rd_data = {snap_h, snap_w};
-    6'd25: rd_data = {c_gain_base, c_gain_reg};
+    6'd25: rd_data = {24'd0, c_tmo};
     6'd26: rd_data = {16'd0, man_ag};
-    6'd27: rd_data = {code_valid ? code_wr : 16'd0, again_cur};
+    6'd27: rd_data = {16'd0, again_cur};
+    6'd28: rd_data = {sy_ag, sy_lines};
     6'd30: rd_data = {23'd0, act_bypass, 7'd0, c_bypass};
     6'd31: rd_data = ID;
     default: rd_data = 32'd0;
     endcase
 end
 
-assign irq = c_irq_en & st_frame;
+assign irq = (c_irq_en & st_frame) | (c_req_irq & rq_pend);
 
 // ------------------------------------------------------------------ pixel path
 wire             fire, in_sof, in_tlast;
@@ -361,7 +332,7 @@ always @(posedge aclk) begin
         act_bypass <= c_bypass;
 end
 
-isp_px_gain #(
+d9isp_px_gain #(
     .PPC(PPC), .BPC(BPC), .TDATA_W(TDATA_W), .TUSER_W(TUSER_W), .TDEST_W(TDEST_W),
     .GW(GW), .GF(GF)
 ) u_pipe (
@@ -427,6 +398,27 @@ always @(*) begin
     end
 end
 
+// the beat's sums registered before the frame accumulators (at 4 ppc and 400 MHz the pixel adder tree and the
+// 40-bit accumulate did not fit one clock)
+reg              s2_v, s2_sof, s2_eol;
+reg  [15:0]      s2_x, s2_y, s2_sum;
+reg  [7:0]       s2_cnt, s2_sat;
+always @(posedge aclk) begin
+    if (rst) begin
+        s2_v <= 1'b0; s2_sof <= 1'b0; s2_eol <= 1'b0; s2_x <= 16'd0; s2_y <= 16'd0;
+        s2_sum <= 16'd0; s2_cnt <= 8'd0; s2_sat <= 8'd0;
+    end else begin
+        s2_v   <= s1_v;
+        s2_sof <= s1_sof;
+        s2_eol <= s1_eol;
+        s2_x   <= s1_x;
+        s2_y   <= s1_y;
+        s2_sum <= add_sum[15:0];
+        s2_cnt <= add_cnt[7:0];
+        s2_sat <= add_sat[7:0];
+    end
+end
+
 always @(posedge aclk) begin
     snap_pulse <= 1'b0;
     if (rst) begin
@@ -434,95 +426,23 @@ always @(posedge aclk) begin
         snap_sum <= 40'd0; snap_cnt <= 32'd0; snap_sat <= 32'd0;
         snap_w <= 16'd0; snap_h <= 16'd0; lw <= 16'd0; lh <= 16'd0;
         frame_cnt <= 32'd0;
-    end else if (s1_v) begin
-        if (s1_sof) begin
+    end else if (s2_v) begin
+        if (s2_sof) begin
             snap_sum <= acc_sum; snap_cnt <= acc_cnt; snap_sat <= acc_sat;
             snap_w <= lw; snap_h <= lh;
             snap_pulse <= 1'b1;
             frame_cnt <= frame_cnt + 32'd1;
-            acc_sum <= add_sum; acc_cnt <= add_cnt; acc_sat <= add_sat;
+            acc_sum <= {24'd0, s2_sum}; acc_cnt <= {24'd0, s2_cnt}; acc_sat <= {24'd0, s2_sat};
         end else begin
-            acc_sum <= acc_sum + add_sum;
-            acc_cnt <= acc_cnt + add_cnt;
-            acc_sat <= acc_sat + add_sat;
+            acc_sum <= acc_sum + {24'd0, s2_sum};
+            acc_cnt <= acc_cnt + {24'd0, s2_cnt};
+            acc_sat <= acc_sat + {24'd0, s2_sat};
         end
-        if (s1_eol) begin
-            lw <= s1_x + PPC16;
-            lh <= s1_y + 16'd1;
+        if (s2_eol) begin
+            lw <= s2_x + PPC16;
+            lh <= s2_y + 16'd1;
         end
     end
-end
-
-// ------------------------------------------------------------------ I2C
-reg         i2c_start;
-reg         i2c_req;
-reg  [15:0] i2c_val, i2c_gval;
-reg         i2c_exp_en, i2c_gain_en;
-wire        ae_scl_low, ae_sda_low;
-
-isp_i2c_seq u_i2c (
-    .clk(aclk), .rst(rst), .tq(c_tq),
-    .start(i2c_start), .dev_addr(c_dev),
-    .mux_en(c_mux), .mux_addr(c_mux_addr), .mux_val(c_mux_val),
-    .hold_en(c_hold), .hold_reg(c_hold_reg),
-    .exp_en(i2c_exp_en), .exp_reg(c_exp_reg), .exp_val(i2c_val),
-    .gain_en(i2c_gain_en), .gain_reg(c_gain_reg), .gain_val(i2c_gval),
-    .busy(i2c_busy), .done(i2c_done), .nack(i2c_nack), .arb_lost(i2c_arb),
-    .scl_i(iic_m_scl_i), .sda_i(iic_m_sda_i),
-    .scl_low(ae_scl_low), .sda_low(ae_sda_low)
-);
-
-// wired-AND of the AXI IIC and the exposure writer
-wire axi_scl_low = !iic_s_scl_t && !iic_s_scl_o;
-wire axi_sda_low = !iic_s_sda_t && !iic_s_sda_o;
-assign iic_m_scl_o = 1'b0;
-assign iic_m_sda_o = 1'b0;
-assign iic_m_scl_t = !(axi_scl_low || ae_scl_low);
-assign iic_m_sda_t = !(axi_sda_low || ae_sda_low);
-assign iic_s_scl_i = iic_m_scl_i;
-assign iic_s_sda_i = iic_m_sda_i;
-
-always @(posedge aclk) begin
-    if (rst) begin
-        i2c_writes <= 16'd0; i2c_nacks <= 8'd0; i2c_arbs <= 8'd0;
-    end else begin
-        if (i2c_done)                       i2c_writes <= i2c_writes + 16'd1;
-        if (i2c_nack && i2c_nacks != 8'hFF) i2c_nacks  <= i2c_nacks + 8'd1;
-        if (i2c_arb  && i2c_arbs  != 8'hFF) i2c_arbs   <= i2c_arbs + 8'd1;
-    end
-end
-
-// ------------------------------------------------------------------ analog gain steps
-// AR1335 global_gain analog part: 2^(c-1) * (1 + f/16), coarse c = 1..3, fine f = 0..15
-// (1.0 .. 7.75). Rounds down (below 1.0 gives 1.0). Returns {c, f, gain Q6.10}.
-function [22:0] again_q;
-    input [15:0] a;
-    reg   [15:0] d;
-    reg   [3:0]  f;
-    begin
-        if (a >= 16'h1000) begin
-            d = (a - 16'h1000) >> 8;
-            f = (d > 16'd15) ? 4'd15 : d[3:0];
-            again_q = {3'd3, f, 16'h1000 + {4'd0, f, 8'd0}};
-        end else if (a >= 16'h0800) begin
-            d = (a - 16'h0800) >> 7;
-            f = d[3:0];
-            again_q = {3'd2, f, 16'h0800 + {5'd0, f, 7'd0}};
-        end else if (a >= 16'h0400) begin
-            d = (a - 16'h0400) >> 6;
-            f = d[3:0];
-            again_q = {3'd1, f, 16'h0400 + {6'd0, f, 6'd0}};
-        end else
-            again_q = {3'd1, 4'd0, 16'h0400};
-    end
-endfunction
-
-// manual analog gain, registered (two cycles behind MAN_AGAIN / GAIN_BASE writes)
-reg  [22:0] man_aq;
-reg  [15:0] man_code;
-always @(posedge aclk) begin
-    man_aq   <= again_q(man_ag);
-    man_code <= c_gain_base | {9'd0, man_aq[22:16]};
 end
 
 // ------------------------------------------------------------------ control FSM
@@ -532,7 +452,7 @@ reg  [31:0] alu_b;
 wire        alu_busy, alu_done;
 wire [47:0] alu_y;
 
-isp_seq_alu u_alu (
+d9isp_seq_alu u_alu (
     .clk(aclk), .rst(rst), .start(alu_start), .op_div(alu_op),
     .a(alu_a), .b(alu_b), .busy(alu_busy), .done(alu_done), .y(alu_y)
 );
@@ -542,7 +462,7 @@ localparam F_IDLE  = 5'd0,  F_MEAN = 5'd1,  F_PRE  = 5'd2,  F_CHK  = 5'd3,  F_RE
            F_ADD   = 5'd10, F_EMIN = 5'd11, F_EMAX = 5'd12, F_CLO  = 5'd13, F_CHI    = 5'd14,
            F_DG    = 5'd15, F_LCL  = 5'd16, F_DG2  = 5'd17, F_GHI  = 5'd18, F_GLO    = 5'd19,
            F_APPLY = 5'd20, F_LA   = 5'd21, F_GMIN = 5'd22, F_GMAX = 5'd23, F_AREQ   = 5'd24,
-           F_AQ    = 5'd25, F_ADIV = 5'd26, F_RES2 = 5'd27;
+           F_RQC   = 5'd25, F_ADIV = 5'd26, F_RES2 = 5'd27, F_REQ  = 5'd28, F_REQW   = 5'd29;
 
 reg  [4:0]  fst;
 reg         issued;
@@ -554,17 +474,32 @@ reg  [39:0] e_tgt, e_next, e_min, e_max, e_bo;
 reg  [39:0] la;                 // lines x analog gain in effect (Q.10)
 reg  [31:0] g_min, g_max;       // Amin x Gmin, Amax x Gmax (Q.10)
 reg  [23:0] g_tot;              // E / lines (Q.10)
-reg  [GW-1:0] a_req, a_q;       // analog gain wanted / after rounding to a sensor step
-reg  [6:0]  a_code;
-reg  [15:0] a_full;             // GAIN_BASE | code
+reg  [GW-1:0] a_req, a_q;       // analog gain wanted / the sensor's (APPLY)
 reg  signed [41:0] d40, s40;
 reg  [23:0] err_r;
 reg  [31:0] sat_lim;
 reg  [15:0] lines_new;
 reg  [GW-1:0] dg_new, dg_tmp;
 reg         sat_over;
+reg         rq_ne;              // this update's lines / analog gain differ from the last request
+reg         rq_new;             // this update posted a request
+reg  [7:0]  tmo_cnt;            // frame starts since the request was posted
+reg         sync_pend;          // SYNC changed the values in effect: recompute E at the next frame
+reg         resplit;            // new limits: split the unchanged E again at the next frame
 
 assign fsm_busy = (fst != F_IDLE);
+
+// manual values against the last request (F_IDLE), registered for the 400+ MHz ISP clock; settings one clock
+// earlier (switch-on edges)
+reg         man_lines_ne, man_ag_ne;
+reg         sensor_q = 1'b0, again_q = 1'b0, bypass_q = 1'b1;
+always @(posedge aclk) begin
+    man_lines_ne <= (man_lines != rq_lines);
+    man_ag_ne    <= (man_ag != rq_ag);
+    sensor_q     <= c_sensor;
+    again_q      <= c_again;
+    bypass_q     <= c_bypass;
+end
 
 wire [15:0] lines_eff  = c_sensor ? lines_cur : 16'd1;
 wire [15:0] lmin_eff   = c_sensor ? c_lmin    : 16'd1;
@@ -576,6 +511,13 @@ wire [GW-1:0] agmax_eff = again_on ? c_agmax   : ONE;
 wire [7:0]  per_req    = (c_period == 8'd0) ? 8'd1 : c_period;
 wire [7:0]  per_sens   = c_delay + 8'd1;
 wire [7:0]  per_eff    = (c_sensor && per_sens > per_req) ? per_sens : per_req;
+// last per_cnt value of a period and last tmo_cnt value, registered: they only depend on settings, and the
+// compares below then have no adder or mux chain in front of them (450 MHz ISP clock)
+reg  [7:0]  per_last, tmo_last;
+always @(posedge aclk) begin
+    per_last <= per_eff - 8'd1;
+    tmo_last <= c_tmo - 8'd1;
+end
 wire [23:0] tgt_q4     = {10'd0, c_target, 4'd0};
 wire [23:0] tol_q4     = {4'd0, c_tol, 4'd0};
 wire [39:0] e_lines    = {10'd0, e_next[39:10]};            // floor(E) in lines
@@ -599,55 +541,79 @@ endfunction
 always @(posedge aclk) begin
     alu_start <= 1'b0;
     upd_pulse <= 1'b0;
-    i2c_start <= 1'b0;
+    tmo_pulse <= 1'b0;
     if (rst) begin
         fst <= F_IDLE; issued <= 1'b0; alu_op <= 1'b0; alu_a <= 48'd0; alu_b <= 32'd0;
         per_cnt <= 8'd0; sensor_prev <= 1'b0; auto_prev <= 1'b0; again_prev <= 1'b0;
         bypass_prev <= 1'b0;
         num <= 48'd0; e_tgt <= 40'd0; e_next <= 40'd0; e_min <= 40'd0; e_max <= 40'd0; e_bo <= 40'd0;
         la <= 40'd0; g_min <= 32'd0; g_max <= 32'd0; g_tot <= 24'd0;
-        a_req <= ONE; a_q <= ONE; a_code <= 7'd0; a_full <= 16'd0;
+        a_req <= ONE; a_q <= ONE;
         d40 <= 42'sd0; s40 <= 42'sd0; err_r <= 24'd0; sat_lim <= 32'd0;
         lines_new <= 16'd0; dg_new <= ONE; dg_tmp <= ONE; sat_over <= 1'b0;
         mean <= 24'd0; converged <= 1'b0;
         exp_q <= {24'd0, ONE};
-        lines_cur <= LINE_D; lines_wr <= 16'd0;
-        again_cur <= ONE; code_wr <= 16'd0; code_valid <= 1'b0;
+        lines_cur <= LINE_D; again_cur <= ONE;
         dg_next <= ONE; dg_wait <= 8'd0;
-        i2c_req <= 1'b0; i2c_val <= 16'd0; i2c_gval <= 16'd0;
-        i2c_exp_en <= 1'b0; i2c_gain_en <= 1'b0;
+        rq_pend <= 1'b0; rq_valid <= 1'b0; rq_gain_v <= 1'b0; rq_lines <= 16'd0; rq_ag <= ONE;
+        rq_cnt <= 16'd0; rq_tmos <= 8'd0; rq_ne <= 1'b0; rq_new <= 1'b0; tmo_cnt <= 8'd0;
+        sync_pend <= 1'b0; resplit <= 1'b0;
     end else begin
         // frame-start countdown for a pending digital gain
         if (sof_fire && dg_wait != 8'd0)
             dg_wait <= dg_wait - 8'd1;
 
-        // issue queued sensor writes when the I2C sequencer is free
-        if (i2c_req && !i2c_busy && !i2c_start) begin
-            i2c_start <= 1'b1;
-            i2c_req   <= 1'b0;
+        // SENSOR or AGAIN switched on, BYPASS cleared: request lines and analog gain again at the next chance,
+        // changed or not (the sensor may have been set by hand meanwhile)
+        if ((c_sensor && !sensor_q) || (c_again && !again_q) || (bypass_q && !c_bypass))
+            rq_valid <= 1'b0;
+
+        // the sensor's values changed by someone else (SYNC): in effect from now, E follows at the next frame;
+        // a pending request stays pending
+        if (sy_pulse) begin
+            lines_cur <= sy_lines;
+            again_cur <= sy_ag;
+            sync_pend <= 1'b1;
+        end
+        if (lim_pulse)
+            resplit <= 1'b1;
+
+        // software's answer (or the sensor state it reports): the values in effect
+        if (ap_pulse) begin
+            lines_cur <= ap_lines;
+            again_cur <= ap_ag;
+            rq_pend   <= 1'b0;
+        end
+
+        // a request without an answer for REQ_TMO frame starts lapses: the requested values count as applied
+        if (!rq_pend || ap_pulse)
+            tmo_cnt <= 8'd0;
+        else if (sof_fire && c_tmo != 8'd0) begin
+            if (tmo_cnt == tmo_last) begin
+                rq_pend   <= 1'b0;
+                tmo_pulse <= 1'b1;
+                tmo_cnt   <= 8'd0;
+                lines_cur <= rq_lines;
+                if (rq_gain_v) again_cur <= rq_ag;
+                if (rq_tmos != 8'hFF) rq_tmos <= rq_tmos + 8'd1;
+            end else
+                tmo_cnt <= tmo_cnt + 8'd1;
         end
 
         case (fst)
         F_IDLE: begin
-            if (!c_auto || !c_sensor)
-                lines_cur <= man_lines;
             if (!c_auto) begin
                 dg_next <= man_dg;
                 dg_wait <= 8'd0;
-                if (again_on)
-                    again_cur <= man_aq[15:0];
-                if (c_sensor && !c_bypass && !i2c_req && !i2c_busy &&
-                    (man_lines != lines_wr || (c_again && (!code_valid || man_code != code_wr)))) begin
-                    i2c_val     <= man_lines;           // manual sensor exposure / analog gain
-                    i2c_gval    <= man_code;
-                    i2c_exp_en  <= (man_lines != lines_wr);
-                    i2c_gain_en <= c_again && (!code_valid || man_code != code_wr);
-                    lines_wr    <= man_lines;
-                    if (c_again) begin
-                        code_wr    <= man_code;
-                        code_valid <= 1'b1;
-                    end
-                    i2c_req     <= 1'b1;
+                // man_*_ne: registered compares (one clock behind; rq_pend covers the clocks after a request)
+                if (c_sensor && !c_bypass && !rq_pend && !ap_pulse &&
+                    (!rq_valid || man_lines_ne || (c_again && man_ag_ne))) begin
+                    rq_lines  <= man_lines;             // manual sensor exposure / analog gain
+                    rq_ag     <= man_ag;
+                    rq_gain_v <= c_again;
+                    rq_pend   <= 1'b1;
+                    rq_valid  <= 1'b1;
+                    rq_cnt    <= rq_cnt + 16'd1;
                 end
             end
             if (snap_pulse) fst <= F_MEAN;
@@ -680,19 +646,21 @@ always @(posedge aclk) begin
                     bypass_prev <= 1'b1;                 // resync when BYPASS is cleared
                 fst <= F_IDLE;
             end else if (!c_auto || c_sensor != sensor_prev || c_auto != auto_prev || c_again != again_prev ||
-                         bypass_prev) begin
+                         bypass_prev || sync_pend) begin
                 sensor_prev <= c_sensor;
                 auto_prev   <= c_auto;
                 again_prev  <= c_again;
                 bypass_prev <= 1'b0;
+                sync_pend   <= 1'b0;
                 per_cnt     <= 8'd0;
-                if (c_sensor != sensor_prev || c_again != again_prev || bypass_prev)
-                    code_valid <= 1'b0;                  // (re)write the analog gain
-                if (bypass_prev)
-                    lines_wr <= 16'd0;                   // and the integration time: the sensor
-                                                         // may have been set by hand meanwhile
                 fst <= F_RESYNC;                         // E = L * A * current gain
-            end else if (per_cnt + 8'd1 < per_eff) begin
+            end else if (resplit && c_sensor) begin
+                // new limits: split the unchanged E again (F_DG .. F_APPLY), without this frame's statistics
+                resplit <= 1'b0;
+                per_cnt <= 8'd0;
+                e_next  <= exp_q;
+                fst     <= F_DG;
+            end else if (per_cnt < per_last) begin          // per_cnt + 1 < per_eff
                 per_cnt <= per_cnt + 8'd1;
                 fst <= F_IDLE;
             end else begin
@@ -808,6 +776,7 @@ always @(posedge aclk) begin
         end
 
         F_DG: begin
+            rq_new <= 1'b0;
             if (!c_sensor) begin
                 // pure digital exposure: E is the gain
                 dg_new    <= e_next[GW-1:0];
@@ -838,27 +807,52 @@ always @(posedge aclk) begin
         end
 
         F_AREQ: begin                                    // analog part of G within its limits
-            if (!again_on) begin
-                dg_tmp <= (g_tot[23:16] != 8'd0) ? 16'hFFFF : g_tot[15:0];
-                fst    <= F_GHI;
-            end else begin
-                a_req  <= (g_tot < {8'd0, c_agmin}) ? c_agmin :
-                          (g_tot > {8'd0, c_agmax}) ? c_agmax : g_tot[15:0];
-                fst    <= F_AQ;
+            a_req  <= (g_tot < {8'd0, c_agmin}) ? c_agmin :
+                      (g_tot > {8'd0, c_agmax}) ? c_agmax : g_tot[15:0];
+            dg_tmp <= (g_tot[23:16] != 8'd0) ? 16'hFFFF : g_tot[15:0];   // all digital without AGAIN
+            fst    <= F_RQC;
+        end
+
+        F_RQC: begin                                     // a manual request still pending is answered first
+            if (!rq_pend) begin
+                rq_ne <= !rq_valid || (lines_new != rq_lines) || (again_on && a_req != rq_ag);
+                fst   <= F_REQ;
             end
         end
 
-        F_AQ: begin                                      // round down to a sensor gain step
-            {a_code, a_q} <= again_q(a_req);
-            fst <= F_ADIV;
+        F_REQ: begin
+            if (rq_ne && !c_bypass) begin                // post the request, wait for the answer
+                rq_lines  <= lines_new;
+                rq_ag     <= again_on ? a_req : again_cur;
+                rq_gain_v <= again_on;
+                rq_pend   <= 1'b1;
+                rq_valid  <= 1'b1;
+                rq_new    <= 1'b1;
+                rq_cnt    <= rq_cnt + 16'd1;
+                fst       <= F_REQW;
+            end else begin                               // nothing to change on the sensor
+                lines_new <= lines_cur;
+                a_q       <= again_cur;
+                fst       <= again_on ? F_ADIV : F_GHI;
+            end
+        end
+
+        F_REQW: begin
+            if (ap_pulse) begin                          // software's answer: what the sensor gets
+                lines_new <= ap_lines;
+                a_q       <= ap_ag;
+                fst       <= again_on ? F_ADIV : F_GHI;
+            end else if (tmo_pulse) begin                // lapsed: as requested
+                a_q       <= a_req;
+                fst       <= again_on ? F_ADIV : F_GHI;
+            end
         end
 
         F_ADIV: begin                                    // residual digital gain = G / A
             if (!issued) begin
                 alu_start <= 1'b1; alu_op <= 1'b1; issued <= 1'b1;
                 alu_a <= {14'd0, g_tot, 10'd0};
-                alu_b <= {16'd0, a_q};
-                a_full <= c_gain_base | {9'd0, a_code};
+                alu_b <= {16'd0, (a_q == 16'd0) ? ONE : a_q};
             end else if (alu_done) begin
                 issued <= 1'b0;
                 dg_tmp <= (alu_y[47:16] != 32'd0) ? 16'hFFFF : alu_y[15:0];
@@ -882,23 +876,12 @@ always @(posedge aclk) begin
             lines_cur <= lines_new;
             if (again_on)
                 again_cur <= a_q;
-            if ((c_sensor && lines_new != lines_wr) || (again_on && (!code_valid || a_full != code_wr))) begin
-                i2c_val     <= lines_new;
-                i2c_gval    <= a_full;
-                // a request still waiting for the bus keeps its writes
-                i2c_exp_en  <= (c_sensor && lines_new != lines_wr) || (i2c_req && i2c_exp_en);
-                i2c_gain_en <= (again_on && (!code_valid || a_full != code_wr)) || (i2c_req && i2c_gain_en);
-                lines_wr    <= lines_new;
-                if (again_on) begin
-                    code_wr    <= a_full;
-                    code_valid <= 1'b1;
-                end
-                i2c_req     <= 1'b1;
-                // the write goes out in this frame (N); the sensor shows it in
-                // frame N + SENSOR_DELAY, which is SENSOR_DELAY - 1 SOFs after the next one
-                dg_wait     <= (c_delay == 8'd0) ? 8'd0 : c_delay - 8'd1;
-            end else
-                dg_wait     <= 8'd0;
+            // the request was answered in this frame (N); the sensor shows it in
+            // frame N + DELAY, which is DELAY - 1 SOFs after the next one
+            if (rq_new)
+                dg_wait <= (c_delay == 8'd0) ? 8'd0 : c_delay - 8'd1;
+            else
+                dg_wait <= 8'd0;
             upd_pulse <= 1'b1;
             fst <= F_IDLE;
         end

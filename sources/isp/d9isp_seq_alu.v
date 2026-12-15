@@ -1,3 +1,13 @@
+// This file is part of d9ISP.
+// Copyright (C) 2026 Dmitriy Ivashin
+// SPDX-License-Identifier: CERN-OHL-S-2.0 OR LicenseRef-d9ISP-Commercial
+//
+// This source describes Open Hardware and is licensed under the CERN-OHL-S v2 (LICENSE), or under a commercial
+// license from the copyright holder (COMMERCIAL.md). You may redistribute and modify this source and make products
+// using it under the terms of the CERN-OHL-S v2 (https://ohwr.org/cern_ohl_s_v2.txt). This source is distributed
+// WITHOUT ANY EXPRESS OR IMPLIED WARRANTY, INCLUDING OF MERCHANTABILITY, SATISFACTORY QUALITY AND FITNESS FOR A
+// PARTICULAR PURPOSE. Please see the CERN-OHL-S v2 for applicable conditions.
+
 // Small sequential unsigned multiplier / divider for the per-frame control
 // loops (AE/AWB). Runs once per frame, so area and timing matter, latency does not.
 //
@@ -5,7 +15,7 @@
 //   op_div = 1 : y = a / b        (48 cycles, b == 0 gives all-ones)
 //
 // Pulse 'start' while !busy; 'done' pulses for one cycle with 'y' valid.
-module isp_seq_alu
+module d9isp_seq_alu
 (
     input  wire        clk,
     input  wire        rst,

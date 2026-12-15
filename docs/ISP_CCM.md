@@ -1,11 +1,11 @@
-# Colour correction matrix (isp_ccm)
+# Colour correction matrix (d9isp_ccm)
 
-`sources/isp/isp_ccm.v` applies a 3x3 colour correction matrix (CCM) to the linear RGB of the IAS1 AR1335
+`sources/isp/d9isp_ccm.v` applies a 3x3 colour correction matrix (CCM) to the linear RGB of the IAS1 AR1335
 pipeline, between `v_demosaic` and `v_gamma_lut`. It replaced the VPSS CSC (`v_proc_ss` in CSC-only mode) that
 sat after the gamma LUT, in the `IAS-AR1335` and `DUAL-AR1335` designs. `RPI-IMX219` keeps the CSC.
 
 ```
-AR1335 -> CSI-2 RX -> isp_awb -> isp_ae -> v_demosaic -> isp_ccm -> v_gamma_lut -> (10 -> 8 bit) -> scaler -> frame buffer
+AR1335 -> CSI-2 RX -> d9isp_awb -> d9isp_ae -> v_demosaic -> d9isp_ccm -> v_gamma_lut -> (10 -> 8 bit) -> scaler -> frame buffer
                       (Bayer, white balance, exposure)   (linear RGB, 10 bit)   (display gamma)
 ```
 
@@ -30,7 +30,7 @@ hue and saturation differently in shadows and highlights), it saw 8-bit data aft
 and its Linux driver rebuilds its coefficients from five V4L2 controls (brightness = gain on all
 coefficients, contrast = common offset, R/G/B gains = row scaling) at every stream start, with no way to
 load a matrix. In this RGB-only design it ran at identity and cost 24 DSPs, 1516 LUTs and 1463 registers.
-`isp_ccm` needs 18 DSPs, 980 LUTs and 1547 registers (2 pixels per clock, 10 bits; out of context, 300 MHz:
+`d9isp_ccm` needs 18 DSPs, 980 LUTs and 1547 registers (2 pixels per clock, 10 bits; out of context, 300 MHz:
 WNS +0.718 ns).
 
 ## Data path
@@ -60,8 +60,8 @@ WNS +0.718 ns).
 | 0x78 | BYPASS | [0] BYPASS, [8] ACTIVE (RO) | 0x101 | 1: from the next SOF the video leaves unmodified (raw TDATA, same latency) |
 | 0x7C | ID | RO | 0x43434D31 | "CCM1" |
 
-Writes to M00..OFF_B without a COMMIT change nothing; a frame never mixes two matrices. Like `isp_awb` and
-`isp_ae`, the block comes out of reset in BYPASS until software clears it.
+Writes to M00..OFF_B without a COMMIT change nothing; a frame never mixes two matrices. Like `d9isp_awb` and
+`d9isp_ae`, the block comes out of reset in BYPASS until software clears it.
 
 ## Linux
 
@@ -145,7 +145,7 @@ used. With `ISP_10BIT` the 10 -> 8 bit converter after the gamma LUT feeds the s
 
 ```sh
 cd sim/isp
-ISP_TOP=tb_ccm ISP_PPC=2 ISP_BPC=10 python run_sim.py      # also PPC 1, BPC 8
+ISP_TOP=tb_d9isp_ccm ISP_PPC=2 ISP_BPC=10 python run_sim.py      # also PPC 1, BPC 8
 ```
 
 `test_ccm.py` compares every output pixel bit-exactly with a numpy model, with random input gaps and output

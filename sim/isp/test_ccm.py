@@ -1,4 +1,14 @@
-"""cocotb tests for isp_ccm (tb_ccm.v).
+# This file is part of d9ISP.
+# Copyright (C) 2026 Dmitriy Ivashin
+# SPDX-License-Identifier: CERN-OHL-S-2.0 OR LicenseRef-d9ISP-Commercial
+#
+# This source describes Open Hardware and is licensed under the CERN-OHL-S v2 (LICENSE), or under a commercial
+# license from the copyright holder (COMMERCIAL.md). You may redistribute and modify this source and make products
+# using it under the terms of the CERN-OHL-S v2 (https://ohwr.org/cern_ohl_s_v2.txt). This source is distributed
+# WITHOUT ANY EXPRESS OR IMPLIED WARRANTY, INCLUDING OF MERCHANTABILITY, SATISFACTORY QUALITY AND FITNESS FOR A
+# PARTICULAR PURPOSE. Please see the CERN-OHL-S v2 for applicable conditions.
+
+"""cocotb tests for d9isp_ccm (tb_d9isp_ccm.v).
 
 Frames are small RGB images (W x H, BPC bits per component, PPC pixels per beat in the Xilinx
 order G, B, R from the low bits) driven with random input gaps and random output back-pressure.

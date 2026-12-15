@@ -1,10 +1,20 @@
+// This file is part of d9ISP.
+// Copyright (C) 2026 Dmitriy Ivashin
+// SPDX-License-Identifier: CERN-OHL-S-2.0 OR LicenseRef-d9ISP-Commercial
+//
+// This source describes Open Hardware and is licensed under the CERN-OHL-S v2 (LICENSE), or under a commercial
+// license from the copyright holder (COMMERCIAL.md). You may redistribute and modify this source and make products
+// using it under the terms of the CERN-OHL-S v2 (https://ohwr.org/cern_ohl_s_v2.txt). This source is distributed
+// WITHOUT ANY EXPRESS OR IMPLIED WARRANTY, INCLUDING OF MERCHANTABILITY, SATISFACTORY QUALITY AND FITNESS FOR A
+// PARTICULAR PURPOSE. Please see the CERN-OHL-S v2 for applicable conditions.
+
 // AXI4-Lite slave -> simple register bus.
 //
 // One outstanding write and one outstanding read. Writes are accepted when
 // both AW and W are valid; wr_en pulses for one cycle with the word index.
 // Reads present rd_idx to the parent, which returns rd_data combinationally;
 // it is registered into RDATA one cycle later.
-module isp_axil_regs #
+module d9isp_axil_regs #
 (
     parameter AW = 8                       // byte address width (2^AW bytes)
 )

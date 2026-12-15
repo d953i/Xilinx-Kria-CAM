@@ -1,3 +1,13 @@
+// This file is part of d9ISP.
+// Copyright (C) 2026 Dmitriy Ivashin
+// SPDX-License-Identifier: CERN-OHL-S-2.0 OR LicenseRef-d9ISP-Commercial
+//
+// This source describes Open Hardware and is licensed under the CERN-OHL-S v2 (LICENSE), or under a commercial
+// license from the copyright holder (COMMERCIAL.md). You may redistribute and modify this source and make products
+// using it under the terms of the CERN-OHL-S v2 (https://ohwr.org/cern_ohl_s_v2.txt). This source is distributed
+// WITHOUT ANY EXPRESS OR IMPLIED WARRANTY, INCLUDING OF MERCHANTABILITY, SATISFACTORY QUALITY AND FITNESS FOR A
+// PARTICULAR PURPOSE. Please see the CERN-OHL-S v2 for applicable conditions.
+
 // Auto White Balance for a raw Bayer AXI4-Stream (MIPI CSI-2 RX video_out).
 //
 //   out = clamp((max(in - BLACK, 0) * gain[colour] + 0.5) >> 10)
@@ -13,7 +23,7 @@
 // TUSER/TDEST/TLAST as received, same latency); statistics keep running.
 //
 // Gains are unsigned Q6.10 (0x0400 = 1.0). Register map: docs/ISP_AE_AWB.md.
-module isp_awb #
+module d9isp_awb #
 (
     parameter PPC            = 2,      // pixels per clock (1, 2, 4)
     parameter BPC            = 10,     // bits per pixel component (RAW10)
@@ -80,7 +90,10 @@ localparam [BPC-1:0] BLACK_D = BLACK_DEFAULT;
 localparam [1:0]     BAYER_D = BAYER_DEFAULT;
 localparam [15:0]    PPC16   = PPC;
 
-wire rst = !aresetn;
+// Reset registered here and replicated: aresetn comes from one proc_sys_reset flop for the whole pipeline, whose
+// route across the die does not fit one cycle of a 400+ MHz pipeline clock
+(* max_fanout = 50 *) reg rst = 1'b1;
+always @(posedge aclk) rst <= !aresetn;
 
 // ------------------------------------------------------------------ registers
 wire        wr_en;
@@ -89,7 +102,7 @@ wire [31:0] wr_data;
 wire [3:0]  wr_strb;
 reg  [31:0] rd_data;
 
-isp_axil_regs #(.AW(8)) u_regs (
+d9isp_axil_regs #(.AW(8)) u_regs (
     .clk(aclk), .rstn(aresetn),
     .s_axi_awaddr(s_axi_awaddr), .s_axi_awvalid(s_axi_awvalid), .s_axi_awready(s_axi_awready),
     .s_axi_wdata(s_axi_wdata), .s_axi_wstrb(s_axi_wstrb), .s_axi_wvalid(s_axi_wvalid), .s_axi_wready(s_axi_wready),
@@ -243,7 +256,7 @@ always @(posedge aclk) begin
     end
 end
 
-isp_px_gain #(
+d9isp_px_gain #(
     .PPC(PPC), .BPC(BPC), .TDATA_W(TDATA_W), .TUSER_W(TUSER_W), .TDEST_W(TDEST_W),
     .GW(GW), .GF(GF)
 ) u_pipe (
@@ -260,6 +273,24 @@ isp_px_gain #(
 );
 
 // ------------------------------------------------------------------ statistics
+// stage 0: the beat entering the gain pipeline, registered: the classification below then starts from flops, not
+// from the skid buffer's input mux (CSI-2 RX output -> compares missed 450 MHz in the design)
+reg                  s0_v, s0_sof, s0_eol;
+reg  [15:0]          s0_x, s0_y;
+reg  [PPC*BPC-1:0]   s0_px;
+reg  [2*PPC-1:0]     s0_col;
+reg  [BPC-1:0]       s0_black;
+
+always @(posedge aclk) begin
+    if (rst) begin
+        s0_v <= 1'b0; s0_sof <= 1'b0; s0_eol <= 1'b0;
+    end else begin
+        s0_v <= fire; s0_sof <= in_sof; s0_eol <= in_tlast;
+    end
+    s0_x <= in_x; s0_y <= in_y;
+    s0_px <= in_tdata[PPC*BPC-1:0]; s0_col <= in_color; s0_black <= use_black;
+end
+
 // stage 1: per-pixel classification (registered)
 reg              s1_v, s1_sof, s1_eol;
 reg  [15:0]      s1_x, s1_y;
@@ -271,12 +302,12 @@ genvar k;
 generate
 for (k = 0; k < PPC; k = k + 1) begin : g_st1
     localparam [15:0] K16 = k;
-    wire [BPC-1:0] raw = in_tdata[k*BPC +: BPC];
-    wire [15:0]    xk  = in_x + K16;
-    wire           roi = (xk >= roi_x0) && (xk < roi_x1) && (in_y >= roi_y0) && (in_y < roi_y1);
+    wire [BPC-1:0] raw = s0_px[k*BPC +: BPC];
+    wire [15:0]    xk  = s0_x + K16;
+    wire           roi = (xk >= roi_x0) && (xk < roi_x1) && (s0_y >= roi_y0) && (s0_y < roi_y1);
     always @(posedge aclk) begin
-        s1_px[k]  <= (raw > use_black) ? (raw - use_black) : {BPC{1'b0}};
-        s1_col[k] <= in_color[2*k +: 2];
+        s1_px[k]  <= (raw > s0_black) ? (raw - s0_black) : {BPC{1'b0}};
+        s1_col[k] <= s0_col[2*k +: 2];
         s1_inc[k] <= roi && (raw >= c_lo) && (raw <= c_hi);
     end
 end
@@ -286,35 +317,56 @@ always @(posedge aclk) begin
     if (rst) begin
         s1_v <= 1'b0; s1_sof <= 1'b0; s1_eol <= 1'b0; s1_x <= 16'd0; s1_y <= 16'd0;
     end else begin
-        s1_v   <= fire;
-        s1_sof <= in_sof;
-        s1_eol <= in_tlast;
-        s1_x   <= in_x;
-        s1_y   <= in_y;
+        s1_v   <= s0_v;
+        s1_sof <= s0_sof;
+        s1_eol <= s0_eol;
+        s1_x   <= s0_x;
+        s1_y   <= s0_y;
     end
 end
 
-// stage 2: accumulate; snapshot the previous frame on SOF
-reg  [39:0] acc_sr, acc_sg, acc_sb;
-reg  [31:0] acc_cr, acc_cg, acc_cb;
-reg  [15:0] lw, lh;                      // last line width / line count
+// stage 2: sums of the beat per colour (registered: the accumulators below then only add, which keeps the
+// 40-bit carry chains alone in their cycle for 450 MHz)
+localparam SW = BPC + 2;                 // sum of up to 4 pixels
+reg              s2_v, s2_sof, s2_eol;
+reg  [15:0]      s2_x, s2_y;
+reg  [SW-1:0]    s2_sr, s2_sg, s2_sb;
+reg  [2:0]       s2_cr, s2_cg, s2_cb;
 
-reg  [39:0] add_sr, add_sg, add_sb;
-reg  [31:0] add_cr, add_cg, add_cb;
+reg  [SW-1:0] add_sr, add_sg, add_sb;
+reg  [2:0]    add_cr, add_cg, add_cb;
 integer j;
 always @(*) begin
-    add_sr = 40'd0; add_sg = 40'd0; add_sb = 40'd0;
-    add_cr = 32'd0; add_cg = 32'd0; add_cb = 32'd0;
+    add_sr = {SW{1'b0}}; add_sg = {SW{1'b0}}; add_sb = {SW{1'b0}};
+    add_cr = 3'd0; add_cg = 3'd0; add_cb = 3'd0;
     for (j = 0; j < PPC; j = j + 1) begin
         if (s1_inc[j]) begin
             case (s1_col[j])
-            2'd0:       begin add_sr = add_sr + {{(40-BPC){1'b0}}, s1_px[j]}; add_cr = add_cr + 32'd1; end
-            2'd3:       begin add_sb = add_sb + {{(40-BPC){1'b0}}, s1_px[j]}; add_cb = add_cb + 32'd1; end
-            default:    begin add_sg = add_sg + {{(40-BPC){1'b0}}, s1_px[j]}; add_cg = add_cg + 32'd1; end
+            2'd0:       begin add_sr = add_sr + {2'b00, s1_px[j]}; add_cr = add_cr + 3'd1; end
+            2'd3:       begin add_sb = add_sb + {2'b00, s1_px[j]}; add_cb = add_cb + 3'd1; end
+            default:    begin add_sg = add_sg + {2'b00, s1_px[j]}; add_cg = add_cg + 3'd1; end
             endcase
         end
     end
 end
+
+always @(posedge aclk) begin
+    if (rst) begin
+        s2_v <= 1'b0; s2_sof <= 1'b0; s2_eol <= 1'b0;
+    end else begin
+        s2_v <= s1_v; s2_sof <= s1_sof; s2_eol <= s1_eol;
+    end
+    s2_x  <= s1_x;   s2_y  <= s1_y;
+    s2_sr <= add_sr; s2_sg <= add_sg; s2_sb <= add_sb;
+    s2_cr <= add_cr; s2_cg <= add_cg; s2_cb <= add_cb;
+end
+
+// stage 3: accumulate; snapshot the previous frame on SOF
+reg  [39:0] acc_sr, acc_sg, acc_sb;
+reg  [31:0] acc_cr, acc_cg, acc_cb;
+reg  [15:0] lw, lh;                      // last line width / line count
+wire [39:0] inc_sr = {{(40-SW){1'b0}}, s2_sr}, inc_sg = {{(40-SW){1'b0}}, s2_sg}, inc_sb = {{(40-SW){1'b0}}, s2_sb};
+wire [31:0] inc_cr = {29'd0, s2_cr}, inc_cg = {29'd0, s2_cg}, inc_cb = {29'd0, s2_cb};
 
 always @(posedge aclk) begin
     snap_pulse <= 1'b0;
@@ -325,22 +377,22 @@ always @(posedge aclk) begin
         snap_cr <= 32'd0; snap_cg <= 32'd0; snap_cb <= 32'd0;
         snap_w <= 16'd0; snap_h <= 16'd0; lw <= 16'd0; lh <= 16'd0;
         frame_cnt <= 32'd0;
-    end else if (s1_v) begin
-        if (s1_sof) begin
+    end else if (s2_v) begin
+        if (s2_sof) begin
             snap_sr <= acc_sr; snap_sg <= acc_sg; snap_sb <= acc_sb;
             snap_cr <= acc_cr; snap_cg <= acc_cg; snap_cb <= acc_cb;
             snap_w  <= lw;     snap_h  <= lh;
             snap_pulse <= 1'b1;
             frame_cnt  <= frame_cnt + 32'd1;
-            acc_sr <= add_sr; acc_sg <= add_sg; acc_sb <= add_sb;
-            acc_cr <= add_cr; acc_cg <= add_cg; acc_cb <= add_cb;
+            acc_sr <= inc_sr; acc_sg <= inc_sg; acc_sb <= inc_sb;
+            acc_cr <= inc_cr; acc_cg <= inc_cg; acc_cb <= inc_cb;
         end else begin
-            acc_sr <= acc_sr + add_sr; acc_sg <= acc_sg + add_sg; acc_sb <= acc_sb + add_sb;
-            acc_cr <= acc_cr + add_cr; acc_cg <= acc_cg + add_cg; acc_cb <= acc_cb + add_cb;
+            acc_sr <= acc_sr + inc_sr; acc_sg <= acc_sg + inc_sg; acc_sb <= acc_sb + inc_sb;
+            acc_cr <= acc_cr + inc_cr; acc_cg <= acc_cg + inc_cg; acc_cb <= acc_cb + inc_cb;
         end
-        if (s1_eol) begin
-            lw <= s1_x + PPC16;
-            lh <= s1_y + 16'd1;
+        if (s2_eol) begin
+            lw <= s2_x + PPC16;
+            lh <= s2_y + 16'd1;
         end
     end
 end
@@ -352,7 +404,7 @@ reg  [31:0] alu_b;
 wire        alu_busy, alu_done;
 wire [47:0] alu_y;
 
-isp_seq_alu u_alu (
+d9isp_seq_alu u_alu (
     .clk(aclk), .rst(rst), .start(alu_start), .op_div(alu_op),
     .a(alu_a), .b(alu_b), .busy(alu_busy), .done(alu_done), .y(alu_y)
 );

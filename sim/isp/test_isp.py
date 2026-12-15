@@ -1,7 +1,18 @@
-"""cocotb tests for isp_awb + isp_ae (tb_isp.v).
+# This file is part of d9ISP.
+# Copyright (C) 2026 Dmitriy Ivashin
+# SPDX-License-Identifier: CERN-OHL-S-2.0 OR LicenseRef-d9ISP-Commercial
+#
+# This source describes Open Hardware and is licensed under the CERN-OHL-S v2 (LICENSE), or under a commercial
+# license from the copyright holder (COMMERCIAL.md). You may redistribute and modify this source and make products
+# using it under the terms of the CERN-OHL-S v2 (https://ohwr.org/cern_ohl_s_v2.txt). This source is distributed
+# WITHOUT ANY EXPRESS OR IMPLIED WARRANTY, INCLUDING OF MERCHANTABILITY, SATISFACTORY QUALITY AND FITNESS FOR A
+# PARTICULAR PURPOSE. Please see the CERN-OHL-S v2 for applicable conditions.
+
+"""cocotb tests for d9isp_awb + d9isp_ae (tb_d9isp.v).
 
 Frames are small Bayer images (W x H, RAW10, PPC pixels per beat) driven with
-random input gaps and random output back-pressure.
+random input gaps and random output back-pressure. d9isp_ae's sensor requests are
+answered by Kernel, a stand-in for the d9isp-ae Linux driver and the sensor.
 """
 import os
 import random
@@ -9,7 +20,7 @@ import random
 import numpy as np
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, ReadOnly, RisingEdge
+from cocotb.triggers import ClockCycles, Lock, ReadOnly, RisingEdge
 
 PPC = int(os.environ.get("ISP_PPC", "2"))
 BPC = 10
@@ -28,9 +39,14 @@ AWB_FRAMES, AWB_SIZE, AWB_ID = 0x58, 0x5C, 0x7C
 AE_CTRL, AE_STATUS, AE_TARGET, AE_LOOP, AE_DGLIM, AE_LLIM = 0x00, 0x04, 0x08, 0x0C, 0x10, 0x14
 AE_MAN_DG, AE_MAN_LINES, AE_SAT, AE_MINCNT = 0x18, 0x1C, 0x20, 0x38
 AE_MEAN, AE_COUNT, AE_SATCNT, AE_CUR_DG, AE_CUR_LINES, AE_EXP = 0x40, 0x44, 0x48, 0x4C, 0x50, 0x54
-AE_FRAMES, AE_I2C_STAT, AE_SIZE, AE_ID = 0x58, 0x5C, 0x60, 0x7C
-AE_AGLIM, AE_GAIN_REG, AE_MAN_AG, AE_CUR_AG = 0x3C, 0x64, 0x68, 0x6C
+AE_FRAMES, AE_REQ_STAT, AE_SIZE, AE_ID = 0x58, 0x5C, 0x60, 0x7C
+AE_AGLIM, AE_MAN_AG, AE_CUR_AG = 0x3C, 0x68, 0x6C
+AE_REQ, AE_REQ_AG, AE_APPLY, AE_REQ_TMO, AE_SYNC = 0x2C, 0x30, 0x34, 0x64, 0x70
 AWB_BYPASS = AE_BYPASS = 0x78        # [0] requested, [8] in effect for the current frame
+
+# AE CTRL bits
+EN, AUTO, SENSOR, REQ_IRQ, IRQ, AGAIN = 0x01, 0x02, 0x04, 0x08, 0x10, 0x40
+DRV = SENSOR | REQ_IRQ | IRQ         # what the driver switches on at probe (with AGAIN)
 
 
 def again_of(code):
@@ -41,50 +57,171 @@ def again_of(code):
     return (1 << (c - 1)) * (1 + f / 16)
 
 
+def ar1335_code(a_q10):
+    """d9isp-ae, AR1335: analog gain code {coarse, fine} for a gain (Q6.10), rounded down; below 1.0 = 1.0."""
+    a = a_q10
+    if a >= 0x1000:
+        c, f = 3, min((a - 0x1000) >> 8, 15)
+    elif a >= 0x800:
+        c, f = 2, (a - 0x800) >> 7
+    elif a >= 0x400:
+        c, f = 1, (a - 0x400) >> 6
+    else:
+        c, f = 1, 0
+    return (c << 4) | f
+
+
+def ar1335_q10(code):
+    return (ONE + 64 * (code & 15)) << (((code >> 4) & 7) - 1)
+
+
+def sony_again_of(code):
+    """Sony / SMIA analogue gain (IMX519 0x0204): 1024 / (1024 - code)."""
+    return 1024 / (1024 - code)
+
+
+def sony_code(a_q10):
+    """d9isp-ae, Sony: code and gain (Q6.10, rounded down) for a wanted gain (Q6.10)."""
+    a = max(a_q10, ONE)
+    d = min(max(-(-(1 << 20) // a), 64), 1024)          # ceil(2^20 / a) within 64..1024
+    return 1024 - d, (1 << 20) // d
+
+
 # --------------------------------------------------------------------------- AXI-Lite
+_axil_lock = None           # the test and the Kernel model share the AXI-Lite ports
+
+
 async def axil_write(dut, pfx, addr, data):
-    s = lambda n: getattr(dut, f"{pfx}_{n}")
-    s("awaddr").value = addr
-    s("awvalid").value = 1
-    s("wdata").value = data & 0xFFFFFFFF
-    s("wstrb").value = 0xF
-    s("wvalid").value = 1
-    s("bready").value = 1
-    while True:
-        await ReadOnly()
-        hs = int(s("awready").value)
-        await RisingEdge(dut.aclk)
-        if hs:
-            break
-    s("awvalid").value = 0
-    s("wvalid").value = 0
-    while True:
-        await ReadOnly()
-        hs = int(s("bvalid").value)
-        await RisingEdge(dut.aclk)
-        if hs:
-            break
+    async with _axil_lock:
+        s = lambda n: getattr(dut, f"{pfx}_{n}")
+        s("awaddr").value = addr
+        s("awvalid").value = 1
+        s("wdata").value = data & 0xFFFFFFFF
+        s("wstrb").value = 0xF
+        s("wvalid").value = 1
+        s("bready").value = 1
+        while True:
+            await ReadOnly()
+            hs = int(s("awready").value)
+            await RisingEdge(dut.aclk)
+            if hs:
+                break
+        s("awvalid").value = 0
+        s("wvalid").value = 0
+        while True:
+            await ReadOnly()
+            hs = int(s("bvalid").value)
+            await RisingEdge(dut.aclk)
+            if hs:
+                break
 
 
 async def axil_read(dut, pfx, addr):
-    s = lambda n: getattr(dut, f"{pfx}_{n}")
-    s("araddr").value = addr
-    s("arvalid").value = 1
-    s("rready").value = 1
-    while True:
-        await ReadOnly()
-        hs = int(s("arready").value)
-        await RisingEdge(dut.aclk)
-        if hs:
-            break
-    s("arvalid").value = 0
-    while True:
-        await ReadOnly()
-        if int(s("rvalid").value):
-            v = int(s("rdata").value)
+    async with _axil_lock:
+        s = lambda n: getattr(dut, f"{pfx}_{n}")
+        s("araddr").value = addr
+        s("arvalid").value = 1
+        s("rready").value = 1
+        while True:
+            await ReadOnly()
+            hs = int(s("arready").value)
             await RisingEdge(dut.aclk)
-            return v
-        await RisingEdge(dut.aclk)
+            if hs:
+                break
+        s("arvalid").value = 0
+        while True:
+            await ReadOnly()
+            if int(s("rvalid").value):
+                v = int(s("rdata").value)
+                await RisingEdge(dut.aclk)
+                return v
+            await RisingEdge(dut.aclk)
+
+
+# --------------------------------------------------------------------------- sensor + Linux driver model
+class Kernel:
+    """Stand-in for the d9isp-ae driver and the sensor behind it. On the AE interrupt it reads the request,
+    clamps the lines to the sensor's exposure range [lmin, lmax], rounds the analog gain down to a sensor code,
+    answers through APPLY and then 'sets' both on the sensor (lines, code). On the frame interrupt (CTRL.IRQ) it
+    acknowledges it and, like the driver, writes the AE's line limits (LLIM) when the exposure range changed (mode
+    change) and SYNC when the sensor's values are not the ones it last told the AE (e.g. the sensor driver clamped
+    the exposure). Gain limits and the values in effect at sync() (probe)."""
+
+    def __init__(self, dut, kind="ar1335", lmin=8, lmax=2000, lines=1000, latency=(20, 1500)):
+        self.dut = dut
+        self.kind = kind
+        self.lmin, self.lmax = lmin, lmax
+        self.lines = min(max(lines, lmin), lmax)
+        self.code = 0x10 if kind == "ar1335" else 0
+        self.latency = latency
+        self.applies = 0
+        self.syncs = 0
+        self.told = None            # (lines, code) the AE last got from APPLY or SYNC
+        self.llim = None
+        self.task = None
+
+    def gain_q10(self, code):
+        return ar1335_q10(code) if self.kind == "ar1335" else (1 << 20) // (1024 - code)
+
+    def code_of(self, a_q10):
+        return ar1335_code(a_q10) if self.kind == "ar1335" else sony_code(a_q10)[0]
+
+    def again(self, code=None):
+        """exact analog gain of a code (image model)"""
+        code = self.code if code is None else code
+        return again_of(code) if self.kind == "ar1335" else sony_again_of(code)
+
+    async def limits(self):
+        llim = (self.lmax << 16) | self.lmin
+        if llim != self.llim:
+            await axil_write(self.dut, "ae", AE_LLIM, llim)
+            self.llim = llim
+
+    async def sync(self, gain_limits=True):
+        """probe: line limits, gain limits, the sensor's values in effect (SYNC)"""
+        await self.limits()
+        if gain_limits:
+            lo, hi = (0x10, 0x3F) if self.kind == "ar1335" else (0, 960)
+            await axil_write(self.dut, "ae", AE_AGLIM, (self.gain_q10(hi) << 16) | self.gain_q10(lo))
+        await axil_write(self.dut, "ae", AE_SYNC, self.lines | (self.gain_q10(self.code) << 16))
+        self.told = (self.lines, self.code)
+
+    async def run(self):
+        d = self.dut
+        while True:
+            await RisingEdge(d.aclk)
+            if not int(d.ae_irq.value):
+                continue
+            await ClockCycles(d.aclk, random.randint(*self.latency))
+            st = await axil_read(d, "ae", AE_STATUS)
+            req = await axil_read(d, "ae", AE_REQ)
+            if not req >> 31 and not st & 1:
+                continue
+            if st & 1:
+                await axil_write(d, "ae", AE_STATUS, 1)             # frame interrupt: acknowledge
+            await self.limits()
+            if req >> 31:
+                lines = min(max(req & 0xFFFF, self.lmin), self.lmax)
+                code = self.code
+                if (req >> 16) & 1:
+                    code = self.code_of(await axil_read(d, "ae", AE_REQ_AG) & 0xFFFF)
+                await axil_write(d, "ae", AE_APPLY, lines | (self.gain_q10(code) << 16))
+                self.lines, self.code = lines, code
+                self.told = (lines, code)
+                self.applies += 1
+            elif self.told != (self.lines, self.code):
+                await axil_write(d, "ae", AE_SYNC, self.lines | (self.gain_q10(self.code) << 16))
+                self.told = (self.lines, self.code)
+                self.syncs += 1
+
+    def start(self):
+        self.task = cocotb.start_soon(self.run())
+        return self
+
+    def stop(self):
+        if self.task:
+            self.task.cancel()
+            self.task = None
 
 
 # --------------------------------------------------------------------------- model
@@ -127,8 +264,6 @@ class Bench:
         d.s_tlast.value = 0
         d.s_tdest.value = 0
         d.m_tready.value = 1
-        d.om_scl_low.value = 0
-        d.om_sda_low.value = 0
         for p in ("awb", "ae"):
             for n in ("awvalid", "wvalid", "arvalid"):
                 getattr(d, f"{p}_{n}").value = 0
@@ -227,6 +362,8 @@ class Bench:
 
 
 async def start(dut, keep_bypass=False, **kw):
+    global _axil_lock
+    _axil_lock = Lock()
     cocotb.start_soon(Clock(dut.aclk, 10, unit="ns").start())
     b = Bench(dut, **kw)
     await b.reset()
@@ -249,14 +386,34 @@ def rand_frame(rng, lo=0, hi=PMAX + 1):
     return rng.integers(lo, hi, size=(H, W))
 
 
-async def wait_sensor_commits(dut, n, cycles=120000):
-    """Wait until the sensor model has committed n grouped writes and the writer is idle."""
+def sensor_gen(rng, k, scene, hist):
+    """frames of a sensor whose lines / analog gain show 2 frames after they were set"""
+    def gen(f):
+        hist.append((k.lines, k.code))
+        lines, code = hist[-2] if len(hist) >= 2 else hist[-1]
+        base = rng.uniform(0.6, 1.4, size=(H, W)) * scene["k"] * lines * k.again(code)
+        return np.clip(np.round(base), 0, PMAX).astype(np.int64)
+    return gen
+
+
+async def ae_loop_setup(dut):
+    await axil_write(dut, "awb", AWB_CTRL, 0b0110)              # AWB off
+    await axil_write(dut, "ae", AE_MINCNT, 16)
+    await axil_write(dut, "ae", AE_TARGET, (4 << 16) | 256)
+    await axil_write(dut, "ae", AE_LOOP, (2 << 16) | (1 << 8) | 1)   # delay 2, speed 1/2
+
+
+async def wait_idle_request(dut, cycles=60000):
+    """until no request is pending and the control FSM is idle, for 64 clocks in a row (a manual request is
+    posted within a few clocks of the setting)"""
+    quiet = 0
     for _ in range(cycles):
         await RisingEdge(dut.aclk)
-        if int(dut.sens_commits.value) >= n and not int(dut.u_ae.i2c_busy.value) \
-                and not int(dut.u_ae.i2c_req.value):
+        idle = not int(dut.u_ae.rq_pend.value) and int(dut.u_ae.fst.value) == 0
+        quiet = quiet + 1 if idle else 0
+        if quiet >= 64:
             return
-    assert False, f"sensor commits {int(dut.sens_commits.value)} < {n}"
+    assert False, "sensor request still pending"
 
 
 # --------------------------------------------------------------------------- tests
@@ -265,7 +422,7 @@ async def test_ids_and_bypass(dut):
     """IDs read back; with both blocks disabled the stream passes unchanged."""
     b = await start(dut)
     assert await axil_read(dut, "awb", AWB_ID) == 0x41574231
-    assert await axil_read(dut, "ae", AE_ID) == 0x41455F31
+    assert await axil_read(dut, "ae", AE_ID) == 0x41455F32
     await axil_write(dut, "awb", AWB_CTRL, 0b0110)     # disabled, auto, bayer GRBG
     await axil_write(dut, "ae", AE_CTRL, 0b0010)       # disabled, auto
     rng = np.random.default_rng(1)
@@ -310,6 +467,34 @@ async def test_manual_gains_exact(dut):
         exp = model(frames[f], m["phase"], m["black"], m["g_r"], m["g_g"], m["g_b"], m["dg"])
         bad = np.argwhere(exp != b.out[f])
         assert bad.size == 0, f"frame {f} meta {m}: {len(bad)} mismatches, first {bad[:3].tolist()}"
+
+
+@cocotb.test()
+async def test_wide_frame(dut):
+    """16 MP line length (4656 pixels, a 4656 x 3496 sensor): manual gains exact, frame size registers."""
+    b = await start(dut, gap=0.05, stall=0.1, blank=50)
+    w, h = 4656, 3
+    rng = np.random.default_rng(9)
+    await axil_write(dut, "awb", AWB_BLACK, 16)
+    await axil_write(dut, "awb", AWB_MAN_R, 0x600)
+    await axil_write(dut, "awb", AWB_MAN_G, 0x400)
+    await axil_write(dut, "awb", AWB_MAN_B, 0x900)
+    await axil_write(dut, "awb", AWB_CTRL, 0b0101)      # enable, manual, GRBG
+    await axil_write(dut, "ae", AE_MAN_DG, 0x533)
+    await axil_write(dut, "ae", AE_CTRL, 0b0001)        # enable, manual
+    frames = [rng.integers(0, PMAX + 1, size=(h, w)) for _ in range(2)]
+    mon = cocotb.start_soon(b.monitor(2, w=w, h=h))
+    meta = cocotb.start_soon(b.meta_watch())
+    await b.drive(lambda f: frames[f], 2)
+    await mon
+    meta.cancel()
+    for f in range(2):
+        m = b.meta[f]
+        exp = model(frames[f], m["phase"], m["black"], m["g_r"], m["g_g"], m["g_b"], m["dg"])
+        bad = np.argwhere(exp != b.out[f])
+        assert bad.size == 0, f"frame {f}: {len(bad)} mismatches, first {bad[:3].tolist()}"
+    assert await axil_read(dut, "awb", AWB_SIZE) == (h << 16) | w
+    assert await axil_read(dut, "ae", AE_SIZE) == (h << 16) | w
 
 
 @cocotb.test()
@@ -364,7 +549,7 @@ async def test_ae_digital(dut):
     await axil_write(dut, "ae", AE_MINCNT, 16)
     await axil_write(dut, "ae", AE_TARGET, (4 << 16) | 256)
     await axil_write(dut, "ae", AE_LOOP, 1)             # speed 1/2, every frame
-    await axil_write(dut, "ae", AE_CTRL, 0b10011)       # enable, auto, irq
+    await axil_write(dut, "ae", AE_CTRL, EN | AUTO | IRQ)
     await run_frames(b, gen, 20)
     mean = b.out[-1].mean()
     dg = await axil_read(dut, "ae", AE_CUR_DG) / ONE
@@ -376,6 +561,7 @@ async def test_ae_digital(dut):
     await ReadOnly()
     assert int(dut.ae_irq.value) == 0
     await RisingEdge(dut.aclk)
+    assert (await axil_read(dut, "ae", AE_REQ_STAT)) == 0, "sensor request without SENSOR"
 
     scale["s"] = 2.2                                     # bright scene -> gain < 1
     b.out.clear()
@@ -388,158 +574,266 @@ async def test_ae_digital(dut):
 
 
 @cocotb.test()
-async def test_ae_sensor_i2c(dut):
-    """AE with sensor control: exposure written over I2C (grouped hold), sensor model with
-    2-frame latency; converges with residual digital gain ~1.0."""
-    b = await start(dut, gap=0.02, stall=0.02, blank=21000)    # frame > one I2C sequence
+async def test_ae_sensor_lines(dut):
+    """AE with sensor integration time: requests answered by the driver model, sensor with 2-frame latency;
+    converges with residual digital gain ~1.0, the lines in effect are the sensor's."""
+    b = await start(dut, gap=0.02, stall=0.02, blank=3000)
     rng = np.random.default_rng(5)
-    hist = []                                                  # committed exposure at each frame start
-
-    def gen(f):
-        hist.append(int(dut.sens_exp.value) or 1000)
-        lines = hist[f - 1] if f >= 1 else hist[0]             # latency: visible 2 frames after the write
-        base = rng.uniform(0.6, 1.4, size=(H, W)) * 0.75 * lines   # target 256 -> ~341 lines
-        return np.clip(np.round(base), 0, PMAX).astype(np.int64)
-
-    await axil_write(dut, "awb", AWB_CTRL, 0b0110)       # AWB off
-    await axil_write(dut, "ae", AE_MINCNT, 16)
-    await axil_write(dut, "ae", AE_TARGET, (4 << 16) | 256)
-    await axil_write(dut, "ae", AE_LOOP, (2 << 16) | (1 << 8) | 1)  # delay 2, speed 1/2
-    await axil_write(dut, "ae", AE_LLIM, (2000 << 16) | 8)
-    await axil_write(dut, "ae", AE_MAN_LINES, 1000)
-    await axil_write(dut, "ae", AE_CTRL, 0b01111)        # enable, auto, sensor, hold
-    n = 45
-    await run_frames(b, gen, n)
+    k = Kernel(dut, lines=1000)
+    hist = []
+    await ae_loop_setup(dut)
+    await k.sync(gain_limits=False)
+    k.start()
+    await axil_write(dut, "ae", AE_CTRL, EN | AUTO | DRV)
+    await run_frames(b, sensor_gen(rng, k, {"k": 0.75}, hist), 45)      # target 256 -> ~341 lines
+    await wait_idle_request(dut)
     lines = await axil_read(dut, "ae", AE_CUR_LINES)
     dg = await axil_read(dut, "ae", AE_CUR_DG) / ONE
-    st = await axil_read(dut, "ae", AE_I2C_STAT)
+    st = await axil_read(dut, "ae", AE_REQ_STAT)
     mean = b.out[-1].mean()
-    dut._log.info(f"sensor lines {lines} (model sees {int(dut.sens_exp.value)}), dgain {dg:.3f}, "
-                  f"mean {mean:.1f}, i2c writes {st & 0xFFFF} nacks {(st >> 16) & 0xFF} arb {st >> 24}, "
-                  f"commits {int(dut.sens_commits.value)}")
-    assert int(dut.bus_errors.value) == 0
-    assert (st >> 16) == 0, "I2C NACK / arbitration errors"
-    assert int(dut.sens_exp.value) == lines
-    assert int(dut.sens_hold.value) == 0, "group hold left set"
+    dut._log.info(f"sensor lines {lines} (model {k.lines}), dgain {dg:.3f}, mean {mean:.1f}, "
+                  f"requests {st & 0xFFFF} answered {k.applies} lapsed {(st >> 16) & 0xFF}")
+    k.stop()
+    assert (st >> 16) == 0, "lapsed requests"
+    assert (st & 0xFFFF) == k.applies > 0
+    assert k.lines == lines
     assert 300 < lines < 390
     assert 0.99 <= dg < 1.02
     assert abs(mean - 256) < 256 * 0.05
 
 
 @cocotb.test()
+async def test_ae_request_protocol(dut):
+    """Request registers and interrupt: REQ pending with lines / gain flag, REQ_AGAIN, interrupt only with
+    REQ_IRQ, APPLY answers it (values in effect = the answer, not the request); without an answer the request
+    lapses after REQ_TMO frames (STATUS.TMO, REQ_STAT) and counts as applied; APPLY without a request sets the
+    values in effect."""
+    b = await start(dut, gap=0.02, stall=0.02, blank=500)
+    rng = np.random.default_rng(10)
+    await ae_loop_setup(dut)
+    await axil_write(dut, "ae", AE_LLIM, (2000 << 16) | 8)
+    await axil_write(dut, "ae", AE_AGLIM, (0x1F00 << 16) | ONE)
+    await axil_write(dut, "ae", AE_APPLY, 1000 | (ONE << 16))
+    await RisingEdge(dut.aclk)
+    assert await axil_read(dut, "ae", AE_CUR_LINES) == 1000
+    assert await axil_read(dut, "ae", AE_REQ_TMO) == 8                 # out of reset
+    await axil_write(dut, "ae", AE_REQ_TMO, 3)
+
+    # manual request, no REQ_IRQ: pending, no interrupt
+    await axil_write(dut, "ae", AE_MAN_LINES, 600)
+    await axil_write(dut, "ae", AE_MAN_AG, 0x0B40)
+    await axil_write(dut, "ae", AE_CTRL, EN | SENSOR | AGAIN)
+    await ClockCycles(dut.aclk, 10)
+    req = await axil_read(dut, "ae", AE_REQ)
+    assert req == (1 << 31) | (1 << 16) | 600, hex(req)
+    assert await axil_read(dut, "ae", AE_REQ_AG) == 0x0B40
+    assert (await axil_read(dut, "ae", AE_STATUS)) & 0b100
+    assert int(dut.ae_irq.value) == 0
+    await axil_write(dut, "ae", AE_CTRL, EN | SENSOR | AGAIN | REQ_IRQ)
+    await ClockCycles(dut.aclk, 2)
+    assert int(dut.ae_irq.value) == 1
+    # the answer: lines clamped, gain rounded (AR1335 2.75 for 2.8125)
+    await axil_write(dut, "ae", AE_APPLY, 590 | (0x0B00 << 16))
+    await ClockCycles(dut.aclk, 3)
+    assert int(dut.ae_irq.value) == 0
+    assert (await axil_read(dut, "ae", AE_REQ)) >> 31 == 0
+    assert await axil_read(dut, "ae", AE_CUR_LINES) == 590
+    assert await axil_read(dut, "ae", AE_CUR_AG) == 0x0B00
+    assert await axil_read(dut, "ae", AE_APPLY) == (0x0B00 << 16) | 590
+    await ClockCycles(dut.aclk, 50)
+    assert (await axil_read(dut, "ae", AE_REQ_STAT)) == 1, "manual values re-requested"
+
+    # a new manual value nobody answers: lapses after 3 frame starts
+    await axil_write(dut, "ae", AE_MAN_LINES, 700)
+    await run_frames(b, lambda f: rand_frame(rng), 2)
+    assert (await axil_read(dut, "ae", AE_REQ)) >> 31 == 1
+    assert int(dut.ae_irq.value) == 1
+    # SYNC (the sensor's values, set by someone else) while the request is pending: values in effect, still pending
+    await axil_write(dut, "ae", AE_SYNC, 650 | (0x0A00 << 16))
+    await ClockCycles(dut.aclk, 3)
+    assert await axil_read(dut, "ae", AE_CUR_LINES) == 650
+    assert await axil_read(dut, "ae", AE_CUR_AG) == 0x0A00
+    assert (await axil_read(dut, "ae", AE_REQ)) >> 31 == 1, "SYNC answered the request"
+    await run_frames(b, lambda f: rand_frame(rng), 2)
+    assert (await axil_read(dut, "ae", AE_REQ)) >> 31 == 0
+    st = await axil_read(dut, "ae", AE_STATUS)
+    assert st & 0b1000, f"STATUS {st:#x}: no TMO"
+    assert await axil_read(dut, "ae", AE_REQ_STAT) == (1 << 16) | 2
+    assert await axil_read(dut, "ae", AE_CUR_LINES) == 700
+    assert await axil_read(dut, "ae", AE_CUR_AG) == 0x0B40              # the requested gain
+    await axil_write(dut, "ae", AE_STATUS, 0b1000)
+    assert not (await axil_read(dut, "ae", AE_STATUS)) & 0b1000
+
+    # auto mode without an answer: the loop goes on with the requested values (dark scene: lines go up)
+    await axil_write(dut, "ae", AE_CTRL, EN | AUTO | SENSOR | AGAIN | REQ_IRQ)
+    await run_frames(b, lambda f: rand_frame(rng, 0, 64), 16)
+    st = await axil_read(dut, "ae", AE_REQ_STAT)
+    lines = await axil_read(dut, "ae", AE_CUR_LINES)
+    dut._log.info(f"unanswered auto: requests {st & 0xFFFF}, lapsed {(st >> 16) & 0xFF}, lines {lines}")
+    assert (st >> 16) >= 2 and lines > 700
+
+
+@cocotb.test()
 async def test_ae_analog_gain(dut):
-    """Exposure beyond the line limit goes to sensor analog gain (AR1335 steps, written in
-    the same grouped hold as the lines), the remainder to digital gain; manual analog gain."""
-    b = await start(dut, gap=0.02, stall=0.02, blank=30000)   # frame > hold+lines+gain+hold
+    """Exposure beyond the line limit goes to sensor analog gain (AR1335 steps, rounded by the driver model), the
+    remainder to digital gain; manual analog gain."""
+    b = await start(dut, gap=0.02, stall=0.02, blank=3000)
     rng = np.random.default_rng(6)
-    hist = []                                                  # (lines, gain code) at each frame start
+    k = Kernel(dut, lmax=200, lines=1000)
+    hist = []
     scene = {"k": 0.75}
-
-    def gen(f):
-        hist.append((int(dut.sens_exp.value) or 1000, int(dut.sens_gain.value)))
-        lines, code = hist[-2] if len(hist) >= 2 else hist[-1]  # visible 2 frames after the write
-                                                                # (f restarts with each run_frames)
-        base = rng.uniform(0.6, 1.4, size=(H, W)) * scene["k"] * lines * again_of(code)
-        return np.clip(np.round(base), 0, PMAX).astype(np.int64)
-
-    assert await axil_read(dut, "ae", AE_CTRL) == 0x4B          # enable, auto, hold, analog gain
-    assert await axil_read(dut, "ae", AE_GAIN_REG) == (0x2000 << 16) | 0x305E
+    assert await axil_read(dut, "ae", AE_CTRL) == EN | AUTO | AGAIN      # out of reset
     assert await axil_read(dut, "ae", AE_AGLIM) == (0x1F00 << 16) | 0x0400
-    await axil_write(dut, "awb", AWB_CTRL, 0b0110)              # AWB off
-    await axil_write(dut, "ae", AE_MINCNT, 16)
-    await axil_write(dut, "ae", AE_TARGET, (4 << 16) | 256)
-    await axil_write(dut, "ae", AE_LOOP, (2 << 16) | (1 << 8) | 1)   # delay 2, speed 1/2
-    await axil_write(dut, "ae", AE_LLIM, (200 << 16) | 8)        # lines capped at 200
-    await axil_write(dut, "ae", AE_MAN_LINES, 1000)
-    await axil_write(dut, "ae", AE_CTRL, 0b1001111)              # enable, auto, sensor, hold, analog
+    await ae_loop_setup(dut)
+    await k.sync()
+    k.start()
+    await axil_write(dut, "ae", AE_CTRL, EN | AUTO | DRV | AGAIN)
 
     async def check(label, a_lo, a_hi, d_lo, d_hi):
+        await wait_idle_request(dut)
         lines = await axil_read(dut, "ae", AE_CUR_LINES)
         dg = await axil_read(dut, "ae", AE_CUR_DG) / ONE
-        cur = await axil_read(dut, "ae", AE_CUR_AG)
-        st = await axil_read(dut, "ae", AE_I2C_STAT)
-        code, ag = cur >> 16, (cur & 0xFFFF) / ONE
+        ag = await axil_read(dut, "ae", AE_CUR_AG)
+        st = await axil_read(dut, "ae", AE_REQ_STAT)
         mean = b.out[-1].mean()
-        dut._log.info(f"{label}: lines {lines}, analog {ag:.4f} (code {code:#06x}, sensor "
-                      f"{int(dut.sens_gain.value):#06x}), digital {dg:.4f}, mean {mean:.1f}, "
-                      f"i2c writes {st & 0xFFFF} nacks {(st >> 16) & 0xFF} arb {st >> 24}")
-        assert int(dut.bus_errors.value) == 0
-        assert (st >> 16) == 0, "I2C NACK / arbitration errors"
-        assert int(dut.sens_hold.value) == 0, "group hold left set"
-        assert lines == 200 and int(dut.sens_exp.value) == 200
-        assert int(dut.sens_gain.value) == code and (code & 0xFF80) == 0x2000
-        assert abs(again_of(code) - ag) < 1e-9, "CUR_AGAIN does not match the code"
-        assert a_lo <= ag <= a_hi, ag
+        dut._log.info(f"{label}: lines {lines}, analog {ag / ONE:.4f} (sensor code {k.code:#04x}), digital {dg:.4f}, "
+                      f"mean {mean:.1f}, requests {st & 0xFFFF} lapsed {(st >> 16) & 0xFF}")
+        assert (st >> 16) == 0, "lapsed requests"
+        assert lines == 200 and k.lines == 200
+        assert ag == ar1335_q10(k.code), "CUR_AGAIN is not the gain of the sensor's code"
+        assert a_lo <= ag / ONE <= a_hi, ag / ONE
         assert d_lo <= dg <= d_hi, dg
         assert abs(mean - 256) < 256 * 0.05
 
     # needs L x A = 256 / 0.75 = 341 -> 200 lines, analog ~1.7 (fine steps of 1/16), digital ~1.0
-    await run_frames(b, gen, 45)
+    await run_frames(b, sensor_gen(rng, k, scene, hist), 45)
     await check("analog in range", 1.6, 1.75, 1.0, 1.0625 + 1 / ONE)
 
     # 6x darker: needs 2048 -> analog at its 7.75 limit, digital ~1.32 for the rest
     scene["k"] = 0.125
     b.out.clear()
-    await run_frames(b, gen, 30)
+    await run_frames(b, sensor_gen(rng, k, scene, hist), 30)
     await check("analog at max", 7.75, 7.75, 1.25, 1.40)
-    assert int(dut.sens_gain.value) == 0x203F
+    assert k.code == 0x3F
 
-    # manual: lines 500, analog 2.75 -> coarse 2, fine 6 -> code 0x2026
-    await axil_write(dut, "ae", AE_MAN_LINES, 500)
+    # manual: lines 180, analog 2.75 -> coarse 2, fine 6 -> code 0x26
+    await axil_write(dut, "ae", AE_MAN_LINES, 180)
     await axil_write(dut, "ae", AE_MAN_AG, 0x0B00)
-    await axil_write(dut, "ae", AE_CTRL, 0b1001101)              # enable, manual, sensor, hold, analog
-    for _ in range(80000):
-        await RisingEdge(dut.aclk)
-        if int(dut.sens_gain.value) == 0x2026 and int(dut.sens_exp.value) == 500 \
-                and not int(dut.u_ae.i2c_busy.value):
-            break
-    assert int(dut.sens_exp.value) == 500
-    assert int(dut.sens_gain.value) == 0x2026, hex(int(dut.sens_gain.value))
-    assert await axil_read(dut, "ae", AE_CUR_AG) == (0x2026 << 16) | 0x0B00
-    assert int(dut.bus_errors.value) == 0
+    await axil_write(dut, "ae", AE_CTRL, EN | DRV | AGAIN)
+    await wait_idle_request(dut)
+    assert (k.lines, k.code) == (180, 0x26), (k.lines, hex(k.code))
+    assert await axil_read(dut, "ae", AE_CUR_AG) == 0x0B00
+    assert await axil_read(dut, "ae", AE_CUR_LINES) == 180
+    k.stop()
 
 
 @cocotb.test()
-async def test_i2c_shared_bus(dut):
-    """The writer waits while the other master (AXI IIC) owns the bus, then writes correctly."""
-    b = await start(dut)
-    await axil_write(dut, "awb", AWB_CTRL, 0b0110)
-    await axil_write(dut, "ae", AE_MAN_LINES, 777)
-    # other master: START, hold SCL low for a while
-    dut.om_sda_low.value = 1
-    await ClockCycles(dut.aclk, 80)
-    dut.om_scl_low.value = 1
-    await ClockCycles(dut.aclk, 50)
-    # request a manual sensor write while the bus is busy
-    await axil_write(dut, "ae", AE_CTRL, 0b01101)        # enable, manual, sensor, hold
-    seen = 0
-    for _ in range(6000):
-        await RisingEdge(dut.aclk)
-        seen |= int(dut.u_ae.ae_scl_low.value) | int(dut.u_ae.ae_sda_low.value)
-    assert seen == 0, "writer drove the bus while it was busy"
-    # other master: release SCL, then STOP
-    dut.om_scl_low.value = 0
-    await ClockCycles(dut.aclk, 80)
-    dut.om_sda_low.value = 0
-    for _ in range(40000):
-        await RisingEdge(dut.aclk)
-        if int(dut.sens_commits.value) and not int(dut.u_ae.i2c_busy.value):
-            break
-    assert int(dut.sens_exp.value) == 777
-    assert int(dut.sens_hold.value) == 0
-    assert int(dut.bus_errors.value) == 0
-    # mux select (bare-metal option) + new value
-    await axil_write(dut, "ae", 0x34, (0x02 << 8) | 0x74)
-    await axil_write(dut, "ae", AE_CTRL, 0b101101)       # + mux
-    await axil_write(dut, "ae", AE_MAN_LINES, 1234)
-    for _ in range(60000):
-        await RisingEdge(dut.aclk)
-        if int(dut.sens_exp.value) == 1234 and not int(dut.u_ae.i2c_busy.value):
-            break
-    assert int(dut.sens_exp.value) == 1234
-    assert int(dut.mux_reg.value) == 0x02
-    st = await axil_read(dut, "ae", AE_I2C_STAT)
-    assert (st >> 16) == 0, hex(st)
+async def test_ae_again_sony(dut):
+    """IMX519 (driver model with the Sony code 1024 - ceil(2^20 / G), gain 1024 / (1024 - code) up to 16.0): residual
+    digital gain ~1.0; at the 16.0 limit the rest is digital; manual analog gains."""
+    b = await start(dut, gap=0.02, stall=0.02, blank=3000)
+    rng = np.random.default_rng(7)
+    k = Kernel(dut, kind="sony", lmax=200, lines=1000)
+    hist = []
+    scene = {"k": 0.75}
+    await ae_loop_setup(dut)
+    await k.sync()
+    assert await axil_read(dut, "ae", AE_AGLIM) == (0x4000 << 16) | 0x0400
+    k.start()
+    await axil_write(dut, "ae", AE_CTRL, EN | AUTO | DRV | AGAIN)
+
+    async def check(label, a_lo, a_hi, d_lo, d_hi):
+        await wait_idle_request(dut)
+        lines = await axil_read(dut, "ae", AE_CUR_LINES)
+        dg = await axil_read(dut, "ae", AE_CUR_DG) / ONE
+        agq = await axil_read(dut, "ae", AE_CUR_AG)
+        st = await axil_read(dut, "ae", AE_REQ_STAT)
+        mean = b.out[-1].mean()
+        dut._log.info(f"{label}: lines {lines}, analog {agq / ONE:.4f} (code {k.code}, exact "
+                      f"{sony_again_of(k.code):.4f}), digital {dg:.4f}, mean {mean:.1f}, requests {st & 0xFFFF}")
+        assert (st >> 16) == 0, "lapsed requests"
+        assert lines == 200 and k.lines == 200
+        assert 0 <= k.code <= 960
+        assert agq == (1 << 20) // (1024 - k.code), "CUR_AGAIN is not the gain of the code"
+        assert a_lo <= agq / ONE <= a_hi, agq / ONE
+        assert d_lo <= dg <= d_hi, dg
+        assert abs(mean - 256) < 256 * 0.05
+
+    # needs L x A = 341 -> 200 lines, analog ~1.7 in steps of ~0.2 %, digital ~1.0
+    await run_frames(b, sensor_gen(rng, k, scene, hist), 45)
+    await check("analog in range", 1.6, 1.8, 1.0, 1.01)
+
+    # needs 25.6 x 200 lines: analog at 16.0 (code 960), digital ~1.6
+    scene["k"] = 0.05
+    b.out.clear()
+    await run_frames(b, sensor_gen(rng, k, scene, hist), 40)
+    await check("analog at max", 16.0, 16.0, 1.5, 1.7)
+    assert k.code == 960
+
+    # manual: analog 2.75 -> d = ceil(2^20 / 2816) = 373, code 651, gain 2^20 / 373 = 2811 / 1024; more values
+    await axil_write(dut, "ae", AE_MAN_LINES, 150)
+    await axil_write(dut, "ae", AE_CTRL, EN | DRV | AGAIN)
+    for ag in (0x0B00, 0x0400, 0x0401, 0x0600, 0x0E66, 0x3FFF, 0x4000):
+        code, agq = sony_code(ag)
+        await axil_write(dut, "ae", AE_MAN_AG, ag)
+        await ClockCycles(dut.aclk, 4)
+        await wait_idle_request(dut)
+        assert (k.lines, k.code) == (150, code), (hex(ag), k.lines, k.code, code)
+        assert await axil_read(dut, "ae", AE_CUR_AG) == agq, hex(ag)
+    assert sony_code(0x0B00) == (651, 2811)
+    k.stop()
+
+
+@cocotb.test()
+async def test_ae_mode_change(dut):
+    """The AE sits at its line limit (2000) with a little digital gain when the sensor's exposure range shrinks to
+    150 (a mode change) and the sensor driver clamps the exposure: nothing makes the AE request anything (its own
+    values did not change), so the driver model's frame interrupt does it, as d9isp-ae: new LINES_LIMIT and SYNC
+    with the clamped lines. The AE recomputes E, settles at 150 lines with digital gain ~14. When the range grows
+    again (value unchanged), the new limit alone makes the AE split E again: back to 2000 lines, same brightness."""
+    b = await start(dut, gap=0.02, stall=0.02, blank=3000)
+    rng = np.random.default_rng(11)
+    k = Kernel(dut, lines=1000)
+    hist = []
+    scene = {"k": 0.12}                             # 2000 lines -> mean 240: lines at the limit, digital ~1.07
+    await ae_loop_setup(dut)
+    await k.sync(gain_limits=False)
+    k.start()
+    await axil_write(dut, "ae", AE_CTRL, EN | AUTO | DRV)
+
+    async def state(label):
+        await wait_idle_request(dut)
+        lines = await axil_read(dut, "ae", AE_CUR_LINES)
+        llim = await axil_read(dut, "ae", AE_LLIM) >> 16
+        dg = await axil_read(dut, "ae", AE_CUR_DG) / ONE
+        mean = b.out[-1].mean()
+        dut._log.info(f"{label}: lines {lines} (sensor {k.lines}), LINES_LIMIT {llim}, dgain {dg:.3f}, mean {mean:.1f}, "
+                      f"requests {k.applies}, syncs {k.syncs}")
+        return lines, llim, dg, mean
+
+    await run_frames(b, sensor_gen(rng, k, scene, hist), 40)
+    lines, llim, dg, mean = await state("line limit 2000")
+    assert lines == 2000 and k.lines == 2000 and 1.0 <= dg < 1.15 and abs(mean - 256) < 256 * 0.06
+
+    k.lmax = 150
+    k.lines = min(k.lines, 150)                     # the sensor driver clamps its exposure control
+    s0 = k.syncs
+    b.out.clear()
+    await run_frames(b, sensor_gen(rng, k, scene, hist), 36)
+    lines, llim, dg, mean = await state("range 150")
+    assert k.syncs > s0, "no SYNC after the sensor's value changed"
+    assert lines == 150 and k.lines == 150 and llim == 150
+    assert 13.0 < dg < 15.5
+    assert abs(mean - 256) < 256 * 0.06
+
+    k.lmax = 2000                                   # range back, the sensor keeps 150 lines
+    b.out.clear()
+    await run_frames(b, sensor_gen(rng, k, scene, hist), 24)
+    lines, llim, dg, mean = await state("range 2000 again")
+    k.stop()
+    assert llim == 2000 and lines == 2000 and k.lines == 2000
+    assert 1.0 <= dg < 1.15
+    assert abs(mean - 256) < 256 * 0.06
 
 
 @cocotb.test()
@@ -591,42 +885,45 @@ async def test_bypass_video(dut):
 
 @cocotb.test()
 async def test_bypass_ae_sensor(dut):
-    """AE BYPASS stops every sensor write (manual and auto); clearing it resynchronises and
-    writes the integration time and analog gain again, even if they did not change."""
-    b = await start(dut)
+    """AE BYPASS stops every sensor request (manual and auto); clearing it resynchronises and
+    requests the integration time and analog gain again, even if they did not change."""
+    b = await start(dut, blank=1000)
     rng = np.random.default_rng(9)
+    k = Kernel(dut, lines=1000)
     await axil_write(dut, "awb", AWB_CTRL, 0b0110)              # AWB off
     await axil_write(dut, "ae", AE_MINCNT, 16)
+    await k.sync()
+    k.start()
     await axil_write(dut, "ae", AE_MAN_LINES, 500)
-    await axil_write(dut, "ae", AE_MAN_AG, 0x0800)              # 2.0 -> coarse 2, fine 0 -> 0x2020
-    await axil_write(dut, "ae", AE_CTRL, 0b1001101)             # enable, manual, sensor, hold, analog
-    await wait_sensor_commits(dut, 1)
-    assert int(dut.sens_exp.value) == 500 and int(dut.sens_gain.value) == 0x2020
-    w0 = (await axil_read(dut, "ae", AE_I2C_STAT)) & 0xFFFF
-    c0 = int(dut.sens_commits.value)
+    await axil_write(dut, "ae", AE_MAN_AG, 0x0800)              # 2.0 -> coarse 2, fine 0 -> 0x20
+    await axil_write(dut, "ae", AE_CTRL, EN | DRV | AGAIN)   # manual
+    await ClockCycles(dut.aclk, 4)
+    await wait_idle_request(dut)
+    assert (k.lines, k.code) == (500, 0x20)
+    r0 = (await axil_read(dut, "ae", AE_REQ_STAT)) & 0xFFFF
+    a0 = k.applies
 
     await axil_write(dut, "ae", AE_BYPASS, 1)
-    await axil_write(dut, "ae", AE_MAN_LINES, 900)              # would be written without BYPASS
+    await axil_write(dut, "ae", AE_MAN_LINES, 900)              # would be requested without BYPASS
     await axil_write(dut, "ae", AE_MAN_AG, 0x0C00)              # 3.0
     await run_frames(b, lambda f: rand_frame(rng), 2)
-    await axil_write(dut, "ae", AE_CTRL, 0b1001111)             # auto as well, dark scene
+    await axil_write(dut, "ae", AE_CTRL, EN | AUTO | DRV | AGAIN)   # auto as well, dark scene
     await run_frames(b, lambda f: rand_frame(rng, 0, 64), 3)
-    await ClockCycles(dut.aclk, 30000)
-    assert (await axil_read(dut, "ae", AE_I2C_STAT)) & 0xFFFF == w0, "AE wrote while bypassed"
-    assert int(dut.sens_commits.value) == c0
-    assert int(dut.sens_exp.value) == 500 and int(dut.sens_gain.value) == 0x2020
+    await ClockCycles(dut.aclk, 3000)
+    assert (await axil_read(dut, "ae", AE_REQ_STAT)) & 0xFFFF == r0, "AE requested while bypassed"
+    assert k.applies == a0 and (k.lines, k.code) == (500, 0x20)
     assert await axil_read(dut, "ae", AE_BYPASS) == 0x101
 
-    # back to the old manual values, clear BYPASS: both are written once more
+    # back to the old manual values, clear BYPASS: both are requested once more
     await axil_write(dut, "ae", AE_MAN_LINES, 500)
     await axil_write(dut, "ae", AE_MAN_AG, 0x0800)
-    await axil_write(dut, "ae", AE_CTRL, 0b1001101)
+    await axil_write(dut, "ae", AE_CTRL, EN | DRV | AGAIN)
     await axil_write(dut, "ae", AE_BYPASS, 0)
     await run_frames(b, lambda f: rand_frame(rng), 2)
-    await wait_sensor_commits(dut, c0 + 1)
-    st = await axil_read(dut, "ae", AE_I2C_STAT)
-    assert st & 0xFFFF == w0 + 1, f"writes {st & 0xFFFF}, expected {w0 + 1}"
+    await wait_idle_request(dut)
+    st = await axil_read(dut, "ae", AE_REQ_STAT)
+    assert st & 0xFFFF == r0 + 1, f"requests {st & 0xFFFF}, expected {r0 + 1}"
     assert (st >> 16) == 0, hex(st)
-    assert int(dut.sens_exp.value) == 500 and int(dut.sens_gain.value) == 0x2020
+    assert k.applies == a0 + 1 and (k.lines, k.code) == (500, 0x20)
     assert await axil_read(dut, "ae", AE_BYPASS) == 0
-    assert int(dut.bus_errors.value) == 0
+    k.stop()

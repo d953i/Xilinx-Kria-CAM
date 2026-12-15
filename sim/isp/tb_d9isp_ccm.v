@@ -1,6 +1,16 @@
-// Testbench top: RGB video stream -> isp_ccm -> sink (test_ccm.py)
+// This file is part of d9ISP.
+// Copyright (C) 2026 Dmitriy Ivashin
+// SPDX-License-Identifier: CERN-OHL-S-2.0 OR LicenseRef-d9ISP-Commercial
+//
+// This source describes Open Hardware and is licensed under the CERN-OHL-S v2 (LICENSE), or under a commercial
+// license from the copyright holder (COMMERCIAL.md). You may redistribute and modify this source and make products
+// using it under the terms of the CERN-OHL-S v2 (https://ohwr.org/cern_ohl_s_v2.txt). This source is distributed
+// WITHOUT ANY EXPRESS OR IMPLIED WARRANTY, INCLUDING OF MERCHANTABILITY, SATISFACTORY QUALITY AND FITNESS FOR A
+// PARTICULAR PURPOSE. Please see the CERN-OHL-S v2 for applicable conditions.
+
+// Testbench top: RGB video stream -> d9isp_ccm -> sink (test_ccm.py)
 `timescale 1ns/1ps
-module tb_ccm #
+module tb_d9isp_ccm #
 (
     parameter PPC = 2,
     parameter BPC = 10
@@ -36,7 +46,7 @@ module tb_ccm #
     output wire [31:0] ccm_rdata,  output wire [1:0] ccm_rresp, output wire ccm_rvalid, input wire ccm_rready
 );
 
-isp_ccm #(.PPC(PPC), .BPC(BPC)) u_ccm (
+d9isp_ccm #(.PPC(PPC), .BPC(BPC)) u_ccm (
     .aclk(aclk), .aresetn(aresetn),
     .s_axis_tdata(s_tdata), .s_axis_tkeep(s_tkeep), .s_axis_tstrb(s_tstrb), .s_axis_tuser(s_tuser),
     .s_axis_tid(s_tid), .s_axis_tdest(s_tdest), .s_axis_tlast(s_tlast), .s_axis_tvalid(s_tvalid),

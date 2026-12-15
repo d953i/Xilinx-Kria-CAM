@@ -1,0 +1,137 @@
+# d9isp_frmbuf_wr: frame buffer writer (v_frmbuf_wr compatible)
+
+`sources/isp/d9isp_frmbuf_wr.v` is an own Video Frame Buffer Write: AMD's register map (Linux `xilinx_frmbuf` DMA
+engine, `xlnx,axi-frmbuf-wr-v2.2`) and v_frmbuf_wr's port names, so it can take the place of `v_frmbuf_wr_0`
+(IAS1) and `v_frmbuf_wr_ias0` (IAS0) under their cell names without a driver or device tree change. Phase 1,
+item 2 of docs/ISP_PLAN.md (optional: for resources and behaviour, not for the clock). Designed, simulated and on
+the KV260 2026-12-07 (`create_project.tcl` `FRMBUF own`, 14th argument of `build_project.tcl`; Board results).
+
+| | v_frmbuf_wr 3.0 (HLS) | d9isp_frmbuf_wr |
+|---|---|---|
+| Registers | v_frmbuf_wr map, Linux xilinx_frmbuf | the same (CTRL with flush / auto-restart, GIE / IER / ISR, WIDTH, HEIGHT, STRIDE, VIDEO_FORMAT, three plane addresses, FID registers read 0) |
+| Formats (this design) | 13 enabled (`HAS_*`), 12 reachable from Linux | the 12 reachable: RGB24, BGR24, BGRX32, XBGR32, XBGR30 (IAS1), VUY24, XVUY32, YUYV, UYVY, NV16, NV12, YUV444 planar |
+| AXI4 master | 256-bit (4 ppc) / 128-bit, bursts of 128 beats, 16 outstanding (our settings) | 128-bit (HPC0's width: no width converter), bursts of up to 16 beats, never across 4 KB, 16 outstanding |
+| When not started | holds the stream (back-pressure upstream) | takes and drops the stream (never stalls the pipeline) |
+| Frame start | registers taken at ap_start | registers taken at the frame's SOF (a buffer programmed after ap_done is used for the next frame) |
+| Clock | 300 MHz (IAS1, `FRMBUF_CLK_MHZ`), 200 MHz (IAS0) | built for 300 MHz |
+
+## Function
+
+- **Stream**: AXI4-Stream video, PPC pixels per beat. RGB / YUV 4:4:4 pixel k = {comp 2, 1, 0} in
+  `TDATA[3k*BPC +: 3*BPC]` (RGB: G, B, R from the low bits); YUV 4:2:2 / 4:2:0 pixel k = {C, Y} in
+  `TDATA[2k*BPC +: 2*BPC]` (as the IAS0 scaler sends them; 4:2:0 chroma on the even lines). 8-bit memory formats
+  take the upper 8 bits of each component.
+- **Frames**: after ap_start the first SOF beat starts a frame and the registers are latched; beats before it are
+  dropped. HEIGHT lines of WIDTH pixels: a longer line is cut (beats up to its TLAST dropped), a shorter one written
+  as far as it goes; an SOF inside the frame ends it (that beat is dropped; with auto-restart the frame after it is
+  written). ap_done and ISR[0] (interrupt with GIE and IER[0]) when the frame's last write response is in;
+  ap_start clears unless auto-restart. ap_ready / ISR[1] at the frame start.
+- **Flush** (the driver's stop: halt, flush, wait for flush_done, reset): the stream is dropped, bursts already
+  issued finish, the FIFOs are emptied, flush_done is set (cleared with flush).
+- **Memory layouts** (driver format ids; DRM names give the byte order):
+
+| VIDEO_FORMAT | V4L2 | Bytes in memory |
+|---|---|---|
+| 20 RGB8 | RGB24 | R G B |
+| 29 BGR8 | BGR24 | B G R |
+| 10 RGBX8 | BGRX32 (DRM XBGR8888) | R G B 0 |
+| 27 BGRX8 | XBGR32 (DRM XRGB8888) | B G R 0 |
+| 15 RGBX10 | XBGR30 | 32-bit word: R [9:0], G [19:10], B [29:20] |
+| 21 YUV8 | VUY24 | Y U V |
+| 11 YUVX8 | XVUY32 | Y U V 0 |
+| 12 YUYV8 | YUYV | Y0 U Y1 V |
+| 28 UYVY8 | UYVY | U Y0 V Y1 |
+| 18 Y_UV8 | NV16 | plane 0 Y; plane 1 U V, every line |
+| 19 Y_UV8_420 | NV12 | plane 0 Y; plane 1 U V of the even lines |
+| 42 Y_U_V8 | YUV444P / YUV444M | planes 0, 1, 2: Y, U, V |
+
+  The unused bits of the 32-bit formats are written 0, as AMD's core does (XR30 frames it wrote: bits 31:30 all 0).
+  Y8 (GREY) is left out: the video node offers it only for a mono media bus format, which no scaler of this
+  design produces. Plane addresses and STRIDE must be multiples of 16 bytes (`xlnx,dma-align = <16>` in the device
+  tree, as now).
+
+## Design
+
+- **Frame control**: idle / waiting for SOF / running / draining; line and beat counters; one clock without a beat
+  after each line's last beat (the gearboxes may then flush a partial word; costs one clock per line).
+- **Formatter** (two register stages): per pixel the bytes of plane 0 (1 to 4 per format) and one byte each for
+  planes 1 and 2, packed pixel after pixel.
+- **Per plane** (`d9isp_fb_plane`; 1 to 3 planes by `HAS_SEMI` / `HAS_PLANAR`):
+  - a gearbox in units of PPC bytes (k = 1..4 units per beat into 16-byte words) with byte strobes: bytes past the
+    line's length (WIDTH x bytes per pixel) are not written, the line's last word may be partial;
+  - a FIFO of {strobes, word} (144 bits, 2^FAW = 512 deep: two RAMB36), first word falling through to WDATA;
+  - a line-length FIFO (words per finished line);
+  - the burst scheduler: line address (plane address + line x STRIDE), words offered in the line; a burst is up to
+    16 words, never across 4 KB and never past the line end; within a line that is still coming only full bursts.
+- **AXI4 write**: round robin over the planes with a burst ready, AW registered, a queue of (plane, length) in AW
+  order feeds W from that plane's FIFO (W may come before its AW), up to MAXB = 16 bursts in flight, B counted;
+  AR / R tied off. AxCACHE 0011, AxPROT 0, AxQOS 0.
+
+## Verification
+
+`sim/isp/test_frmbuf.py` (`ISP_TOP=d9isp_frmbuf_wr python run_sim.py`): random frames in, an AXI4 slave model with
+random AW / W / B stalls (it checks 16-byte beats, at most 16 beats per burst, none across 4 KB, WLAST, W before
+AW allowed) writes a byte memory, and every format is compared byte by byte with the driver's layout, the bytes
+between the line end and the stride and after the last line checked untouched.
+
+| Test | What |
+|---|---|
+| regs | register read-back, ap_idle, flush_done set and cleared |
+| all_formats | all 12 formats at 64 x 4, 8 PPC + PPC x 5 (width not a multiple of 16 bytes), 6 PPC x 3 |
+| strides_and_4k | strides above the line length, buffers starting just before a 4 KB boundary, 1000- and 1920-pixel lines |
+| auto_restart_frames | NV12 with auto-restart, three frames into two buffers (addresses changed between frames) |
+| stream_irregular | a frame before ap_start, junk before the SOF, lines longer and shorter than WIDTH, a frame cut short by an early SOF (3 lines written, nothing more), the next frame whole |
+| flush_mid_frame | halt and flush in the middle of a planar frame with AXI busy, then a whole frame |
+| throughput | 32-bit pixels, AXI always ready: 2048 beats in 2051 clocks (16 bytes per clock: 4.8 GB/s at 300 MHz) |
+
+| partial_last_beat | widths 1366 and 1365 (a partial last beat at PPC 4) in all 24- and 32-bit formats |
+
+All 8 pass at PPC 4 / 10 bits (IAS1), PPC 2 / 8 bits (IAS0), PPC 4 / 8 and PPC 2 / 10 (2026-12-07; the first
+seven also a second time with other random stalls). Two bugs found on the way: an SOF in the clock between ap_start and the wait state
+was dropped as idle traffic (the frame was lost; the driver can hit that too), and the FIFO room and queue
+fill compares were evaluated 32 bits wide, so wrapped pointers looked full.
+
+## Resources and timing
+
+AMD: per-instance utilization of the routed `Kria-DUAL-AR1335_fb300` (`M:\kria_isp_check\frmbuf\amd_util.tcl`).
+Own: out of context, placed and routed at 3.333 ns (300 MHz), xck26-sfvc784-2LV-c, -retiming
+(`M:\kria_isp_check\frmbuf\frmbuf_ooc.tcl`).
+
+| Instance | CLB LUTs (LUTRAM) | Registers | Block RAM (RAMB36) | DSP | Timing |
+|---|---|---|---|---|---|
+| IAS1, AMD v_frmbuf_wr_0 (4 ppc, 10 bits, 13 formats, 256-bit AXI) | 13,641 (353) | 20,837 | 16 | 1 | 300 MHz in the design, +0.081 ns |
+| IAS1, d9isp_frmbuf_wr (PPC 4, BPC 10, HAS_RGBX10) | **3,294** (30) | **2,895** | **6** | 0 | 300 MHz, +0.031 ns |
+| IAS0, AMD v_frmbuf_wr_ias0 (2 ppc, 8 bits, 12 formats, 128-bit AXI) | 8,212 (502) | 11,406 | 12 | 1 | 200 MHz in the design |
+| IAS0, d9isp_frmbuf_wr (PPC 2, BPC 8) | **2,848** (30) | **2,608** | **6** | 0 | 300 MHz, +0.073 ns |
+
+So about a quarter of the LUTs, an eighth (IAS1) to a quarter (IAS0) of the registers and half (IAS0) to three
+eighths (IAS1) of the block RAM; together about 15.7k LUT, 26.7k FF and 16 RAMB36 less for the two writers.
+Out-of-context numbers against routed in-design ones; the AMD writers' FIFOs are 513 x 256 bits per plane, ours
+512 x 144. The IAS1 worst path is the 64-bit line address update (line address + STRIDE, 13 levels); narrower
+addresses (the KV260's DDR ends below 2^36) would give it room.
+
+The HPC0 interconnect (`fb_interconnect`, both writers, the IAS0 clock crossing and AMD's 256 -> 128 width
+conversion) takes another 2,570 LUT (686 LUTRAM) and 4,213 FF; with a 128-bit IAS1 writer its width converter
+goes.
+
+## Board results
+
+`Kria-DUAL-AR1335_fbw` (the `_fb300` design with `FRMBUF own`: both writers own, IAS0 scaler AMD; WNS +0.011 ns),
+KV260 2026-12-07, kernel, driver and device tree unchanged: both writers probe (`xilinx-frmbuf ... Probed`), idle.
+
+- **IAS1** (`kv_fbw1_ab.sh`, AR1335 colour bars and fade, every format the video node offers: RGB3, BGR3, RX24,
+  XR24, XR30, VU24, XV32 at 1920x1080, 1366x768, 4208x3120, against the same set captured with AMD's writer on
+  `_fb300`): the pixel bytes of 31 configurations identical; the 3 others (32-bit formats at 1366x768, whose last
+  beat has 2 of 4 pixels) differ in the line's last two pixels in about a third of the lines, and there it is
+  AMD's writer that is wrong: d9isp_frmbuf_wr's frames equal the scaler model (from the 1:1 capture) on every pixel,
+  AMD's miss it in 268 pixels. The 24-bit and XR30 captures at 1366 come back empty with both writers (the driver
+  refuses that width). Whole files differ more often because AMD's writer also fills the bytes between a line's
+  end and its next 32-byte boundary (the stride) with left-over pixel values; d9isp_frmbuf_wr leaves them alone.
+- The scaler A/B (`kv_scaler_ab.sh`, 29 frames against `scaler_amd`): 27 files identical, the other two (VU24 at
+  4208x3120, stride 12640 for 12624 bytes of pixels) identical in every pixel byte: the same padding effect.
+- 10-bit 4800x3600 at 30 fps (2.1 GB/s through the 128-bit writer): 12 of 12 frames identical to the VPSS, 30.01
+  fps, no line or frame dropped; colour bars md5 0cdabc27 4 of 4; IAS1 30.01 fps at 1920x1080, 4208x3120, 1280x720.
+- **IAS0** (AP1302 behind AMD's scaler): the AP1302 test pattern differs from boot to boot and cycles through a few
+  pictures, so the check is against the scaler model within one session (`model_states.py`, ISP_SCALER.md): all
+  ten formats the node offers (YUYV, UYVY, NV16, NV12, RGB3, BGR3, RX24, XR24, VU24, XV32) at 1:1, 1280x720,
+  1366x768 and 960x540: **240 of 240 frames exact** (the 32-bit formats' unused byte 0, as AMD's).
