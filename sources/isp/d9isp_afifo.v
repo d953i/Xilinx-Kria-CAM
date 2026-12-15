@@ -17,7 +17,8 @@
 //
 // Write side: wfree = free words as seen from the write clock (conservative). The writer must not write when
 // wfree is 0 (d9isp_csi2_unpack only takes a line that fits).
-// Both resets must be asserted together (d9isp_csi2rx resets both sides from the same source).
+// Both sides must be in reset at the same time, and the read side must leave it last (d9isp_csi2rx holds the read
+// side in reset until a handshake shows the write side has been through its reset, also with a stopped write clock).
 
 module d9isp_afifo #
 (
@@ -55,7 +56,10 @@ function [AW:0] gray2bin;
     end
 endfunction
 
-(* ram_style = "block" *) reg [W-1:0] mem [0:DEPTH-1];
+// cascade_height 1: at 2^12 words Vivado otherwise chains four RAMB36 (1K x 36 each), and the chain from the RAM latch
+// through three cascade multiplexers took 2.15 ns of the 2.5 ns; side by side (4K x 9 each) no chain is needed and
+// the RAM count is the same.
+(* ram_style = "block", cascade_height = 1 *) reg [W-1:0] mem [0:DEPTH-1];
 
 // ------------------------------------------------------------------ write side
 reg  [AW:0] wptr, wptr_g;

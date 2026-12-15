@@ -22,7 +22,8 @@
 //
 // Resets: lite_aresetn and the soft reset (CCR) reset everything; video_aresetn resets the byte and video sides
 // (both ends of the line buffer together). The byte clock may stop between bursts (non-continuous clock): its
-// reset is asserted asynchronously and released on its own clock.
+// reset is asserted asynchronously and released on its own clock, and the video side stays in reset until a
+// handshake shows that the byte side has been through its reset (see "Line buffer reset handshake").
 
 module d9isp_csi2rx #
 (
@@ -153,7 +154,7 @@ wire core_rst;                                 // lite domain register: AXI-Lite
 
 // each reset source gets its own synchroniser (asserted asynchronously, released on the destination clock);
 // the two are combined after synchronisation, in the destination domain
-reg [1:0] bsr = 2'b11, bvr = 2'b11, vsr = 2'b11, vvr = 2'b11;
+(* ASYNC_REG = "TRUE" *) reg [1:0] bsr = 2'b11, bvr = 2'b11, vsr = 2'b11, vvr = 2'b11;
 reg       brst = 1'b1, vrst = 1'b1;
 always @(posedge rxbyteclkhs or posedge core_rst)
     if (core_rst) bsr <= 2'b11; else bsr <= {bsr[0], 1'b0};
@@ -163,10 +164,32 @@ always @(posedge video_aclk or posedge core_rst)
     if (core_rst) vsr <= 2'b11; else vsr <= {vsr[0], 1'b0};
 always @(posedge video_aclk or negedge video_aresetn)
     if (!video_aresetn) vvr <= 2'b11; else vvr <= {vvr[0], 1'b0};
-always @(posedge rxbyteclkhs) brst <= bsr[1] || bvr[1];
-always @(posedge video_aclk)  vrst <= vsr[1] || vvr[1];
 
-reg [1:0] drst_r = 2'b11;
+// Line buffer reset handshake. The byte clock may stand still when a reset comes (the driver's soft reset at stream
+// start, sensor still off): the write side then resets only when the clock returns. The read side therefore stays in
+// reset until the write side has been in reset and has left it again (four-phase: v_req up, b_ack up, v_req down,
+// b_ack down); otherwise the two pointers differ after the reset and the read side sends old words.
+wire v_src = vsr[1] || vvr[1];
+reg  [1:0] v_st  = 2'd1;                       // 0 running, 1 requesting the write side reset, 2 waiting for its end
+reg        v_req = 1'b1;
+reg        b_ack = 1'b0;
+(* ASYNC_REG = "TRUE" *) reg [1:0] b_req_s = 2'b11;
+(* ASYNC_REG = "TRUE" *) reg [1:0] v_ack_s = 2'b00;
+always @(posedge rxbyteclkhs) begin
+    b_req_s <= {b_req_s[0], v_req};
+    brst    <= bsr[1] || bvr[1] || b_req_s[1];
+    b_ack   <= b_req_s[1] && brst;
+end
+always @(posedge video_aclk) begin
+    v_ack_s <= {v_ack_s[0], b_ack};
+    if (v_src)                            v_st <= 2'd1;
+    else if (v_st == 2'd1 && v_ack_s[1])  v_st <= 2'd2;
+    else if (v_st == 2'd2 && !v_ack_s[1]) v_st <= 2'd0;
+    v_req <= v_src || (v_st == 2'd1 && !v_ack_s[1]);
+    vrst  <= v_src || (v_st != 2'd0);
+end
+
+(* ASYNC_REG = "TRUE" *) reg [1:0] drst_r = 2'b11;
 always @(posedge dphy_clk or negedge video_aresetn)
     if (!video_aresetn) drst_r <= 2'b11; else drst_r <= {drst_r[0], 1'b0};
 assign dphy_core_rst = drst_r[1];
@@ -227,19 +250,19 @@ d9isp_csi2_unpack #(.DT(DT), .AW(AW)) u_unpack (
     .wfree(wfree), .f_wr(f_wr), .f_data(f_data), .ev_slbf(ev_slbf)
 );
 
-// events -> toggles, image information and short packets -> snapshots (read by the register block)
-reg  [15:0]      ev_t;
-reg  [LANES-1:0] sot_t, sos_t;
-reg              info_t, gsp_t;
+// events -> toggles, image information and short packets -> snapshots (read by the register block).
+// The toggles are not reset: the register block takes every change as an event, so clearing them would report each
+// toggle that was 1 as a new one. In reset they only stop changing.
+reg  [15:0]      ev_t = 16'd0;
+reg  [LANES-1:0] sot_t = {LANES{1'b0}}, sos_t = {LANES{1'b0}};
+reg              info_t = 1'b0, gsp_t = 1'b0;
 reg  [151:0]     info_snap;
 reg  [23:0]      gsp_snap;
 reg  [LANES-1:0] sot_r, sos_r;
 always @(posedge rxbyteclkhs) begin
     sot_r <= all_sot[LANES-1:0];
     sos_r <= all_sos[LANES-1:0];
-    if (brst) begin
-        ev_t <= 16'd0; sot_t <= {LANES{1'b0}}; sos_t <= {LANES{1'b0}}; info_t <= 1'b0; gsp_t <= 1'b0;
-    end else begin
+    if (!brst) begin
         ev_t  <= ev_t ^ {ev_fsync, ev_flvl, ev_slbf, ev_dataid, ev_wcc, ev_crc, ev_ecc2, ev_ecc1, ev_lpkt, ev_fe};
         sot_t <= sot_t ^ sot_r;
         sos_t <= sos_t ^ sos_r;

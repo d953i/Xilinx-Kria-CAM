@@ -321,7 +321,12 @@ for (k = 0; k < PPC; k = k + 1) begin : g_px
         wire [6*BPC-1:0] xv = {tap2[5][(NC*k+c)*BPC +: BPC], tap2[4][(NC*k+c)*BPC +: BPC],
                                tap2[3][(NC*k+c)*BPC +: BPC], tap2[2][(NC*k+c)*BPC +: BPC],
                                tap2[1][(NC*k+c)*BPC +: BPC], tap2[0][(NC*k+c)*BPC +: BPC]};
-        d9isp_scaler_fir6 #(.BPC(BPC)) u_fir (.clk(clk), .x(xv), .c(cline2), .y(y[(NC*k+c)*BPC +: BPC]));
+        // one copy of the line's coefficients per filter (keep: not merged), they are far apart. They arrive at
+        // O_SET2 + 3 and are steady for the line: its first beat is here at O_SET2 + 8, the previous line's last
+        // one left at least 3 clocks before O_SET2 + 1.
+        (* keep = "true" *) reg [95:0] cfc;
+        always @(posedge clk) cfc <= cline2;
+        d9isp_scaler_fir6 #(.BPC(BPC)) u_fir (.clk(clk), .x(xv), .c(cfc), .y(y[(NC*k+c)*BPC +: BPC]));
     end
 end
 endgenerate
@@ -346,7 +351,9 @@ endmodule
 
 
 // True dual-port RAM for the line ring, one clock, no read during a write on the same port (NO_CHANGE).
-// Read latency 4: RAM output latch + 3 output registers (UltraRAM output register, then two in the fabric).
+// Read latency 4: RAM output latch + 3 output registers. The UltraRAM takes the first two (output and cascade
+// registers); the last one stays in the fabric (keep: Vivado put it into the RAM as well, which left the RAM's 1.0 ns
+// clock to out in front of the 8:1 tap select).
 module d9isp_scaler_tdp #
 (
     parameter W    = 120,
@@ -358,14 +365,17 @@ module d9isp_scaler_tdp #
     input  wire          wea,
     input  wire [AW-1:0] addra,
     input  wire [W-1:0]  dina,
-    output reg  [W-1:0]  qa,
+    output wire [W-1:0]  qa,
     input  wire          web,
     input  wire [AW-1:0] addrb,
     input  wire [W-1:0]  dinb,
-    output reg  [W-1:0]  qb
+    output wire [W-1:0]  qb
 );
 
 reg [W-1:0] qa0, qa1, qa2, qb0, qb1, qb2;
+(* keep = "true" *) reg [W-1:0] qa3, qb3;
+assign qa = qa3;
+assign qb = qb3;
 generate
 if (URAM) begin : g_u
     (* ram_style = "ultra" *) reg [W-1:0] mem [0:(1 << AW) - 1];
@@ -391,8 +401,8 @@ end
 endgenerate
 
 always @(posedge clk) begin
-    qa1 <= qa0; qa2 <= qa1; qa <= qa2;
-    qb1 <= qb0; qb2 <= qb1; qb <= qb2;
+    qa1 <= qa0; qa2 <= qa1; qa3 <= qa2;
+    qb1 <= qb0; qb2 <= qb1; qb3 <= qb2;
 end
 
 endmodule

@@ -118,6 +118,9 @@ reg  [WAW-1:0] lut_wa;
 reg  [15:0] lut_lo, lut_hi;
 wire        lut_do;                             // written in this clock
 
+reg         wr_en;                              // a write, registered
+reg  [10:0] wr_idx;                             // its word index
+reg  [31:0] wr_data;
 reg  [10:0] rd_idx;
 reg         rd_pend;
 
@@ -125,7 +128,7 @@ always @(posedge ap_clk) begin
     if (rst) begin
         s_axi_CTRL_awready <= 1'b0; s_axi_CTRL_wready <= 1'b0; s_axi_CTRL_bvalid <= 1'b0;
         s_axi_CTRL_arready <= 1'b0; s_axi_CTRL_rvalid <= 1'b0; s_axi_CTRL_rdata <= 32'd0; rd_pend <= 1'b0;
-        rd_idx <= 11'd0;
+        rd_idx <= 11'd0; wr_en <= 1'b0; wr_idx <= 11'd0; wr_data <= 32'd0;
         ap_start <= 1'b0; ap_done <= 1'b0; auto_restart <= 1'b0; gie <= 1'b0; ier <= 2'd0; isr <= 2'd0;
         c_width <= 16'd0; c_height <= 16'd0; c_format <= 16'd0;
         lut_pend <= 1'b0; lut_ch <= 2'd0; lut_wa <= {WAW{1'b0}}; lut_lo <= 16'd0; lut_hi <= 16'd0;
@@ -138,36 +141,46 @@ always @(posedge ap_clk) begin
         end
         if (lut_do) lut_pend <= 1'b0;
 
-        // ---- write channel: AW and W together; a table write waits until the previous one is in the RAM
+        // ---- write channel: AW and W together; a table write waits until the previous one is in the RAM.
+        // Address and data are registered (wr_idx, wr_data) before anything decodes them: they come from the
+        // interconnect's clock crossing, whose routing already takes most of the period. wr_en is high in the clock
+        // after the handshake, while BVALID still holds off the next write, so lut_pend is up in time.
+        wr_en <= 1'b0;
         if (s_axi_CTRL_awready) begin
             s_axi_CTRL_awready <= 1'b0;
             s_axi_CTRL_wready  <= 1'b0;
             s_axi_CTRL_bvalid  <= 1'b1;
-            if (s_axi_CTRL_awaddr[12:11] != 2'b00) begin
-                if (s_axi_CTRL_awaddr[10:2] < NWORD) begin
-                    lut_pend <= 1'b1;
-                    lut_ch   <= s_axi_CTRL_awaddr[12:11] - 2'd1;
-                    lut_wa   <= s_axi_CTRL_awaddr[2 +: WAW];
-                    lut_lo   <= s_axi_CTRL_wdata[15:0];
-                    lut_hi   <= s_axi_CTRL_wdata[31:16];
-                end
-            end else begin
-                case (s_axi_CTRL_awaddr[10:2])
-                9'd0: begin if (s_axi_CTRL_wdata[0]) ap_start <= 1'b1; auto_restart <= s_axi_CTRL_wdata[7]; end
-                9'd1: gie      <= s_axi_CTRL_wdata[0];
-                9'd2: ier      <= s_axi_CTRL_wdata[1:0];
-                9'd3: isr      <= isr ^ s_axi_CTRL_wdata[1:0];
-                9'd4: c_width  <= s_axi_CTRL_wdata[15:0];
-                9'd6: c_height <= s_axi_CTRL_wdata[15:0];
-                9'd8: c_format <= s_axi_CTRL_wdata[15:0];
-                default: ;
-                endcase
-            end
+            wr_en   <= 1'b1;
+            wr_idx  <= s_axi_CTRL_awaddr[12:2];
+            wr_data <= s_axi_CTRL_wdata;
         end else if (s_axi_CTRL_awvalid && s_axi_CTRL_wvalid && !s_axi_CTRL_bvalid && !lut_pend) begin
             s_axi_CTRL_awready <= 1'b1;
             s_axi_CTRL_wready  <= 1'b1;
         end
         if (s_axi_CTRL_bvalid && s_axi_CTRL_bready) s_axi_CTRL_bvalid <= 1'b0;
+
+        if (wr_en) begin
+            if (wr_idx[10:9] != 2'b00) begin
+                if (wr_idx[8:0] < NWORD) begin
+                    lut_pend <= 1'b1;
+                    lut_ch   <= wr_idx[10:9] - 2'd1;
+                    lut_wa   <= wr_idx[0 +: WAW];
+                    lut_lo   <= wr_data[15:0];
+                    lut_hi   <= wr_data[31:16];
+                end
+            end else begin
+                case (wr_idx[8:0])
+                9'd0: begin if (wr_data[0]) ap_start <= 1'b1; auto_restart <= wr_data[7]; end
+                9'd1: gie      <= wr_data[0];
+                9'd2: ier      <= wr_data[1:0];
+                9'd3: isr      <= isr ^ wr_data[1:0];
+                9'd4: c_width  <= wr_data[15:0];
+                9'd6: c_height <= wr_data[15:0];
+                9'd8: c_format <= wr_data[15:0];
+                default: ;
+                endcase
+            end
+        end
 
         // ---- read channel
         if (s_axi_CTRL_arready) begin

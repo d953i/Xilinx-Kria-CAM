@@ -144,6 +144,7 @@ and gain switched every 10 s): 36002 / 10800 / 10339 frames at 30.0 / 9.0 / 8.6 
 or line buffer overflow in any of the 19 minutes read, 755 sensor requests all answered, 6158 I2C reads without a failure,
 frames whole at the end (3120 and 3496 rows). Then 30 start/stop cycles of all three: 0 failures; the kernel logged 29
 overflows on IAS1 in them, about one per stream start, as before.
+
 ## Thresholds on the real sensors
 
 Three consecutive raw frames each of the IAS1 AR1335 (13 MP) and the RPi IMX519 (16 MP), 10 bits, captured 2026-12-15

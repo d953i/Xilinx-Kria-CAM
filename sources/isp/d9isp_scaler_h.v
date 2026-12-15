@@ -96,9 +96,10 @@ for (k = 0; k < PPC; k = k + 1) begin : g_cf
     (* ram_style = "distributed" *) reg [31:0] cr0 [0:63];
     (* ram_style = "distributed" *) reg [31:0] cr1 [0:63];
     (* ram_style = "distributed" *) reg [31:0] cr2 [0:63];
-    reg        we0, we1, we2;               // the write, registered per lane (fanout)
-    reg [5:0]  wph;
-    reg [31:0] wd;
+    // the write, registered per lane (fanout; keep: the copies of the lanes are equal and would be merged)
+    (* keep = "true" *) reg        we0, we1, we2;
+    (* keep = "true" *) reg [5:0]  wph;
+    (* keep = "true" *) reg [31:0] wd;
     always @(posedge clk) begin
         we0 <= cw_en && cw_pair == 2'd0;
         we1 <= cw_en && cw_pair == 2'd1;
@@ -324,7 +325,7 @@ generate
 for (k = 0; k < PPC; k = k + 1) begin : g_fir
     for (c = 0; c < 3; c = c + 1) begin : g_c
         wire [6*BPC-1:0] xv;
-        reg  [95:0]      cfc;               // second coefficient register, one copy per filter
+        (* keep = "true" *) reg [95:0] cfc; // second coefficient register, one copy per filter (not merged)
         always @(posedge clk) cfc <= g_lane[k].cfr;
         for (q = 0; q < 6; q = q + 1) begin : g_t
             assign xv[q*BPC +: BPC] = g_lane[k].tapr2[(3*q + c)*BPC +: BPC];

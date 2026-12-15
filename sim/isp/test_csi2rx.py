@@ -590,6 +590,48 @@ async def test_noncontinuous_clock(dut):
 
 
 @cocotb.test()
+async def test_soft_reset_clock_stopped(dut):
+    """Frame, byte clock stops, the driver's soft reset, clock back, frame (three times). The line buffer must start
+    empty on both sides (the read side once sent old words: its pointer reset at once, the write pointer only when the
+    clock returned), and the reset must not make events (the byte side once cleared its event toggles)."""
+    b = await setup(dut, seed=13)
+
+    def corrupt(y, pkt, px):                                    # one CRC error: its toggle stays at 1
+        if y != 1:
+            return pkt, True, px
+        pkt = list(pkt)
+        pkt[4 + 3] ^= 0x40
+        return pkt, True, m.unpack(DT, pkt[4:-2])[:len(px)]
+
+    for cycle in range(3):
+        exp = await b.frame(40, 3, line_hook=corrupt if cycle == 0 else None)
+        await b.drain(len(exp))
+        b.check(exp)
+        b.bclk.on = False
+        await axil_write(dut, CCR, 2)                           # SOFTRESET, sensor (byte clock) still off
+        for _ in range(100):
+            if not await axil_read(dut, CSR) & 1:
+                break
+        else:
+            raise AssertionError("RIPCD did not clear")
+        await axil_write(dut, CCR, 0)
+        await axil_write(dut, ISR, 0xFFFFFFFF)
+        await ClockCycles(dut.lite_aclk, 20)
+        assert not b.lines and not b.cur, f"cycle {cycle}: old words with the byte clock stopped"
+        b.bclk.on = True                                        # stream start: clock lane in HS before the data
+        await ClockCycles(dut.rxbyteclkhs, 16)
+        await b.enable()
+        await ClockCycles(dut.lite_aclk, 20)
+        assert not b.lines and not b.cur, f"cycle {cycle}: old words after the soft reset"
+        isr = await axil_read(dut, ISR)
+        assert not isr & ISR_ERRORS, f"cycle {cycle}: events from the reset, ISR {isr:#x}"
+    exp = await b.frame(40, 3)
+    await b.drain(len(exp))
+    b.check(exp)
+    assert not await axil_read(dut, ISR) & ISR_ERRORS
+
+
+@cocotb.test()
 async def test_sot_errors(dut):
     """SoT errors from the D-PHY are reported per lane."""
     b = await setup(dut, seed=10)

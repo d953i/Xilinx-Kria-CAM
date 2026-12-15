@@ -354,7 +354,7 @@ raw-domain filters share the 5x5 window `d9isp_win5.v`.
 | Module | Where | Why | Reference / reuse |
 |---|---|---|---|
 | Defect pixel correction: **d9isp_dpc** (ISP_DPC.md), dynamic, 8 same-colour neighbours in 5x5; on the board 2026-12-15 | before d9isp_awb | hot pixels show in low light and long exposures | zynqmp-demo isp_dpc (MIT), Infinite RM |
-| Lens shading correction (grid of per-channel gains, bilinear) | after DPC | corner fall-off of the IAS module; needs a flat-field calibration (with the colour chart session) | xk-isp lsc (MIT), Vitis Vision |
+| Lens shading correction: **d9isp_lsc** (ISP_LSC.md), 4 grids of 32 x 32 gains, bilinear; simulated and in the block design 2026-12-15, calibration tool `scripts/lsc_calibrate.py` | after DPC | corner fall-off of the IAS module; needs a flat-field calibration (with the colour chart session) | xk-isp lsc (MIT), Vitis Vision |
 | Bayer noise reduction (edge-preserving, 5x5 same colour) | before demosaic | IAS1 low-light noise; Malvar-He-Cutler keeps noise (sharper than v_demosaic) | Infinite RM (green-guided), zynqmp-demo isp_bnr (MIT) |
 | Sharpening (unsharp mask on luma) | after gamma | restores detail after noise reduction | Infinite RM, xk-isp ee (MIT) |
 | Bayer-safe crop | after the CSI-2 receiver | sensor modes with dark/invalid border columns, ROI | zynqmp-demo vip_crop |
@@ -386,25 +386,30 @@ after the write response, as in the other cores).
 
 Review of all clock pairs on the routed d9isp_dpc design (report_cdc, methodology, synchronizer MTBF 1.3e13 years) and of
 the sources, 2026-12-15. No unsafe data crossing reported, no pin without a clock; the streams cross in FIFOs at one
-beat per clock, and no crossing looked superfluous. **Open points, nothing of this is fixed yet.** The first three were
-found by reading the code and are not reproduced in simulation or on the board:
+beat per clock, and no crossing looked superfluous. The first three were found by reading the code. **1 to 6 are fixed
+in the sources and simulated (2026-12-15), not yet built and not on the board; 7 is open.**
 
-| # | Open point | Planned fix |
+| # | Point | Fix |
 |---|---|---|
-| 1 | d9isp_csi2rx, reset while the byte clock stands still (the driver's soft reset at every stream start, sensor still off): the read side of the line buffer resets at once, the write pointer only when the byte clock returns. The pointers then differ, so the read side can send old words into the pipeline. Possibly the cause of the "Stream Line Buffer Full" at nearly every IAS1 stream start | keep the read side in reset until the write side reports (synchronized) that its reset is through; new test: frame, clock stopped, soft reset, frame |
-| 2 | d9isp_csi2rx event toggles are cleared by the reset on the byte side only: each one that was 1 looks like a new event in the register block (false error bits and counts) | do not reset the toggles |
-| 3 | d9isp_frmbuf_wr: `ap_rst_n` comes from a PS GPIO (asynchronous) into a single flop that drives about 400 others. report_cdc cannot see it (the GPIO has no clock). Gamma, demosaic and scaler synchronize theirs | two ASYNC_REG flops |
-| 4 | `kria_isp_csi2rx.tcl` allows the Gray-coded pointers one period of the destination clock; towards the slower byte clock that is more than one source period, so two pointer steps could overlap | limit to the shorter of the two periods |
-| 5 | reset synchronizers of d9isp_csi2rx have no ASYNC_REG (CDC-8, 7 places) | add it |
-| 6 | the resets do not wait for the MMCM to lock (`USE_LOCKED false`) | connect `locked` to `dcm_locked` |
-| 7 | report_methodology lists 391 setup violations of about -1 ns, 359 of them in the IAS1 receiver's byte clock, although report_timing has +0.75 ns there | find out why |
+| 1 | d9isp_csi2rx, reset while the byte clock stands still (the driver's soft reset at every stream start, sensor still off): the read side of the line buffer resets at once, the write pointer only when the byte clock returns. The pointers then differ, so the read side sends old words into the pipeline. Possibly the cause of the "Stream Line Buffer Full" at nearly every IAS1 stream start | **Done**: four-phase handshake (video `v_req` -> byte `b_ack`, both through ASYNC_REG pairs): the read side stays in reset until the write side has been in reset and has left it. New test `test_soft_reset_clock_stopped` (frame, clock stopped, soft reset, clock back, frame, three times): the committed receiver fails it ("old words with the byte clock stopped"), the new one passes |
+| 2 | d9isp_csi2rx event toggles are cleared by the reset on the byte side only: each one that was 1 looks like a new event in the register block (false error bits and counts) | **Done**: the toggles are not reset (initial value 0), they only stop changing in reset. The same test leaves a CRC toggle at 1 before the reset and checks that ISR stays clear |
+| 3 | d9isp_frmbuf_wr: `ap_rst_n` comes from a PS GPIO (asynchronous) into a single flop that drives about 400 others. report_cdc cannot see it (the GPIO has no clock). Gamma, demosaic and scaler synchronize theirs | **Done**: two ASYNC_REG flops, then the register that drives the core (as in d9isp_gamma) |
+| 4 | `kria_isp_csi2rx.tcl` allows the Gray-coded pointers one period of the destination clock; towards the slower byte clock that is more than one source period, so two pointer steps could overlap | **Done**: the shorter of the two periods |
+| 5 | reset synchronizers of d9isp_csi2rx have no ASYNC_REG (CDC-8, 7 places) | **Done** (bsr, bvr, vsr, vvr, drst_r and the two new handshake pairs) |
+| 6 | the resets do not wait for the MMCM to lock (`USE_LOCKED false`) | **Done** in `create_project.tcl`: `cpu_clk` USE_LOCKED true, `locked` -> `dcm_locked` of every proc_sys_reset |
+| 7 | report_methodology lists 391 setup violations of about -1 ns, 359 of them in the IAS1 receiver's byte clock, although report_timing has +0.75 ns there | open: find out why (look again on the next build) |
+
+Simulations 2026-12-15 (u4x, Verilator 5.048, `M:\kria_isp_check\cdc\u4x_cdc.sh`): d9isp_csi2rx RAW10 / YUV422 / RAW8 / RAW12,
+RAW10 with 2 lanes, 1 lane PPC 1 and PPC 4: 18 of 18 tests each; raw chain AW 12 and 11; d9isp_frmbuf_wr PPC 4 / 10 bit and
+PPC 2 / 8 bit: 8 of 8. The handshake costs a few byte clocks after the clock lane returns to HS (well inside the
+clock lane's HS-zero / pre time before the first packet).
 
 Not a problem: CDC-11 (one reset into the two receivers' own synchronizers), CDC-15 (snapshots taken with a
 synchronized toggle, AMD FIFOs), CDC-6 (Gray pointers, independent toggles, quasi-static settings), TIMING-2 / -4 (clock
 wizard redefines pl_clk0, which only feeds the MMCM).
 
-Next: fix 1 to 6 with the new test, then one build with everything, check that the `<cell>_cc` converters have the right
-clocks in the netlist, board test (test patterns, 30 start/stop cycles: before, 29 overflow messages on IAS1), soak.
+Next: one build with everything (`Kria-TRIPLE-CAM_cdc`, started 2026-12-15), check that the `<cell>_cc` converters have
+the right clocks in the netlist, board test (test patterns, 30 start/stop cycles: before, 29 overflow messages on IAS1), soak.
 Then lens shading.
 
 ## Phase 3: software and system features

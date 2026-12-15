@@ -14,6 +14,8 @@
 //   op_div = 0 : y = a * b        (32 cycles, saturates to all-ones on overflow)
 //   op_div = 1 : y = a / b        (48 cycles, b == 0 gives all-ones)
 //
+// Two more clocks finish an operation: the saturation is decided, then y is written. Counter test and saturation
+// are flops, so nothing but a 3:1 select is in front of y (400 MHz).
 // Pulse 'start' while !busy; 'done' pulses for one cycle with 'y' valid.
 module d9isp_seq_alu
 (
@@ -30,6 +32,9 @@ module d9isp_seq_alu
 
 reg        mode_div;
 reg  [6:0] cnt;
+reg        run;      // cnt != 0: steps left
+reg        fin;      // steps done and 'sat' valid: write y in this clock
+reg        sat;      // the result is all-ones
 reg [79:0] acc;      // mul: product accumulator
 reg [79:0] a_sh;     // mul: shifted multiplicand
 reg [31:0] b_sh;     // mul: multiplier bits / div: divisor
@@ -46,6 +51,9 @@ always @(posedge clk) begin
         y        <= 48'd0;
         mode_div <= 1'b0;
         cnt      <= 7'd0;
+        run      <= 1'b0;
+        fin      <= 1'b0;
+        sat      <= 1'b0;
         acc      <= 80'd0;
         a_sh     <= 80'd0;
         b_sh     <= 32'd0;
@@ -63,9 +71,11 @@ always @(posedge clk) begin
                 num      <= a;
                 rem      <= 33'd0;
                 cnt      <= op_div ? 7'd48 : 7'd32;
+                run      <= 1'b1;
             end
-        end else if (cnt != 7'd0) begin
+        end else if (run) begin
             cnt <= cnt - 7'd1;
+            run <= (cnt != 7'd1);
             if (mode_div) begin
                 // restoring division, one quotient bit per cycle
                 if (!rem_sub[33]) begin
@@ -81,13 +91,14 @@ always @(posedge clk) begin
                 a_sh <= {a_sh[78:0], 1'b0};
                 b_sh <= {1'b0, b_sh[31:1]};
             end
+        end else if (!fin) begin
+            fin <= 1'b1;
+            sat <= mode_div ? (b_sh == 32'd0) : (acc[79:48] != 32'd0);
         end else begin
+            fin  <= 1'b0;
             busy <= 1'b0;
             done <= 1'b1;
-            if (mode_div)
-                y <= (b_sh == 32'd0) ? {48{1'b1}} : num;
-            else
-                y <= (acc[79:48] != 32'd0) ? {48{1'b1}} : acc[47:0];
+            y    <= sat ? {48{1'b1}} : mode_div ? num : acc[47:0];
         end
     end
 end

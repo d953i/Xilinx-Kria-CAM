@@ -135,8 +135,13 @@ integer i, j;
 genvar p;
 
 wire clk = ap_clk;
+// ap_rst_n comes from a PS GPIO (no clock): two synchroniser flops, then the register that drives the core
+(* ASYNC_REG = "TRUE" *) reg [1:0] rst_s = 2'b11;
 reg  rst = 1'b1;
-always @(posedge clk) rst <= !ap_rst_n;
+always @(posedge clk) begin
+    rst_s <= {rst_s[0], !ap_rst_n};
+    rst   <= rst_s[1];
+end
 
 // ------------------------------------------------------------------------------------------------ registers
 wire        wr_en;

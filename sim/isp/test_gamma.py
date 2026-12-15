@@ -236,6 +236,7 @@ async def regs(dut):
     assert v & 0x87 == 0x06, hex(v)
     assert (await axil_read(dut, AP_CTRL)) & 0x02 == 0
     await axil_write(dut, ISR, 1)
+    await RisingEdge(dut.ap_clk)                     # the write takes effect one clock after its response is up
     assert int(dut.interrupt.value) == 0
 
 

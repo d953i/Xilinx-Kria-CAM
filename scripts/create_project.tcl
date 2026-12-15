@@ -37,6 +37,10 @@ if {![info exists AE_AWB]} { set AE_AWB 1 }
 # pipelines (IAS1 / RPI-IMX519, and the RPi one of TRIPLE-CAM); needs AE_AWB 1. 0 = without it.
 if {![info exists DPC]} { set DPC 1 }
 
+# Lens shading correction (sources/isp/d9isp_lsc.v, docs/ISP_LSC.md) after the DPC (or the receiver) in both raw
+# pipelines; needs AE_AWB 1. 0 = without it.
+if {![info exists LSC]} { set LSC 1 }
+
 # 10-bit demosaic + gamma LUT; the data is cut to 8 bits only after the gamma LUT, IAS-AR1335 only
 # (0 = cut RAW10 to RAW8 before the demosaic, as before)
 if {![info exists ISP_10BIT]} { set ISP_10BIT 1 }
@@ -121,6 +125,12 @@ if {![info exists FRMBUF_CLK_MHZ]} { set FRMBUF_CLK_MHZ 300 }
 # IAS0): amd = AMD v_frmbuf_wr; own = sources/isp/d9isp_frmbuf_wr.v (docs/ISP_FRMBUF.md) under their cell names and
 # addresses (same Linux driver and device tree), 128-bit AXI; needs ISP_PPC 2 or 4 (4K-UHD).
 if {![info exists FRMBUF]} { set FRMBUF own }
+
+# Timing margin (docs/ISP_PLAN.md, "Timing margin"): extra setup uncertainty in ns on the PL clocks (cpu_clk) while
+# placing (and phys_opt) and while routing; it is taken off again before the final timing report. Vivado stops
+# optimizing once every path meets its constraint, so without it a build ends near WNS 0 however much room the design
+# has. {0 0} = off. While it is on, the intermediate WNS in the log is lower than the real one by these values.
+if {![info exists TIMING_EXTRA]} { set TIMING_EXTRA {0.25 0.20} }
 
 # Appended to the project name Kria-<CAMERA> (and its folder) to keep test builds apart from the main one,
 # e.g. "_bypass" -> Kria-IAS-AR1335_bypass. Empty = the name _build_scripts/configure_UbuntuBase.sh uses.
@@ -305,8 +315,8 @@ proc connect_pl2ps {side block port} {
 }
 
 # AXI-Lite of the raw-domain ISP blocks of Phase 2 (d9isp_dpc, ...): isp_lite, one interconnect for all pipelines on a
-# ps2pl port (HPM1), since the 16 ports of vpss_interconnect are all used in TRIPLE-CAM. Each port runs on the clock of
-# the block it serves (the interconnect crosses; the ISP clock section moves it with the block).
+# ps2pl port (HPM1), since the 16 ports of vpss_interconnect are all used in TRIPLE-CAM. All its ports run on the AXI
+# clock; the ISP clock section puts a clock converter in front of a block that moves to the ISP clock.
 proc connect_isp_lite {cell port} {
     if {"" == [get_bd_cells -quiet isp_lite]} {
         create_bd_cell -type ip -vlnv xilinx.com:ip:axi_interconnect:2.1 isp_lite
@@ -861,7 +871,7 @@ set_property name IIC_CAM [get_bd_intf_ports IIC_0]
 
 ##### AUTO WHITE BALANCE + AUTO EXPOSURE (IAS-AR1335) ##########################
 #
-# mipi_csi2_rx video_out (RAW10) -> d9isp_dpc (DPC 1) -> d9isp_awb -> d9isp_ae -> axis_subset_conv0 -> v_demosaic
+# mipi_csi2_rx video_out (RAW10) -> d9isp_dpc (DPC 1) -> d9isp_lsc (LSC 1) -> d9isp_awb -> d9isp_ae -> axis_subset_conv0 -> v_demosaic
 #
 # d9isp_dpc replaces hot and dead pixels before anything measures or amplifies them; its AXI-Lite is on isp_lite.
 # Both blocks work on the 10-bit Bayer data (ISP_10BIT 0: cut to RAW8 right after them).
@@ -903,18 +913,28 @@ if {$::IAS_PIPE && ($::AE_AWB == 1)} {
     }
 
     delete_bd_objs [get_bd_intf_nets -of_objects [get_bd_intf_pins axis_subset_conv0/S_AXIS]]
+    set raw_out mipi_csi2_rx_subsyst_0/video_out
     if {$::DPC} {
         create_bd_cell -type module -reference d9isp_dpc isp_dpc_0
         set_property -dict [list CONFIG.PPC $isp_ppc CONFIG.BPC 10 CONFIG.MAX_COLS $::ISP_MAX_COLS CONFIG.URAM 1 \
             CONFIG.TUSER_W 1 CONFIG.TDEST_W 10] [get_bd_cells isp_dpc_0]
         connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins isp_dpc_0/aclk]
         connect_bd_net [get_bd_pins isp_reset/peripheral_aresetn] [get_bd_pins isp_dpc_0/aresetn]
-        connect_bd_intf_net [get_bd_intf_pins mipi_csi2_rx_subsyst_0/video_out] [get_bd_intf_pins isp_dpc_0/s_axis]
-        connect_bd_intf_net [get_bd_intf_pins isp_dpc_0/m_axis] [get_bd_intf_pins isp_awb_0/s_axis]
+        connect_bd_intf_net [get_bd_intf_pins $raw_out] [get_bd_intf_pins isp_dpc_0/s_axis]
         connect_isp_lite isp_dpc_0 s_axi
-    } else {
-        connect_bd_intf_net [get_bd_intf_pins mipi_csi2_rx_subsyst_0/video_out] [get_bd_intf_pins isp_awb_0/s_axis]
+        set raw_out isp_dpc_0/m_axis
     }
+    if {$::LSC} {
+        create_bd_cell -type module -reference d9isp_lsc isp_lsc_0
+        set_property -dict [list CONFIG.PPC $isp_ppc CONFIG.BPC 10 CONFIG.TUSER_W 1 CONFIG.TDEST_W 10] \
+            [get_bd_cells isp_lsc_0]
+        connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins isp_lsc_0/aclk]
+        connect_bd_net [get_bd_pins isp_reset/peripheral_aresetn] [get_bd_pins isp_lsc_0/aresetn]
+        connect_bd_intf_net [get_bd_intf_pins $raw_out] [get_bd_intf_pins isp_lsc_0/s_axis]
+        connect_isp_lite isp_lsc_0 s_axi
+        set raw_out isp_lsc_0/m_axis
+    }
+    connect_bd_intf_net [get_bd_intf_pins $raw_out] [get_bd_intf_pins isp_awb_0/s_axis]
     connect_bd_intf_net [get_bd_intf_pins isp_awb_0/m_axis] [get_bd_intf_pins isp_ae_0/s_axis]
     connect_bd_intf_net [get_bd_intf_pins isp_ae_0/m_axis] [get_bd_intf_pins axis_subset_conv0/S_AXIS]
 
@@ -1127,8 +1147,8 @@ if {$::RPI_PIPE} {
     set_property -dict [list CONFIG.PPC $rp CONFIG.BPC 10 CONFIG.HAS_RGBX10 1 CONFIG.TDATA_W $rtd] \
         [get_bd_cells v_frmbuf_wr_rpi]
 
-    # defect pixel correction between the receiver and AWB
-    set rpi_raw {mipi_csi2_rx_subsyst_2/video_out isp_awb_rpi/s_axis}
+    # defect pixel correction and lens shading correction between the receiver and AWB
+    set rpi_out mipi_csi2_rx_subsyst_2/video_out
     if {$::DPC} {
         create_bd_cell -type module -reference d9isp_dpc isp_dpc_rpi
         set_property -dict [list CONFIG.PPC $rp CONFIG.BPC 10 CONFIG.MAX_COLS $::ISP_MAX_COLS CONFIG.URAM 1 \
@@ -1137,9 +1157,21 @@ if {$::RPI_PIPE} {
         connect_bd_net $rrst [get_bd_pins isp_dpc_rpi/aresetn]
         connect_isp_lite isp_dpc_rpi s_axi
         lappend rpi_cells [get_bd_cells isp_dpc_rpi]
-        set rpi_raw {mipi_csi2_rx_subsyst_2/video_out isp_dpc_rpi/s_axis  isp_dpc_rpi/m_axis isp_awb_rpi/s_axis}
+        connect_bd_intf_net [get_bd_intf_pins $rpi_out] [get_bd_intf_pins isp_dpc_rpi/s_axis]
+        set rpi_out isp_dpc_rpi/m_axis
     }
-    foreach {from to} $rpi_raw { connect_bd_intf_net [get_bd_intf_pins $from] [get_bd_intf_pins $to] }
+    if {$::LSC} {
+        create_bd_cell -type module -reference d9isp_lsc isp_lsc_rpi
+        set_property -dict [list CONFIG.PPC $rp CONFIG.BPC 10 CONFIG.TUSER_W 1 CONFIG.TDEST_W 10] \
+            [get_bd_cells isp_lsc_rpi]
+        connect_bd_net $rclk [get_bd_pins isp_lsc_rpi/aclk]
+        connect_bd_net $rrst [get_bd_pins isp_lsc_rpi/aresetn]
+        connect_isp_lite isp_lsc_rpi s_axi
+        lappend rpi_cells [get_bd_cells isp_lsc_rpi]
+        connect_bd_intf_net [get_bd_intf_pins $rpi_out] [get_bd_intf_pins isp_lsc_rpi/s_axis]
+        set rpi_out isp_lsc_rpi/m_axis
+    }
+    connect_bd_intf_net [get_bd_intf_pins $rpi_out] [get_bd_intf_pins isp_awb_rpi/s_axis]
     foreach {from to} {isp_awb_rpi/m_axis isp_ae_rpi/s_axis
                        isp_ae_rpi/m_axis v_demosaic_rpi/s_axis_video  v_demosaic_rpi/m_axis_video isp_ccm_rpi/s_axis
                        isp_ccm_rpi/m_axis v_gamma_lut_rpi/s_axis_video  v_gamma_lut_rpi/m_axis_video v_proc_ss_rpi/s_axis
@@ -1220,9 +1252,9 @@ foreach pin [get_bd_pins -of_objects [get_bd_nets -of_objects $pl0]] {
 puts stdout "AXI CLOCK $::AXI_CLK_MHZ MHz (was pl_clk0): [join [lsort $axi_moved] {, }]"
 
 # ISP clock: the own IAS1 cores from the CSI-2 receiver's video side up to the first AMD video core (isp_split,
-# isp_fast_dmsc above) move to clk_out3 and to a reset synchronised to it (isp_hs_reset), together with the
-# vpss_interconnect / isp_lite master ports of their AXI-Lite (they cross the clocks). After the last of them
-# an AXI4-Stream clock converter (isp_cdc) takes the stream back to the AXI clock.
+# isp_fast_dmsc above) move to clk_out3 and to a reset synchronised to it (isp_hs_reset). Their AXI-Lite ports get
+# an asynchronous AXI clock converter each (<cell>_cc); the interconnects stay on the AXI clock. After the last of
+# them an AXI4-Stream clock converter (isp_cdc) takes the stream back to the AXI clock.
 set isp_extra_cells {}
 set isp_video_rst ISP/isp_reset/peripheral_aresetn
 if {$isp_split} {
@@ -1235,7 +1267,7 @@ if {$isp_split} {
     # cells of the ISP clock domain (stream order) and the stream output of the last one
     set fast {}
     set cross_from {}
-    foreach {cell out} {mipi_csi2_rx_subsyst_0 video_out isp_dpc_0 m_axis isp_awb_0 m_axis isp_ae_0 m_axis} {
+    foreach {cell out} {mipi_csi2_rx_subsyst_0 video_out isp_dpc_0 m_axis isp_lsc_0 m_axis isp_awb_0 m_axis isp_ae_0 m_axis} {
         if {[llength [get_bd_cells -quiet $cell]]} { lappend fast $cell; set cross_from $cell/$out }
     }
     if {$isp_fast_dmsc} {
@@ -1271,16 +1303,27 @@ if {$isp_split} {
                 connect_bd_net [get_bd_pins isp_hs_reset/peripheral_aresetn] $pin
             }
         }
-        # AXI-Lite master port of the interconnect that serves this cell
+        # AXI-Lite port of this cell: its interconnect master port stays on the AXI clock, an AXI clock converter
+        # (<cell>_cc, asynchronous) crosses. Moving the master port to the ISP clock instead (until 2026-12-15) let the
+        # interconnect cross by itself, and as both clocks come from one MMCM at 1:2 it did that synchronously: 4 logic
+        # levels from the crossbar, and the routes into the cores, in one 2.5 ns ISP clock period. Those were the
+        # slowest paths of the whole design (docs/ISP_PLAN.md, "Timing margin").
         foreach ip [get_bd_intf_pins -quiet -of_objects [get_bd_cells $cell] -filter {MODE == Slave && VLNV =~ *aximm*}] {
             foreach peer [get_bd_intf_pins -quiet -of_objects [get_bd_intf_nets -quiet -of_objects $ip]] {
                 if {![regexp {^/(vpss_interconnect|isp_lite)/(M\d\d)_AXI$} $peer -> ic m]} { continue }
-                foreach {sig src} [list ACLK cpu_clk/clk_out3 ARESETN isp_hs_reset/interconnect_aresetn] {
-                    set p [get_bd_pins $ic/${m}_$sig]
-                    disconnect_bd_net [get_bd_nets -of_objects $p] $p
-                    connect_bd_net [get_bd_pins $src] $p
-                }
-                lappend isp_moved $ic/${m}_ACLK
+                set cc ${cell}_cc
+                delete_bd_objs [get_bd_intf_nets -of_objects $ip]
+                create_bd_cell -type ip -vlnv xilinx.com:ip:axi_clock_converter:2.1 $cc
+                set_property -dict [list CONFIG.PROTOCOL {AXI4LITE} CONFIG.ACLK_ASYNC {1}] [get_bd_cells $cc]
+                connect_bd_intf_net -boundary_type upper [get_bd_intf_pins $peer] [get_bd_intf_pins $cc/S_AXI]
+                connect_bd_intf_net [get_bd_intf_pins $cc/M_AXI] [get_bd_intf_pins $ip]
+                connect_bd_net $clk_axi [get_bd_pins $cc/s_axi_aclk]
+                connect_bd_net [get_bd_pins isp_reset/interconnect_aresetn] [get_bd_pins $cc/s_axi_aresetn]
+                connect_bd_net [get_bd_pins cpu_clk/clk_out3] [get_bd_pins $cc/m_axi_aclk]
+                connect_bd_net [get_bd_pins isp_hs_reset/interconnect_aresetn] [get_bd_pins $cc/m_axi_aresetn]
+                lappend isp_extra_cells [get_bd_cells $cc]
+                lappend isp_moved "$cc ($ic/${m}_AXI)"
+                break
             }
         }
     }
@@ -1364,7 +1407,7 @@ if {$fb_split} {
 if {[llength [get_bd_cells -quiet isp_awb_0]]} {
     lappend isp_extra_cells [get_bd_cells isp_awb_0] [get_bd_cells isp_ae_0]
 }
-foreach c {isp_dpc_0 isp_lite} {
+foreach c {isp_dpc_0 isp_lsc_0 isp_lite} {
     if {[llength [get_bd_cells -quiet $c]]} { lappend isp_extra_cells [get_bd_cells $c] }
 }
 
@@ -1703,6 +1746,10 @@ if { ($::CAMERA == "RPI-IMX219") || $::IAS_PIPE} {
     if {[llength [get_bd_cells -quiet ISP/isp_dpc_0]]} {
         assign_bd_address -offset 0xB0080000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_dpc_0/s_axi/reg0] -force
     }
+    # isp_lsc@b0090000: registers 0x0000.., gain table 0x4000..0x7FFF
+    if {[llength [get_bd_cells -quiet ISP/isp_lsc_0]]} {
+        assign_bd_address -offset 0xB0090000 -range 32K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_lsc_0/s_axi/reg0] -force
+    }
 
     # Second camera (DUAL-AR1335), fixed for the device tree (_build_scripts ar1335-dual.dts):
     # CSI-2 RX 0xB0020000 (HPM1, next to the IAS1 one at 0xB0010000), frame buffer 0xA00A0000, scaler 0xA00C0000
@@ -1742,6 +1789,9 @@ if { ($::CAMERA == "RPI-IMX219") || $::IAS_PIPE} {
         if {[llength [get_bd_cells -quiet ISP2/isp_dpc_rpi]]} {
             assign_bd_address -offset 0xB0180000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP2/isp_dpc_rpi/s_axi/reg0] -force
         }
+        if {[llength [get_bd_cells -quiet ISP2/isp_lsc_rpi]]} {
+            assign_bd_address -offset 0xB0190000 -range 32K -target_address_space /cpu/Data [get_bd_addr_segs ISP2/isp_lsc_rpi/s_axi/reg0] -force
+        }
         assign_bd_address -target_address_space /ISP2/v_frmbuf_wr_rpi/m_axi_mm_video [get_bd_addr_segs cpu/SAXIGP0/HPC0_DDR_LOW] -force
         foreach rpi_seg {HPC0_QSPI HPC0_DDR_HIGH HPC0_LPS_OCM} {
             exclude_bd_addr_seg [get_bd_addr_segs cpu/SAXIGP0/$rpi_seg] -target_address_space [get_bd_addr_spaces ISP2/v_frmbuf_wr_rpi/m_axi_mm_video]
@@ -1765,6 +1815,13 @@ if { ($::CAMERA == "RPI-IMX219") || $::IAS_PIPE} {
 }
 
 #return -code 1
+
+# The resets wait for the MMCM to lock: cpu_clk locked -> dcm_locked of every proc_sys_reset (they all reset logic on
+# cpu_clk outputs; cpu_rst is clocked by pl_clk0 but resets the AXI-Lite side of the 200 MHz clock)
+set_property CONFIG.USE_LOCKED {true} [get_bd_cells cpu_clk]
+foreach psr [get_bd_cells -hierarchical -filter {VLNV =~ xilinx.com:ip:proc_sys_reset:*}] {
+    connect_bd_net [get_bd_pins cpu_clk/locked] [get_bd_pins $psr/dcm_locked]
+}
 
 assign_bd_address
 regenerate_bd_layout
@@ -1800,6 +1857,26 @@ set_property STEPS.SYNTH_DESIGN.ARGS.RETIMING true [get_runs synth_1]
 #set_property STEPS.PHYS_OPT_DESIGN.ARGS.DIRECTIVE ExploreWithHoldFix [get_runs impl_1]
 set_property STEPS.PLACE_DESIGN.ARGS.DIRECTIVE ExtraPostPlacementOpt [get_runs impl_1]
 set_property STEPS.ROUTE_DESIGN.ARGS.DIRECTIVE AggressiveExplore [get_runs impl_1]
+
+# TIMING_EXTRA: hook scripts of the implementation steps, written into the project folder
+if {[lindex $::TIMING_EXTRA 0] > 0 || [lindex $::TIMING_EXTRA 1] > 0} {
+    foreach {hook ns step} [list \
+        place [lindex $::TIMING_EXTRA 0] STEPS.PLACE_DESIGN.TCL.PRE \
+        route [lindex $::TIMING_EXTRA 1] STEPS.ROUTE_DESIGN.TCL.PRE \
+        off   0.0                        STEPS.POST_ROUTE_PHYS_OPT_DESIGN.TCL.POST] {
+        set hook_file [file join [get_property DIRECTORY [current_project]] timing_extra_$hook.tcl]
+        set fh [open $hook_file w]
+        puts $fh "# Written by create_project.tcl (TIMING_EXTRA): setup uncertainty $ns ns on the cpu_clk clocks"
+        puts $fh "set extra_clks \[get_clocks -quiet clk_out*_bd_cpu_clk_0\]"
+        puts $fh "foreach c \$extra_clks {"
+        puts $fh "    set_clock_uncertainty -setup $ns \$c"
+        puts $fh "    foreach d \$extra_clks { if {\$c ne \$d} { set_clock_uncertainty -setup $ns -from \$c -to \$d } }"
+        puts $fh "}"
+        puts $fh "puts \"TIMING_EXTRA: $ns ns on \[join \$extra_clks {, }\]\""
+        close $fh
+        set_property $step $hook_file [get_runs impl_1]
+    }
+}
 
 save_bd_design
 
