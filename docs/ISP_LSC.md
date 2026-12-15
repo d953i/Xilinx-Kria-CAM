@@ -84,4 +84,25 @@ and extreme gains (0 .. 0xFFFF, clamping at 0 and full scale), back-to-back line
 back-pressure (17 clocks per line start), bypass and settings changes between frames, odd frame sizes. 2026-12-15:
 5 of 5 at each PPC.
 
-Board: see below.
+Block design check (`TRIPLE-CAM`): isp_lsc_0 at 2 ppc / 400 MHz between isp_dpc_0 and isp_awb_0, isp_lsc_rpi at 200 MHz
+between isp_dpc_rpi and isp_awb_rpi, 0xB0090000 / 0xB0190000 (32 KB each).
+
+Board (KV260, 2026-12-15, `Kria-TRIPLE-CAM_lsc`: WNS +0.026 / WHS +0.010 ns, all constraints met, BIN md5 40ecb6f4;
+device tree with the two `isp_lsc` nodes; kernel #10; `M:\kria_isp_check\lsc\kv_lsc_test.sh`):
+
+- Both blocks answer (ID 0x4C534331, bypass after reset); all three cameras with the correction on: 30.01 / 9.75 /
+  9.00 fps (IAS1 / IAS0 / RPi), SIZE 4208x3120 and 4656x3496.
+- IAS1 test patterns 2 and 3 (4208x3120 XR30, AWB / AE / CCM bypassed, gamma linear, so each pixel's own CFA component
+  is the raw value): flat table = bypass (2 of 2 md5 identical). With a random smooth test table (gains 0.57 .. 2.44,
+  black 42, 256 x 256 cells) every frame has the same md5, and every pixel equals `lsc_calibrate.apply()` of the bypassed
+  frame (`lsc_board_check.py check` on u4x): 3,657,338 and 12,594,610 pixels changed, **0 differ from the model**.
+- RPi: test table (0.55 .. 2.37, black 64) loaded while streaming, no error.
+- Soak with the test tables loaded in both blocks (`kv_p1_soak.sh 10 30`): 17999 / 5398 / 5195 frames at 30.00 / 9.00 /
+  8.66 fps in 10 min, then 30 start/stop cycles of all three cameras: 0 failures, no receiver error bit, 0 "Stream Line
+  Buffer Full" messages; LSC SIZE 4208x3120 / 4656x3496 at the end, 19422 / 5727 frames.
+
+The tightest path of this build is in d9isp_ae (IAS1, 400 MHz, `e_next` through three carry chains into a clock enable,
++0.026 ns), not in this core: the two new cores moved the placement. A pipeline stage there is the next timing fix.
+
+Not done yet: a flat-field calibration of the real lenses (needs a diffuser or an evenly lit white card in front of each
+camera).

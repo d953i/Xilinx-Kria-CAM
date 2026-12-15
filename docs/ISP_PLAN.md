@@ -354,7 +354,7 @@ raw-domain filters share the 5x5 window `d9isp_win5.v`.
 | Module | Where | Why | Reference / reuse |
 |---|---|---|---|
 | Defect pixel correction: **d9isp_dpc** (ISP_DPC.md), dynamic, 8 same-colour neighbours in 5x5; on the board 2026-12-15 | before d9isp_awb | hot pixels show in low light and long exposures | zynqmp-demo isp_dpc (MIT), Infinite RM |
-| Lens shading correction: **d9isp_lsc** (ISP_LSC.md), 4 grids of 32 x 32 gains, bilinear; simulated and in the block design 2026-12-15, calibration tool `scripts/lsc_calibrate.py` | after DPC | corner fall-off of the IAS module; needs a flat-field calibration (with the colour chart session) | xk-isp lsc (MIT), Vitis Vision |
+| Lens shading correction: **d9isp_lsc** (ISP_LSC.md), 4 grids of 32 x 32 gains, bilinear; **done, on the board 2026-12-15** (`Kria-TRIPLE-CAM_lsc`, WNS +0.026 ns): flat table = bypass, a random test table bit-exact against the model on the IAS1 test patterns (0 of 16.2 M pixels differ), 10 min soak + 30 start/stop cycles with test tables loaded: 0 failures, no error bit, 0 line buffer messages; calibration tool `scripts/lsc_calibrate.py`, real flat-field calibration not done yet | after DPC | corner fall-off of the IAS module; needs a flat-field calibration (with the colour chart session) | xk-isp lsc (MIT), Vitis Vision |
 | Bayer noise reduction (edge-preserving, 5x5 same colour) | before demosaic | IAS1 low-light noise; Malvar-He-Cutler keeps noise (sharper than v_demosaic) | Infinite RM (green-guided), zynqmp-demo isp_bnr (MIT) |
 | Sharpening (unsharp mask on luma) | after gamma | restores detail after noise reduction | Infinite RM, xk-isp ee (MIT) |
 | Bayer-safe crop | after the CSI-2 receiver | sensor modes with dark/invalid border columns, ROI | zynqmp-demo vip_crop |
@@ -416,8 +416,9 @@ finishes after stream off ([ISP_CSI2RX.md](ISP_CSI2RX.md#dropped-lines)). Fixed 
 0010, kernel #10): 10 min soak (17999 / 5399 / 5195 frames at 29.95 / 8.98 / 8.64 fps) and 30 start/stop cycles, 0
 failures, 0 messages (the SLBF bit is still set at each stop, as expected, and cleared at the next start).
 
-Still open: check that the `<cell>_cc` converters have the right clocks in the netlist; point 7. Then lens shading
-(`Kria-TRIPLE-CAM_lsc` building).
+Still open: check that the `<cell>_cc` converters have the right clocks in the netlist; point 7. Lens shading followed
+(on the board 2026-12-15, [ISP_LSC.md](ISP_LSC.md)); its build met timing with only +0.026 ns, the tightest path in
+d9isp_ae (IAS1, `e_next` through three carry chains into a clock enable): a pipeline stage there is the next timing fix.
 
 ## Phase 3: software and system features
 
