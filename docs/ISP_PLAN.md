@@ -362,6 +362,51 @@ raw-domain filters share the 5x5 window `d9isp_win5.v`.
 | Per-channel black level | in d9isp_awb | one level today; the sensor pedestal is the same on all four channels, so only if measurements show a difference | mini-isp, zynqmp-demo |
 | Auto-focus statistics (contrast / sharpness per zone) | RPi pipeline, before or after the demosaic | the IMX519 module has a motorized lens (VCM driven over I2C); contrast AF in software needs per-zone sharpness each frame | xk-isp afc (MIT) |
 
+### Timing margin
+
+Started and stopped on 2026-12-15, before lens shading: the d9isp_dpc build met timing with only +0.002 ns (WNS).
+**State: changes in the sources, simulated, not built and not on the board.** The board still runs the d9isp_dpc build.
+
+What limited it (`Kria-TRIPLE-CAM_dpc`, 127 endpoints below 0.15 ns), and what was changed:
+
+| Cause | Change | Alone at 2.5 ns |
+|---|---|---|
+| AXI-Lite crossings 200 -> 400 MHz: the interconnects crossed synchronously (both clocks from one MMCM, 1:2), so 4 logic levels and the routes had 2.5 ns | `create_project.tcl`: an asynchronous AXI clock converter `<cell>_cc` in front of each of the 7 cores on the ISP clock; the interconnects stay at 200 MHz. Block design validated, addresses unchanged | - |
+| d9isp_gamma decoded the raw bus address in the same clock | write registered first, as in the other cores | +0.632 ns |
+| d9isp_seq_alu (AWB, AE): counter -> result, 5 levels | saturation decided one clock earlier | AWB +0.479, AE +0.362 ns |
+| d9isp_afifo with 2^12 words: chain of four block RAMs, 2.15 ns | `cascade_height = 1`, same RAM count | +0.509 ns |
+| d9isp_scaler: UltraRAM output straight into the 8:1 tap select; per-lane copies merged | `keep` on the last output register and on the copies; coefficients one clock later, one copy per filter | +0.304 ns |
+| Vivado stops optimizing once timing is met | `TIMING_EXTRA` (default `{0.25 0.20}`): extra setup uncertainty while placing / routing, removed before the final report. **The hooks have not run in a build yet**; `{0 0}` turns them off | - |
+
+The extra uncertainty alone (0.15 / 0.10, old sources, place and route only) gave WNS +0.097 ns, limited by the RAM
+chain that is now gone. Simulations of all changed cores: 18 of 18 runs pass (test_gamma.py: the interrupt falls one clock
+after the write response, as in the other cores).
+
+### Clock crossings
+
+Review of all clock pairs on the routed d9isp_dpc design (report_cdc, methodology, synchronizer MTBF 1.3e13 years) and of
+the sources, 2026-12-15. No unsafe data crossing reported, no pin without a clock; the streams cross in FIFOs at one
+beat per clock, and no crossing looked superfluous. **Open points, nothing of this is fixed yet.** The first three were
+found by reading the code and are not reproduced in simulation or on the board:
+
+| # | Open point | Planned fix |
+|---|---|---|
+| 1 | d9isp_csi2rx, reset while the byte clock stands still (the driver's soft reset at every stream start, sensor still off): the read side of the line buffer resets at once, the write pointer only when the byte clock returns. The pointers then differ, so the read side can send old words into the pipeline. Possibly the cause of the "Stream Line Buffer Full" at nearly every IAS1 stream start | keep the read side in reset until the write side reports (synchronized) that its reset is through; new test: frame, clock stopped, soft reset, frame |
+| 2 | d9isp_csi2rx event toggles are cleared by the reset on the byte side only: each one that was 1 looks like a new event in the register block (false error bits and counts) | do not reset the toggles |
+| 3 | d9isp_frmbuf_wr: `ap_rst_n` comes from a PS GPIO (asynchronous) into a single flop that drives about 400 others. report_cdc cannot see it (the GPIO has no clock). Gamma, demosaic and scaler synchronize theirs | two ASYNC_REG flops |
+| 4 | `kria_isp_csi2rx.tcl` allows the Gray-coded pointers one period of the destination clock; towards the slower byte clock that is more than one source period, so two pointer steps could overlap | limit to the shorter of the two periods |
+| 5 | reset synchronizers of d9isp_csi2rx have no ASYNC_REG (CDC-8, 7 places) | add it |
+| 6 | the resets do not wait for the MMCM to lock (`USE_LOCKED false`) | connect `locked` to `dcm_locked` |
+| 7 | report_methodology lists 391 setup violations of about -1 ns, 359 of them in the IAS1 receiver's byte clock, although report_timing has +0.75 ns there | find out why |
+
+Not a problem: CDC-11 (one reset into the two receivers' own synchronizers), CDC-15 (snapshots taken with a
+synchronized toggle, AMD FIFOs), CDC-6 (Gray pointers, independent toggles, quasi-static settings), TIMING-2 / -4 (clock
+wizard redefines pl_clk0, which only feeds the MMCM).
+
+Next: fix 1 to 6 with the new test, then one build with everything, check that the `<cell>_cc` converters have the right
+clocks in the netlist, board test (test patterns, 30 start/stop cycles: before, 29 overflow messages on IAS1), soak.
+Then lens shading.
+
 ## Phase 3: software and system features
 
 Added 2026-12-08 from the comparison with zynqmp-demo (table "Software and system" above): what makes the cameras
