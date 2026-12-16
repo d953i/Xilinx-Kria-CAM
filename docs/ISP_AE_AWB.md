@@ -231,7 +231,13 @@ tightest path was IAS1's `d9isp_ae`: `e_next` through the 40-bit compares with E
 `e_next`'s clock enable, 6 logic levels. The two compares are now registered every clock (`e_lt_min`, `e_gt_max`) and
 a wait state F_CHW between the two clamps lets the second compare see the clamped E: same results, one clock more
 in a loop that runs once per frame. The committed and the new block pass the same 13 tests (with the new
-`test_ae_limits`, the first to reach those clamps).
+`test_ae_limits`, the first to reach those clamps). The build with it (`Kria-TRIPLE-CAM_ae`) still had 23 of the 32
+endpoints under 0.1 ns at 400 MHz in this block: the settings muxes in front of the ALU operands (`c_sensor` ->
+`alu_b`, +0.038 ns) and STATUS.BUSY (`fst != F_IDLE`) in the register readback (+0.032 ns). Both are registered now
+(`lines_eff`, `lmin_eff`, `lmax_eff`, `ag_eff`, `agmin_eff`, `agmax_eff`, `fsm_busy`): one clock later, like an answer
+one clock later; 13 of 13 tests again (`Kria-TRIPLE-CAM_ae2`). In that build the AE's worst path is +0.053 ns
+(`dg_new` count enable, 3 levels), 12 endpoints under 0.1 ns; the design's worst is elsewhere (+0.015 ns, frame buffer
+writer). On the board (BIN md5 fc867dc7) the AE loop answered every request in the soak, no errors.
 
 ### AE registers
 

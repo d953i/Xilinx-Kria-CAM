@@ -8,16 +8,22 @@
 # WITHOUT ANY EXPRESS OR IMPLIED WARRANTY, INCLUDING OF MERCHANTABILITY, SATISFACTORY QUALITY AND FITNESS FOR A
 # PARTICULAR PURPOSE. Please see the CERN-OHL-S v2 for applicable conditions.
 
-"""cocotb test of the raw front end as a chain (tb_raw_chain.v: d9isp_csi2rx -> d9isp_dpc -> d9isp_demosaic) at the AR1335's
-real line length and timing: 4208 pixels, 4 lanes at 1104 Mb/s (byte clock 138 MHz), 10.58 us per line, video side 2
-pixels per clock at 400 MHz.
+"""cocotb tests of the raw front end as a chain (tb_raw_chain.v: d9isp_csi2rx -> d9isp_dpc -> d9isp_lsc -> d9isp_bnr ->
+d9isp_demosaic) at the AR1335's real line length and timing: 4208 pixels, 4 lanes at 1104 Mb/s (byte clock 138 MHz),
+10.58 us per line, video side at 400 MHz (ISP_PPC 2 or 4, as in the block design). ISP_CHAIN=rpi: the RPi pipeline's
+timing instead (IMX519 4656 pixels, 29.7 us per line, video side 200 MHz).
 
 A stall behind the demosaic (as at a stream start) makes the receiver drop lines. The demosaic, which expects HEIGHT
 rows, then ends the short frame at the next SOF and holds the new frame up for two rows, about one line period. With a
 receiver line buffer of 2^11 words (1.95 lines) the next line then does not fit, the new frame is short too, and so on
 for the whole stream (KV260, 2026-12-15: 3118 instead of 3120 rows). With 2^12 words only the stalled frame is short.
 
-Environment: ISP_AW (12; 11 shows the fault: the test then expects the lock-in).
+frame_ends: d9isp_dpc and d9isp_bnr both end a frame after FLUSH idle clocks, and the DPC sends its last two rows only
+after its own flush. With the same FLUSH in both, the BNR ends the frame first and drops those rows (KV260, first BNR
+build, 2026-12-15: 3118 rows); a BNR FLUSH above the DPC's plus a line period keeps every frame whole, also when the
+vertical blanking is shorter than both flushes (then the next SOF ends the frame).
+
+Environment: ISP_AW (12; 11 shows the fault: the test then expects the lock-in), ISP_CHAIN (ias1, rpi).
 """
 import os
 
@@ -29,25 +35,34 @@ import csi2_model as m
 from test_csi2rx import CCR, IER, ISR, ISR_SLBF, Bench, axil_read, axil_write
 
 AW = int(os.environ.get("ISP_AW", "12"))
-W, H = 4208, 14
-LINE_BCLK = 1460                # line period in byte clocks: 10.58 us
-VBLANK_LINES = 5                # 53 us, longer than the 41 us after which d9isp_dpc ends a frame
+CHAIN = os.environ.get("ISP_CHAIN", "ias1")
+H = 14
+if CHAIN == "rpi":
+    W, LINE_BCLK, VCLK_PS = 4656, 4100, 5000    # 29.7 us per line, 200 MHz
+    VBLANK_REAL = 30                            # lines: 891 us (the sensor has 7.4 ms; enough for both flushes)
+else:
+    W, LINE_BCLK, VCLK_PS = 4208, 1460, 2500    # 10.58 us per line, 400 MHz
+    VBLANK_REAL = 30                            # lines: 317 us, the AR1335's vertical blanking
+VBLANK_LINES = 5                # 53 us (IAS1), longer than the 41 us after which d9isp_dpc ends a frame
+BNR_FLUSH, BNR_BYPASS = 0x10, 0x78
 
 
 class Chain(Bench):
     def __init__(self, dut):
         super().__init__(dut, stall=0.0)
         self.rows, self.n, self.stop = [], 0, False
+        self.vblank = VBLANK_LINES
 
     async def start(self):
         d = self.dut
         cocotb.start_soon(self.bclk.run())
-        cocotb.start_soon(Clock(d.video_aclk, 2500, unit="ps").start())
+        cocotb.start_soon(Clock(d.video_aclk, VCLK_PS, unit="ps").start())
         cocotb.start_soon(Clock(d.lite_aclk, 5000, unit="ps").start())
         cocotb.start_soon(Clock(d.dphy_clk, 5000, unit="ps").start())
         d.lite_aresetn.value = 0
         d.video_aresetn.value = 0
-        for s in ("s_axi_awvalid", "s_axi_wvalid", "s_axi_arvalid", "s_axi_bready", "s_axi_rready", "dm_awvalid", "dm_wvalid"):
+        for s in ("s_axi_awvalid", "s_axi_wvalid", "s_axi_arvalid", "s_axi_bready", "s_axi_rready", "dm_awvalid", "dm_wvalid",
+                  "bn_awvalid", "bn_wvalid"):
             getattr(d, s).value = 0
         d.cl_stopstate.value = 0
         d.cl_rxclkactivehs.value = 1
@@ -74,6 +89,26 @@ class Chain(Bench):
                 break
         d.dm_awvalid.value, d.dm_wvalid.value = 0, 0
         await ClockCycles(d.video_aclk, 4)
+
+    async def bn_write(self, addr, data):
+        d = self.dut
+        d.bn_awaddr.value, d.bn_wdata.value, d.bn_awvalid.value, d.bn_wvalid.value = addr, data, 1, 1
+        while True:
+            await ReadOnly()
+            hs = int(d.bn_awready.value) and int(d.bn_wready.value)
+            await RisingEdge(d.video_aclk)
+            if hs:
+                break
+        d.bn_awvalid.value, d.bn_wvalid.value = 0, 0
+        await ClockCycles(d.video_aclk, 4)
+
+    async def setup(self):
+        """receiver on, demosaic W x H"""
+        await axil_write(self.dut, IER, 0)
+        await axil_write(self.dut, CCR, 1)
+        await self.dm_write(0x10, W)
+        await self.dm_write(0x18, H)
+        await self.dm_write(0x00, 0x81)
 
     async def count_rows(self):
         """rows per frame behind the demosaic"""
@@ -102,33 +137,69 @@ class Chain(Bench):
                 hook(y)
             await self.line(pkt)
         await self.burst(m.short_packet(m.FE, 0, fn), skew=[0, 0, 0, 0], extra_trailer=0)
-        await ClockCycles(self.dut.rxbyteclkhs, VBLANK_LINES * LINE_BCLK)
+        await ClockCycles(self.dut.rxbyteclkhs, self.vblank * LINE_BCLK)
 
 
 @cocotb.test()
 async def recovers_after_a_stall(dut):
+    """A stall behind the demosaic: the receiver drops lines in that frame only (line buffer 2^12), the BNR follows"""
     b = Chain(dut)
     await b.start()
-    await axil_write(dut, IER, 0)
-    await axil_write(dut, CCR, 1)
-    await b.dm_write(0x10, W)
-    await b.dm_write(0x18, H)
-    await b.dm_write(0x00, 0x81)
+    await b.setup()
     pkt = m.long_packet(m.DT_RAW10, 0, m.pack(m.DT_RAW10, m.random_line(m.DT_RAW10, W, b.rng)))
 
-    def stall(y):                                           # output stopped for rows 5..8: the receiver overflows
-        dut.m_tready.value = 0 if 5 <= y < 9 else 1
+    def stall(y):                                           # output stopped for rows 4..9: the receiver overflows
+        dut.m_tready.value = 0 if 4 <= y < 10 else 1        # (4 rows are absorbed by the cores' buffers at 4 ppc)
 
-    rows, full = [], []
+    rows, brows, full = [], [], []
     for k in range(7):
         await axil_write(dut, ISR, 0xFFFFFFFF)
         await b.one_frame(pkt, stall if k == 1 else None)
         rows.append(int(dut.dpc_rows.value))
+        brows.append(int(dut.bnr_rows.value))
         full.append(bool(await axil_read(dut, ISR) & ISR_SLBF))
-    dut._log.info(f"AW {AW}: rows per frame out of d9isp_dpc {rows}, receiver line buffer full {full}")
+    dut._log.info(f"AW {AW}: rows per frame out of d9isp_dpc {rows}, d9isp_bnr {brows}, receiver line buffer full {full}")
+    # the blanking (5 lines, 53 us) is shorter than the BNR's FLUSH (82 us): the BNR ends each frame at the next SOF, so
+    # right after a frame its SIZE is still that of the frame before
+    assert brows[1:] == rows[:-1], "the BNR passes every row the DPC sends"
     assert rows[0] == H and not full[0], "first frame, nothing stalled"
     assert rows[1] < H and full[1], "the stall makes the receiver drop lines"
     if AW >= 12:
         assert all(r == H for r in rows[2:]) and not any(full[2:]), "every frame after the stalled one is whole"
     else:
         assert all(r < H for r in rows[2:]) and all(full[2:]), "lock-in expected with the small line buffer"
+
+
+@cocotb.test()
+async def frame_ends(dut):
+    """Two 5x5 windows in a row (DPC, BNR): BNR FLUSH 16384 (= the DPC's) loses each frame's last two rows, 32768 does not"""
+    if AW < 12:                                         # any short frame locks the small line buffer in (see above)
+        return
+    b = Chain(dut)
+    await b.start()
+    await b.setup()
+    pkt = m.long_packet(m.DT_RAW10, 0, m.pack(m.DT_RAW10, m.random_line(m.DT_RAW10, W, b.rng)))
+    result = {}
+    for flush, vblank in ((16384, VBLANK_REAL), (32768, VBLANK_REAL), (32768, 2)):
+        await b.bn_write(BNR_FLUSH, flush)
+        b.vblank = vblank
+        out = []
+        for k in range(4):
+            n0 = b.n
+            await b.one_frame(pkt)
+            out.append((int(dut.dpc_rows.value), int(dut.bnr_rows.value), b.n - n0))
+        late = (int(dut.dpc_late.value), int(dut.bnr_late.value))
+        dut._log.info(f"{CHAIN}: BNR FLUSH {flush}, blanking {vblank} lines: rows DPC / BNR / demosaic out per frame {out}, "
+                      f"LATE DPC / BNR {late}")
+        result[(flush, vblank)] = (out, late)
+        await b.bn_write(0x04, 3)                       # clear FRAME and LATE
+        b.vblank = VBLANK_REAL
+        await b.one_frame(pkt)                          # settle: the flush value takes effect, frames end
+        await b.bn_write(0x04, 3)
+    out, late = result[(16384, VBLANK_REAL)]
+    if CHAIN == "ias1":
+        assert all(o[1] == H - 2 for o in out[1:]) and late[1], "the board's fault: BNR ends the frame first"
+    for key in ((32768, VBLANK_REAL), (32768, 2)):
+        out, late = result[key]
+        assert all(o[0] == H and o[1] == H for o in out[1:]) and late == (0, 0), f"whole frames with {key}"
+        assert all(o[2] == H for o in out[2:]), f"the demosaic sends H rows per frame with {key}"

@@ -355,7 +355,7 @@ raw-domain filters share the 5x5 window `d9isp_win5.v`.
 |---|---|---|---|
 | Defect pixel correction: **d9isp_dpc** (ISP_DPC.md), dynamic, 8 same-colour neighbours in 5x5; on the board 2026-12-15 | before d9isp_awb | hot pixels show in low light and long exposures | zynqmp-demo isp_dpc (MIT), Infinite RM |
 | Lens shading correction: **d9isp_lsc** (ISP_LSC.md), 4 grids of 32 x 32 gains, bilinear; **done, on the board 2026-12-15** (`Kria-TRIPLE-CAM_lsc`, WNS +0.026 ns): flat table = bypass, a random test table bit-exact against the model on the IAS1 test patterns (0 of 16.2 M pixels differ), 10 min soak + 30 start/stop cycles with test tables loaded: 0 failures, no error bit, 0 line buffer messages; calibration tool `scripts/lsc_calibrate.py`, real flat-field calibration not done yet | after DPC | corner fall-off of the IAS module; needs a flat-field calibration (with the colour chart session) | xk-isp lsc (MIT), Vitis Vision |
-| Bayer noise reduction (edge-preserving, 5x5 same colour) | before demosaic | IAS1 low-light noise; Malvar-He-Cutler keeps noise (sharper than v_demosaic) | Infinite RM (green-guided), zynqmp-demo isp_bnr (MIT) |
+| Bayer noise reduction: **d9isp_bnr** ([ISP_BNR.md](ISP_BNR.md)), range-weighted mean of the 8 same-colour neighbours in 5x5, weight from the distance in noise units (two 16-entry tables), fixed denominator; **on the board 2026-12-15** (`Kria-TRIPLE-CAM_bnr2`, WNS +0.207 ns, soak passed): bit-exact against the model on the IAS1 test patterns (0 of 3.1 M changed pixels differ, default and strong tables); its FLUSH must exceed the DPC's (16384 dropped two rows per frame; now 32768, shown in the chain simulation tb_raw_chain with LSC and BNR); default noise model from the DPC measurements, no tuning on real low-light pictures yet | after LSC, before AWB | IAS1 low-light noise; Malvar-He-Cutler keeps noise (sharper than v_demosaic) | Infinite RM (green-guided), zynqmp-demo isp_bnr (MIT) |
 | Sharpening (unsharp mask on luma) | after gamma | restores detail after noise reduction | Infinite RM, xk-isp ee (MIT) |
 | Bayer-safe crop | after the CSI-2 receiver | sensor modes with dark/invalid border columns, ROI | zynqmp-demo vip_crop |
 | Statistics for the tuning tools (histograms per channel) | d9isp_awb / d9isp_ae | calibration and AE/AWB tuning | zynqmp-demo isp_stat_* |
@@ -397,7 +397,7 @@ in the sources, simulated and on the board (2026-12-15); 7 is open.**
 | 4 | `kria_isp_csi2rx.tcl` allows the Gray-coded pointers one period of the destination clock; towards the slower byte clock that is more than one source period, so two pointer steps could overlap | **Done**: the shorter of the two periods |
 | 5 | reset synchronizers of d9isp_csi2rx have no ASYNC_REG (CDC-8, 7 places) | **Done** (bsr, bvr, vsr, vvr, drst_r and the two new handshake pairs) |
 | 6 | the resets do not wait for the MMCM to lock (`USE_LOCKED false`) | **Done** in `create_project.tcl`: `cpu_clk` USE_LOCKED true, `locked` -> `dcm_locked` of every proc_sys_reset |
-| 7 | report_methodology lists 391 setup violations of about -1 ns, 359 of them in the IAS1 receiver's byte clock, although report_timing has +0.75 ns there | open: find out why (look again on the next build) |
+| 7 | report_methodology lists 391 setup violations of about -1 ns, 359 of them in the IAS1 receiver's byte clock, although report_timing has +0.75 ns there | **Found 2026-12-15** (`_lsc`: 451 TIMING-16, 275 in the IAS1 byte clock, 176 from the 200 MHz reset into the receiver's registers): `kria_isp_csi2rx.tcl` set its datapath-only maximum delay `-from <clock> -to` all of the receiver's registers, so paths inside one clock got it too, timed without clock skew and against the wrong limit (5.0 ns instead of the byte clock's 7.248 ns). The destinations are now only the registers of the destination clock (`all_registers -clock`). Timed correctly on the same routing (`M:\kria_isp_check\timing\p7_fix.tcl`): the byte clock paths +2.69 ns (the -1 ns was not real), but two paths the exception had hidden fail slightly there, IAS1 `u_fifo` after the pointer synchronizer at 400 MHz (-0.014 ns) and the reset recovery into the RPi receiver's `vvr` at 200 MHz (-0.187 ns); the next build sees them. `Kria-TRIPLE-CAM_ae2` (built with it): 0 TIMING-16, all constraints met (WNS +0.015, WHS +0.010 ns), both paths met |
 
 Simulations 2026-12-15 (u4x, Verilator 5.048, `M:\kria_isp_check\cdc\u4x_cdc.sh`): d9isp_csi2rx RAW10 / YUV422 / RAW8 / RAW12,
 RAW10 with 2 lanes, 1 lane PPC 1 and PPC 4: 18 of 18 tests each; raw chain AW 12 and 11; d9isp_frmbuf_wr PPC 4 / 10 bit and
@@ -416,7 +416,15 @@ finishes after stream off ([ISP_CSI2RX.md](ISP_CSI2RX.md#dropped-lines)). Fixed 
 0010, kernel #10): 10 min soak (17999 / 5399 / 5195 frames at 29.95 / 8.98 / 8.64 fps) and 30 start/stop cycles, 0
 failures, 0 messages (the SLBF bit is still set at each stop, as expected, and cleared at the next start).
 
-Still open: check that the `<cell>_cc` converters have the right clocks in the netlist; point 7. Lens shading followed
+The 11 AXI clock converters in the routed `_lsc` netlist (`M:\kria_isp_check\timing\cc_p7.tcl`, `cc_tgt.tcl`): the 8
+`<cell>_cc` take `clk_out2` (200 MHz, interconnect) to `clk_out3`, the 400 MHz clock of the block they feed (AWB, AE,
+CCM, DPC, LSC, demosaic, gamma, scaler of IAS1); the interconnects' own `auto_cc` take the IAS0 and RPi frame buffer
+writers (200 MHz) to the 300 MHz memory crossbar (`fb_interconnect` s01 / s02) and `vpss_interconnect` m00 to the
+IAS1 writer at 300 MHz. All as intended.
+
+All seven points are closed. `Kria-TRIPLE-CAM_ae2` (these constraints, AE timing): WNS +0.015 ns, now in the IAS1
+frame buffer writer at 300 MHz (16 endpoints under 0.1 ns); at 400 MHz the AE has 12 (was 23), the CCM 42 and the AWB
+40 (unchanged blocks; was 3 and 0 in `_ae`: placement). Lens shading followed
 (on the board 2026-12-15, [ISP_LSC.md](ISP_LSC.md)); its build met timing with only +0.026 ns, the tightest path in
 d9isp_ae (IAS1, `e_next` through three carry chains into a clock enable): a pipeline stage there is the next timing fix.
 

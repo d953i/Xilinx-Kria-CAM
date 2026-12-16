@@ -488,7 +488,10 @@ reg  [7:0]  tmo_cnt;            // frame starts since the request was posted
 reg         sync_pend;          // SYNC changed the values in effect: recompute E at the next frame
 reg         resplit;            // new limits: split the unchanged E again at the next frame
 
-assign fsm_busy = (fst != F_IDLE);
+// STATUS.BUSY, registered (the compare of fst fed the register readback mux at 400 MHz); one clock late
+reg fsm_busy_q = 1'b0;
+always @(posedge aclk) fsm_busy_q <= (fst != F_IDLE);
+assign fsm_busy = fsm_busy_q;
 
 // manual values against the last request (F_IDLE), registered for the 400+ MHz ISP clock; settings one clock
 // earlier (switch-on edges)
@@ -502,13 +505,20 @@ always @(posedge aclk) begin
     bypass_q     <= c_bypass;
 end
 
-wire [15:0] lines_eff  = c_sensor ? lines_cur : 16'd1;
-wire [15:0] lmin_eff   = c_sensor ? c_lmin    : 16'd1;
-wire [15:0] lmax_eff   = c_sensor ? c_lmax    : 16'd1;
 wire        again_on   = c_sensor && c_again;
-wire [GW-1:0] ag_eff    = again_on ? again_cur : ONE;
-wire [GW-1:0] agmin_eff = again_on ? c_agmin   : ONE;
-wire [GW-1:0] agmax_eff = again_on ? c_agmax   : ONE;
+// ALU operands from the settings and the values in effect, registered (400 MHz: the c_sensor / c_again muxes were in
+// front of alu_a / alu_b): one clock late, like an answer (APPLY / SYNC) one clock later; the loop reads them several
+// clocks after a settings write
+reg  [15:0] lines_eff, lmin_eff, lmax_eff;
+reg  [GW-1:0] ag_eff, agmin_eff, agmax_eff;
+always @(posedge aclk) begin
+    lines_eff <= c_sensor ? lines_cur : 16'd1;
+    lmin_eff  <= c_sensor ? c_lmin    : 16'd1;
+    lmax_eff  <= c_sensor ? c_lmax    : 16'd1;
+    ag_eff    <= again_on ? again_cur : ONE;
+    agmin_eff <= again_on ? c_agmin   : ONE;
+    agmax_eff <= again_on ? c_agmax   : ONE;
+end
 wire [7:0]  per_req    = (c_period == 8'd0) ? 8'd1 : c_period;
 wire [7:0]  per_sens   = c_delay + 8'd1;
 wire [7:0]  per_eff    = (c_sensor && per_sens > per_req) ? per_sens : per_req;

@@ -6,16 +6,20 @@
 # configuration, reset synchronisers asserted asynchronously. Those paths have to settle within the shorter of the
 # two clock periods: datapath-only maximum delay for paths that end inside d9isp_csi2rx. Towards the slower clock
 # one destination period would be more than one source period, so two steps of a Gray pointer could overlap.
+# The destinations are the receiver's registers of the destination clock only: until 2026-12-15 they were all of its
+# registers, so the constraint also caught paths inside one clock (e.g. byte clock -> byte clock), which were then
+# timed datapath-only, without clock skew and against the wrong limit (report_methodology TIMING-16, "point 7").
 foreach csi [get_cells -quiet -hierarchical -filter {ORIG_REF_NAME == d9isp_csi2rx || REF_NAME == d9isp_csi2rx}] {
-    set cells [get_cells -quiet -hierarchical -filter "NAME =~ $csi/* && IS_SEQUENTIAL"]
     set clks {}
     foreach p {rxbyteclkhs video_aclk lite_aclk dphy_clk} {
         set c [get_clocks -quiet -of_objects [get_pins -quiet $csi/$p]]
         if {[llength $c]} { lappend clks [lindex $c 0] }
     }
+    set clks [lsort -unique $clks]
     foreach to $clks {
         set per_to [get_property PERIOD $to]
-        set to_cells [get_cells -quiet $cells -filter "NAME !~ $csi/u_fifo/mem_reg*"]
+        set to_cells [get_cells -quiet [all_registers -cells -clock $to] -filter "NAME =~ $csi/* && NAME !~ $csi/u_fifo/mem_reg*"]
+        if {[llength $to_cells] == 0} continue
         foreach from $clks {
             if {$from eq $to} continue
             set per [expr {min($per_to, [get_property PERIOD $from])}]

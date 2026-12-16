@@ -8,14 +8,17 @@
 // WITHOUT ANY EXPRESS OR IMPLIED WARRANTY, INCLUDING OF MERCHANTABILITY, SATISFACTORY QUALITY AND FITNESS FOR A
 // PARTICULAR PURPOSE. Please see the CERN-OHL-S v2 for applicable conditions.
 
-// Raw front end as a chain: d9isp_csi2rx -> d9isp_dpc -> d9isp_demosaic, for what only shows between the cores (stalls
-// that run back into the receiver's line buffer). Sensor side: D-PHY PPI; behind the demosaic: m_tready of the test.
+// Raw front end as a chain, as the IAS1 pipeline of the block design: d9isp_csi2rx -> d9isp_dpc -> d9isp_lsc -> d9isp_bnr ->
+// d9isp_demosaic, for what only shows between the cores (stalls that run back into the receiver's line buffer, the frame
+// ends of the two 5x5 windows in a row). d9isp_awb / d9isp_ae, which follow the BNR in the design, are left out: pixel
+// pipelines without frame-end logic. Sensor side: D-PHY PPI; behind the demosaic: m_tready of the test. LSC and BNR are
+// bypassed out of reset (same flow, same latency); the BNR's registers are written by the test (FLUSH, BYPASS).
 
 module tb_raw_chain #
 (
     parameter PPC   = 2,
     parameter AW    = 12,                       // receiver line buffer: 2^AW words of 4 pixels
-    parameter FLUSH = 16384                     // idle clocks that end a frame in d9isp_dpc
+    parameter FLUSH = 16384                     // idle clocks that end a frame in d9isp_dpc (d9isp_bnr: its register)
 )
 (
     input  wire        rxbyteclkhs, cl_stopstate, cl_rxclkactivehs, dphy_clk,
@@ -43,14 +46,23 @@ module tb_raw_chain #
     input  wire [31:0] dm_wdata,
     output wire        dm_awready, dm_wready,
 
+    input  wire [7:0]  bn_awaddr,                           // registers of d9isp_bnr (write only here), video clock
+    input  wire        bn_awvalid, bn_wvalid,
+    input  wire [31:0] bn_wdata,
+    output wire        bn_awready, bn_wready,
+
     output wire [15:0] dpc_rows,                            // rows of d9isp_dpc's last frame
-    output wire [31:0] dpc_frames
+    output wire [31:0] dpc_frames,
+    output wire        dpc_late,                            // STATUS.LATE: lines dropped after a flush
+    output wire [15:0] bnr_rows,
+    output wire [31:0] bnr_frames,
+    output wire        bnr_late
 );
 
 localparam TW = ((PPC * 10 + 7) / 8) * 8;
-wire [TW-1:0] r_d, p_d;
-wire          r_u, r_l, r_v, r_r, p_u, p_l, p_v, p_r;
-wire [9:0]    r_dest, p_dest;
+wire [TW-1:0] r_d, p_d, l_d, n_d;
+wire          r_u, r_l, r_v, r_r, p_u, p_l, p_v, p_r, l_u, l_l, l_v, l_r, n_u, n_l, n_v, n_r;
+wire [9:0]    r_dest, p_dest, l_dest, n_dest;
 
 d9isp_csi2rx #(.PPC(PPC), .DT(43), .AW(AW)) u_csi (
     .rxbyteclkhs(rxbyteclkhs), .cl_stopstate(cl_stopstate), .cl_rxclkactivehs(cl_rxclkactivehs), .cl_enable(),
@@ -92,11 +104,40 @@ d9isp_dpc #(.PPC(PPC), .FLUSH_DEFAULT(FLUSH)) u_dpc (
 );
 assign dpc_rows   = u_dpc.size_h;
 assign dpc_frames = u_dpc.frame_cnt;
+assign dpc_late   = u_dpc.st_late;
+
+d9isp_lsc #(.PPC(PPC)) u_lsc (
+    .aclk(video_aclk), .aresetn(video_aresetn),
+    .s_axis_tdata(p_d), .s_axis_tuser(p_u), .s_axis_tdest(p_dest), .s_axis_tlast(p_l),
+    .s_axis_tvalid(p_v), .s_axis_tready(p_r),
+    .m_axis_tdata(l_d), .m_axis_tuser(l_u), .m_axis_tdest(l_dest), .m_axis_tlast(l_l),
+    .m_axis_tvalid(l_v), .m_axis_tready(l_r),
+    .s_axi_awaddr(15'd0), .s_axi_awvalid(1'b0), .s_axi_awready(), .s_axi_wdata(32'd0), .s_axi_wstrb(4'd0),
+    .s_axi_wvalid(1'b0), .s_axi_wready(), .s_axi_bresp(), .s_axi_bvalid(), .s_axi_bready(1'b1),
+    .s_axi_araddr(15'd0), .s_axi_arvalid(1'b0), .s_axi_arready(), .s_axi_rdata(), .s_axi_rresp(), .s_axi_rvalid(),
+    .s_axi_rready(1'b1)
+);
+
+d9isp_bnr #(.PPC(PPC)) u_bnr (
+    .aclk(video_aclk), .aresetn(video_aresetn),
+    .s_axis_tdata(l_d), .s_axis_tuser(l_u), .s_axis_tdest(l_dest), .s_axis_tlast(l_l),
+    .s_axis_tvalid(l_v), .s_axis_tready(l_r),
+    .m_axis_tdata(n_d), .m_axis_tuser(n_u), .m_axis_tdest(n_dest), .m_axis_tlast(n_l),
+    .m_axis_tvalid(n_v), .m_axis_tready(n_r),
+    .s_axi_awaddr(bn_awaddr), .s_axi_awvalid(bn_awvalid), .s_axi_awready(bn_awready), .s_axi_wdata(bn_wdata),
+    .s_axi_wstrb(4'hF), .s_axi_wvalid(bn_wvalid), .s_axi_wready(bn_wready), .s_axi_bresp(), .s_axi_bvalid(),
+    .s_axi_bready(1'b1),
+    .s_axi_araddr(8'd0), .s_axi_arvalid(1'b0), .s_axi_arready(), .s_axi_rdata(), .s_axi_rresp(), .s_axi_rvalid(),
+    .s_axi_rready(1'b1)
+);
+assign bnr_rows   = u_bnr.size_h;
+assign bnr_frames = u_bnr.frame_cnt;
+assign bnr_late   = u_bnr.st_late;
 
 d9isp_demosaic #(.PPC(PPC), .TDEST_W(10)) u_dmsc (
     .ap_clk(video_aclk), .ap_rst_n(video_aresetn),
-    .s_axis_video_tdata(p_d), .s_axis_video_tuser(p_u), .s_axis_video_tdest(p_dest), .s_axis_video_tlast(p_l),
-    .s_axis_video_tvalid(p_v), .s_axis_video_tready(p_r),
+    .s_axis_video_tdata(n_d), .s_axis_video_tuser(n_u), .s_axis_video_tdest(n_dest), .s_axis_video_tlast(n_l),
+    .s_axis_video_tvalid(n_v), .s_axis_video_tready(n_r),
     .m_axis_video_tdata(), .m_axis_video_tkeep(), .m_axis_video_tstrb(), .m_axis_video_tid(), .m_axis_video_tdest(),
     .m_axis_video_tuser(m_tuser), .m_axis_video_tlast(m_tlast), .m_axis_video_tvalid(m_tvalid),
     .m_axis_video_tready(m_tready),

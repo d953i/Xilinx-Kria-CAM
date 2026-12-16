@@ -41,6 +41,10 @@ if {![info exists DPC]} { set DPC 1 }
 # pipelines; needs AE_AWB 1. 0 = without it.
 if {![info exists LSC]} { set LSC 1 }
 
+# Bayer noise reduction (sources/isp/d9isp_bnr.v, docs/ISP_BNR.md) after the LSC (or the DPC / receiver) in both raw
+# pipelines; needs AE_AWB 1. 0 = without it.
+if {![info exists BNR]} { set BNR 1 }
+
 # 10-bit demosaic + gamma LUT; the data is cut to 8 bits only after the gamma LUT, IAS-AR1335 only
 # (0 = cut RAW10 to RAW8 before the demosaic, as before)
 if {![info exists ISP_10BIT]} { set ISP_10BIT 1 }
@@ -934,6 +938,16 @@ if {$::IAS_PIPE && ($::AE_AWB == 1)} {
         connect_isp_lite isp_lsc_0 s_axi
         set raw_out isp_lsc_0/m_axis
     }
+    if {$::BNR} {
+        create_bd_cell -type module -reference d9isp_bnr isp_bnr_0
+        set_property -dict [list CONFIG.PPC $isp_ppc CONFIG.BPC 10 CONFIG.MAX_COLS $::ISP_MAX_COLS CONFIG.URAM 1 \
+            CONFIG.TUSER_W 1 CONFIG.TDEST_W 10] [get_bd_cells isp_bnr_0]
+        connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins isp_bnr_0/aclk]
+        connect_bd_net [get_bd_pins isp_reset/peripheral_aresetn] [get_bd_pins isp_bnr_0/aresetn]
+        connect_bd_intf_net [get_bd_intf_pins $raw_out] [get_bd_intf_pins isp_bnr_0/s_axis]
+        connect_isp_lite isp_bnr_0 s_axi
+        set raw_out isp_bnr_0/m_axis
+    }
     connect_bd_intf_net [get_bd_intf_pins $raw_out] [get_bd_intf_pins isp_awb_0/s_axis]
     connect_bd_intf_net [get_bd_intf_pins isp_awb_0/m_axis] [get_bd_intf_pins isp_ae_0/s_axis]
     connect_bd_intf_net [get_bd_intf_pins isp_ae_0/m_axis] [get_bd_intf_pins axis_subset_conv0/S_AXIS]
@@ -1171,6 +1185,17 @@ if {$::RPI_PIPE} {
         connect_bd_intf_net [get_bd_intf_pins $rpi_out] [get_bd_intf_pins isp_lsc_rpi/s_axis]
         set rpi_out isp_lsc_rpi/m_axis
     }
+    if {$::BNR} {
+        create_bd_cell -type module -reference d9isp_bnr isp_bnr_rpi
+        set_property -dict [list CONFIG.PPC $rp CONFIG.BPC 10 CONFIG.MAX_COLS $::ISP_MAX_COLS CONFIG.URAM 1 \
+            CONFIG.TUSER_W 1 CONFIG.TDEST_W 10] [get_bd_cells isp_bnr_rpi]
+        connect_bd_net $rclk [get_bd_pins isp_bnr_rpi/aclk]
+        connect_bd_net $rrst [get_bd_pins isp_bnr_rpi/aresetn]
+        connect_isp_lite isp_bnr_rpi s_axi
+        lappend rpi_cells [get_bd_cells isp_bnr_rpi]
+        connect_bd_intf_net [get_bd_intf_pins $rpi_out] [get_bd_intf_pins isp_bnr_rpi/s_axis]
+        set rpi_out isp_bnr_rpi/m_axis
+    }
     connect_bd_intf_net [get_bd_intf_pins $rpi_out] [get_bd_intf_pins isp_awb_rpi/s_axis]
     foreach {from to} {isp_awb_rpi/m_axis isp_ae_rpi/s_axis
                        isp_ae_rpi/m_axis v_demosaic_rpi/s_axis_video  v_demosaic_rpi/m_axis_video isp_ccm_rpi/s_axis
@@ -1267,7 +1292,7 @@ if {$isp_split} {
     # cells of the ISP clock domain (stream order) and the stream output of the last one
     set fast {}
     set cross_from {}
-    foreach {cell out} {mipi_csi2_rx_subsyst_0 video_out isp_dpc_0 m_axis isp_lsc_0 m_axis isp_awb_0 m_axis isp_ae_0 m_axis} {
+    foreach {cell out} {mipi_csi2_rx_subsyst_0 video_out isp_dpc_0 m_axis isp_lsc_0 m_axis isp_bnr_0 m_axis isp_awb_0 m_axis isp_ae_0 m_axis} {
         if {[llength [get_bd_cells -quiet $cell]]} { lappend fast $cell; set cross_from $cell/$out }
     }
     if {$isp_fast_dmsc} {
@@ -1407,7 +1432,7 @@ if {$fb_split} {
 if {[llength [get_bd_cells -quiet isp_awb_0]]} {
     lappend isp_extra_cells [get_bd_cells isp_awb_0] [get_bd_cells isp_ae_0]
 }
-foreach c {isp_dpc_0 isp_lsc_0 isp_lite} {
+foreach c {isp_dpc_0 isp_lsc_0 isp_bnr_0 isp_lite} {
     if {[llength [get_bd_cells -quiet $c]]} { lappend isp_extra_cells [get_bd_cells $c] }
 }
 
@@ -1750,6 +1775,9 @@ if { ($::CAMERA == "RPI-IMX219") || $::IAS_PIPE} {
     if {[llength [get_bd_cells -quiet ISP/isp_lsc_0]]} {
         assign_bd_address -offset 0xB0090000 -range 32K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_lsc_0/s_axi/reg0] -force
     }
+    if {[llength [get_bd_cells -quiet ISP/isp_bnr_0]]} {
+        assign_bd_address -offset 0xB00A0000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_bnr_0/s_axi/reg0] -force
+    }
 
     # Second camera (DUAL-AR1335), fixed for the device tree (_build_scripts ar1335-dual.dts):
     # CSI-2 RX 0xB0020000 (HPM1, next to the IAS1 one at 0xB0010000), frame buffer 0xA00A0000, scaler 0xA00C0000
@@ -1791,6 +1819,9 @@ if { ($::CAMERA == "RPI-IMX219") || $::IAS_PIPE} {
         }
         if {[llength [get_bd_cells -quiet ISP2/isp_lsc_rpi]]} {
             assign_bd_address -offset 0xB0190000 -range 32K -target_address_space /cpu/Data [get_bd_addr_segs ISP2/isp_lsc_rpi/s_axi/reg0] -force
+        }
+        if {[llength [get_bd_cells -quiet ISP2/isp_bnr_rpi]]} {
+            assign_bd_address -offset 0xB01A0000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP2/isp_bnr_rpi/s_axi/reg0] -force
         }
         assign_bd_address -target_address_space /ISP2/v_frmbuf_wr_rpi/m_axi_mm_video [get_bd_addr_segs cpu/SAXIGP0/HPC0_DDR_LOW] -force
         foreach rpi_seg {HPC0_QSPI HPC0_DDR_HIGH HPC0_LPS_OCM} {
