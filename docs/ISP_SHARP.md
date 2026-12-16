@@ -79,7 +79,24 @@ UltraRAM output register; none in the filter.
 
 ## On the KV260
 
-Board build `Kria-TRIPLE-CAM_shp`: pending.
+2026-12-16, `Kria-TRIPLE-CAM_shp` (sharpening in both raw pipelines; WNS +0.022 / WHS +0.010 ns, all constraints
+met, 0 critical warnings; BIN md5 d347041e, DTB c25eec57 = the `_byp` one plus the two isp_sharp nodes), test
+`M:\kria_isp_check\sharp\kv_shp_test.sh`, check `shp_check.py` on u4x:
+
+- Both blocks answer (ID 0x53485031) and are bypassed after boot with FLUSH 98304 and the default settings.
+- IAS1 test patterns 2 and 3 at 4208 x 3120 (XR30, gamma and scaler bypassed): every frame the same md5. Against the
+  model of the bypassed frames 0 of 13.1 M pixels differ, with the defaults (71760 / 166136 pixels changed) and with
+  STRENGTH 255, THRESH 0, LIMIT 1023 (149760 / 4.29 M). CHANGED and SIZE (4208 x 3120) equal the model's. The
+  counters have to be read while streaming: stopping the stream cuts the last frame (first run: SIZE 1675 rows, CHANGED
+  in proportion).
+- Switched on while streaming (`configure_sharp.sh`, IAS1 and RPi): 30.01 / 9.17 / 9.00 fps, whole frames (4208 x 3120,
+  4656 x 3496), no LATE, no kernel message.
+- 10 min soak and 30 start/stop cycles with sharpening on in both pipelines (`kv_p1_soak.sh 10 30`): 17998 / 5398 /
+  5196 frames (30.00 / 9.00 / 8.66 fps), 0 failures, no receiver error bit while streaming (IAS1 bit 18 at the first
+  read, as in every soak since `_cdc`); afterwards both blocks still on, 20777 / 5732 frames, whole sizes.
+
+Not done yet: tuning the strength on real pictures (with the colour chart session); following the AE's gain with the
+coring threshold.
 
 ## Simulation
 
