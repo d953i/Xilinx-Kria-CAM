@@ -135,9 +135,11 @@ if {![info exists FRMBUF_CLK_MHZ]} { set FRMBUF_CLK_MHZ 300 }
 if {![info exists FRMBUF]} { set FRMBUF own }
 
 # Timing margin (docs/ISP_PLAN.md, "Timing margin"): extra setup uncertainty in ns on the PL clocks (cpu_clk) while
-# placing (and phys_opt) and while routing; it is taken off again before the final timing report. Vivado stops
-# optimizing once every path meets its constraint, so without it a build ends near WNS 0 however much room the design
-# has. {0 0} = off. While it is on, the intermediate WNS in the log is lower than the real one by these values.
+# placing (and phys_opt) and while routing; it is taken off again after post-route phys_opt, before the bitstream.
+# Vivado stops optimizing once every path meets its constraint, so without it a build ends near WNS 0 however much
+# room the design has. {0 0} = off. While it is on, the WNS in the log and in the routed / postroute_physopted reports
+# is lower than the real one by these values; the real timing is impl_1/bd_wrapper_timing_summary_real.rpt
+# ("TIMING_REAL" lines in runme.log).
 if {![info exists TIMING_EXTRA]} { set TIMING_EXTRA {0.25 0.20} }
 
 # Appended to the project name Kria-<CAMERA> (and its folder) to keep test builds apart from the main one,
@@ -1938,6 +1940,16 @@ if {[lindex $::TIMING_EXTRA 0] > 0 || [lindex $::TIMING_EXTRA 1] > 0} {
         puts $fh "    foreach d \$extra_clks { if {\$c ne \$d} { set_clock_uncertainty -setup $ns -from \$c -to \$d } }"
         puts $fh "}"
         puts $fh "puts \"TIMING_EXTRA: $ns ns on \[join \$extra_clks {, }\]\""
+        if {$hook eq "off"} {
+            # Vivado writes the step's reports (bd_wrapper_timing_summary_routed / _postroute_physopted.rpt) before
+            # this hook: those still contain the extra uncertainty (UU in the path reports). The real timing:
+            puts $fh "report_timing_summary -max_paths 10 -report_unconstrained -warn_on_violation -file bd_wrapper_timing_summary_real.rpt"
+            puts $fh "foreach c \$extra_clks {"
+            puts $fh "    set p \[get_timing_paths -quiet -setup -group \$c -max_paths 1 -nworst 1\]"
+            puts $fh "    if {\[llength \$p\]} { puts \[format {TIMING_REAL %-24s WNS %6.3f} \[get_property NAME \$c\] \[get_property SLACK \$p\]\] }"
+            puts $fh "}"
+            puts $fh "puts \"TIMING_REAL WNS \[get_property SLACK \[get_timing_paths -setup\]\] WHS \[get_property SLACK \[get_timing_paths -hold\]\] (bd_wrapper_timing_summary_real.rpt)\""
+        }
         close $fh
         set_property $step $hook_file [get_runs impl_1]
     }

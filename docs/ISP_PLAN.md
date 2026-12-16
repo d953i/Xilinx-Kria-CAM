@@ -356,7 +356,7 @@ raw-domain filters share the 5x5 window `d9isp_win5.v`.
 | Defect pixel correction: **d9isp_dpc** (ISP_DPC.md), dynamic, 8 same-colour neighbours in 5x5; on the board 2026-12-15 | before d9isp_awb | hot pixels show in low light and long exposures | zynqmp-demo isp_dpc (MIT), Infinite RM |
 | Lens shading correction: **d9isp_lsc** (ISP_LSC.md), 4 grids of 32 x 32 gains, bilinear; **done, on the board 2026-12-15** (`Kria-TRIPLE-CAM_lsc`, WNS +0.026 ns): flat table = bypass, a random test table bit-exact against the model on the IAS1 test patterns (0 of 16.2 M pixels differ), 10 min soak + 30 start/stop cycles with test tables loaded: 0 failures, no error bit, 0 line buffer messages; calibration tool `scripts/lsc_calibrate.py`, real flat-field calibration not done yet | after DPC | corner fall-off of the IAS module; needs a flat-field calibration (with the colour chart session) | xk-isp lsc (MIT), Vitis Vision |
 | Bayer noise reduction: **d9isp_bnr** ([ISP_BNR.md](ISP_BNR.md)), range-weighted mean of the 8 same-colour neighbours in 5x5, weight from the distance in noise units (two 16-entry tables), fixed denominator; **on the board 2026-12-15** (`Kria-TRIPLE-CAM_bnr2`, WNS +0.207 ns, soak passed): bit-exact against the model on the IAS1 test patterns (0 of 3.1 M changed pixels differ, default and strong tables); its FLUSH must exceed the DPC's (16384 dropped two rows per frame; now 32768, shown in the chain simulation tb_raw_chain with LSC and BNR); default noise model from the DPC measurements, no tuning on real low-light pictures yet | after LSC, before AWB | IAS1 low-light noise; Malvar-He-Cutler keeps noise (sharper than v_demosaic) | Infinite RM (green-guided), zynqmp-demo isp_bnr (MIT) |
-| Sharpening: **d9isp_sharp** ([ISP_SHARP.md](ISP_SHARP.md)), unsharp mask on Y = (R + 2G + B) / 4 with a 5x5 Gaussian, coring, strength, limit, the same amount added to R, G, B; sims bit-exact (PPC 1/2/4, 8 and 10 bit) and in the raw chain behind the demosaic (FLUSH 98304, above DPC + BNR), OOC +0.266 ns at 400 MHz; **on the board 2026-12-16** (`Kria-TRIPLE-CAM_shp`, WNS +0.022 ns, soak passed): bit-exact against the model on the IAS1 test patterns (0 of 13.1 M pixels differ, default and strong settings), whole frames in both pipelines; strength not tuned on real pictures yet | after gamma, before the scaler | restores detail after noise reduction | Infinite RM, xk-isp ee (MIT) |
+| Sharpening: **d9isp_sharp** ([ISP_SHARP.md](ISP_SHARP.md)), unsharp mask on Y = (R + 2G + B) / 4 with a 5x5 Gaussian, coring, strength, limit, the same amount added to R, G, B; sims bit-exact (PPC 1/2/4, 8 and 10 bit) and in the raw chain behind the demosaic (FLUSH 98304, above DPC + BNR), OOC +0.266 ns at 400 MHz; **on the board 2026-12-16** (`Kria-TRIPLE-CAM_shp`, real WNS +0.222 ns, soak passed): bit-exact against the model on the IAS1 test patterns (0 of 13.1 M pixels differ, default and strong settings), whole frames in both pipelines; strength not tuned on real pictures yet | after gamma, before the scaler | restores detail after noise reduction | Infinite RM, xk-isp ee (MIT) |
 | Bayer-safe crop | after the CSI-2 receiver | sensor modes with dark/invalid border columns, ROI | zynqmp-demo vip_crop |
 | Statistics for the tuning tools (histograms per channel) | d9isp_awb / d9isp_ae | calibration and AE/AWB tuning | zynqmp-demo isp_stat_* |
 | Per-channel black level | in d9isp_awb | one level today; the sensor pedestal is the same on all four channels, so only if measurements show a difference | mini-isp, zynqmp-demo |
@@ -364,8 +364,9 @@ raw-domain filters share the 5x5 window `d9isp_win5.v`.
 
 ### Timing margin
 
-Started and stopped on 2026-12-15, before lens shading: the d9isp_dpc build met timing with only +0.002 ns (WNS).
-**State: changes in the sources, simulated, not built and not on the board.** The board still runs the d9isp_dpc build.
+Started on 2026-12-15, before lens shading: the d9isp_dpc build met timing with only +0.002 ns (WNS).
+**State 2026-12-16: the changes below are in every build since `_cdc` and on the board; the real margin of `_shp`
+is +0.222 ns (see Reports below).**
 
 What limited it (`Kria-TRIPLE-CAM_dpc`, 127 endpoints below 0.15 ns), and what was changed:
 
@@ -376,11 +377,31 @@ What limited it (`Kria-TRIPLE-CAM_dpc`, 127 endpoints below 0.15 ns), and what w
 | d9isp_seq_alu (AWB, AE): counter -> result, 5 levels | saturation decided one clock earlier | AWB +0.479, AE +0.362 ns |
 | d9isp_afifo with 2^12 words: chain of four block RAMs, 2.15 ns | `cascade_height = 1`, same RAM count | +0.509 ns |
 | d9isp_scaler: UltraRAM output straight into the 8:1 tap select; per-lane copies merged | `keep` on the last output register and on the copies; coefficients one clock later, one copy per filter | +0.304 ns |
-| Vivado stops optimizing once timing is met | `TIMING_EXTRA` (default `{0.25 0.20}`): extra setup uncertainty while placing / routing, removed before the final report. **The hooks have not run in a build yet**; `{0 0}` turns them off | - |
+| Vivado stops optimizing once timing is met | `TIMING_EXTRA` (default `{0.25 0.20}`): extra setup uncertainty while placing / routing, removed after post-route phys_opt; on in every build since `_cdc`; `{0 0}` turns them off | - |
 
 The extra uncertainty alone (0.15 / 0.10, old sources, place and route only) gave WNS +0.097 ns, limited by the RAM
 chain that is now gone. Simulations of all changed cores: 18 of 18 runs pass (test_gamma.py: the interrupt falls one clock
 after the write response, as in the other cores).
+
+**Reports, 2026-12-16.** Vivado writes a step's reports before its TCL.POST hook, so `bd_wrapper_timing_summary_routed`
+and `_postroute_physopted.rpt` of every build since `_cdc` still contain the extra 0.20 ns (UU in the path reports): the
+WNS recorded for those builds (`_ae2` +0.015, `_lsc` +0.026, `_shp` +0.022, ...) is the WNS with the extra uncertainty,
+not the real one. The bitstream is written after the hook, with the real constraints. Real timing of `_shp`
+(`M:\kria_isp_check\timing\real.tcl` on the post-route checkpoint, extra uncertainty removed):
+
+| Clock | WNS |
+|---|---|
+| clk_out1, 200 MHz (D-PHY cores) | +0.800 ns |
+| clk_out2, 200 MHz (AXI interconnects, RPi pipeline) | +0.421 ns |
+| clk_out3, 400 MHz (IAS1 ISP) | +0.245 ns |
+| clk_out4, 300 MHz (frame buffer writers, memory crossbar) | +0.222 ns |
+
+WHS +0.010 ns; no endpoint under 0.15 ns. The worst paths are spread over several blocks, none far ahead: the IAS1
+frame buffer writer's address adder (14 levels, 8 of them carry) and its line FIFO into the crossbar's data FIFO at
+300 MHz, the demosaic's column / row counters, d9isp_ae (`e_next`), the scaler's line counter and d9isp_lsc at
+400 MHz (+0.245 to +0.27 ns). `create_project.tcl` now has the "off" hook write the real report as well:
+`impl_1/bd_wrapper_timing_summary_real.rpt`, and `TIMING_REAL` lines (per clock and overall WNS / WHS) in `runme.log`;
+tried on the `_shp` checkpoint (`M:\kria_isp_check\timing\hook_test.tcl`): the same numbers.
 
 ### Clock crossings
 

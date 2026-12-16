@@ -79,8 +79,8 @@ UltraRAM output register; none in the filter.
 
 ## On the KV260
 
-2026-12-16, `Kria-TRIPLE-CAM_shp` (sharpening in both raw pipelines; WNS +0.022 / WHS +0.010 ns, all constraints
-met, 0 critical warnings; BIN md5 d347041e, DTB c25eec57 = the `_byp` one plus the two isp_sharp nodes), test
+2026-12-16, `Kria-TRIPLE-CAM_shp` (sharpening in both raw pipelines; WNS +0.222 / WHS +0.010 ns real, +0.022 in the
+report with the extra uncertainty of TIMING_EXTRA (ISP_PLAN.md, Timing margin), 0 critical warnings; BIN md5 d347041e, DTB c25eec57 = the `_byp` one plus the two isp_sharp nodes), test
 `M:\kria_isp_check\sharp\kv_shp_test.sh`, check `shp_check.py` on u4x:
 
 - Both blocks answer (ID 0x53485031) and are bypassed after boot with FLUSH 98304 and the default settings.
