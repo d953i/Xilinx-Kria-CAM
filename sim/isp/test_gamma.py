@@ -398,3 +398,12 @@ async def bypass(dut):
         compare(got, (img >> (IN_BPC - OUT_BPC)) if prev else model(img, luts), f"frame {f} (bypass {prev})")
         v = await axil_read(dut, BYPASS)
         assert v == ((prev << 8) | req), f"frame {f}: BYPASS reads {v:#x}"
+    # the request survives ap_rst_n (the driver's stream reset), as the tables do
+    await axil_write(dut, BYPASS, 1)
+    await b.reset()
+    assert await axil_read(dut, BYPASS) == 0x101, "BYPASS kept over ap_rst_n"
+    await configure(dut, w, h)
+    img = rand_img(h, w)
+    await b.send_beats(b.frame_beats(img))
+    await b.wait_beats(h * w // PPC)
+    compare(b.take_frame(h, w), img >> (IN_BPC - OUT_BPC), "bypassed frame after ap_rst_n")

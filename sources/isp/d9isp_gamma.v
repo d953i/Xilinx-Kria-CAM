@@ -28,7 +28,8 @@
 // AP_CTRL: [0] ap_start, [1] ap_done (clear on read), [2] ap_idle, [7] auto_restart. GIE 0x04, IER 0x08, ISR 0x0C.
 // Own addition (no v_gamma_lut register, the driver does not use it): BYPASS 0x78, [0] requested (1: no table, each
 // component's OUT_BPC MSBs pass unchanged), [8] in effect (read only). Taken at each frame start (SOF), so a frame
-// is never half bypassed; out of reset BYPASS_DEFAULT (0: the tables are used, as the driver expects).
+// is never half bypassed; after configuration BYPASS_DEFAULT (0: the tables are used, as the driver expects). Like the
+// tables, the request survives ap_rst_n (the driver pulses it at stream on / off), so it can be set before streaming.
 //
 // Pipeline (no clock enable, d9isp_axis_stage.v): input slice -> table address -> RAM (2 cycles, output register)
 // -> pixel register -> output FIFO.
@@ -115,7 +116,8 @@ reg  [1:0]  ier, isr;
 reg  [15:0] c_width, c_height, c_format;
 reg         frame_on;
 wire        frame_end;
-reg         c_bypass, act_bypass;               // BYPASS requested / in effect (taken at SOF)
+reg         c_bypass = BYPASS_DEFAULT[0];       // BYPASS requested (not reset: kept over the driver's stream reset)
+reg         act_bypass;                         // in effect (taken at SOF)
 
 reg         lut_pend;                           // a table write waits for a free RAM slot
 reg  [1:0]  lut_ch;                             // 0..2
@@ -135,7 +137,7 @@ always @(posedge ap_clk) begin
         s_axi_CTRL_arready <= 1'b0; s_axi_CTRL_rvalid <= 1'b0; s_axi_CTRL_rdata <= 32'd0; rd_pend <= 1'b0;
         rd_idx <= 11'd0; wr_en <= 1'b0; wr_idx <= 11'd0; wr_data <= 32'd0;
         ap_start <= 1'b0; ap_done <= 1'b0; auto_restart <= 1'b0; gie <= 1'b0; ier <= 2'd0; isr <= 2'd0;
-        c_width <= 16'd0; c_height <= 16'd0; c_format <= 16'd0; c_bypass <= BYPASS_DEFAULT[0];
+        c_width <= 16'd0; c_height <= 16'd0; c_format <= 16'd0;
         lut_pend <= 1'b0; lut_ch <= 2'd0; lut_wa <= {WAW{1'b0}}; lut_lo <= 16'd0; lut_hi <= 16'd0;
     end else begin
         // ---- frame events
@@ -247,7 +249,7 @@ assign frame_end = s_pix && ((frame_on && i_sof && row != 16'd0) || (i_eol && ro
 
 always @(posedge ap_clk) begin
     if (rst) begin
-        frame_on <= 1'b0; row <= 16'd0; act_bypass <= BYPASS_DEFAULT[0];
+        frame_on <= 1'b0; row <= 16'd0; act_bypass <= c_bypass;
     end else if (s_pix) begin
         if (i_sof) begin row <= 16'd0; act_bypass <= c_bypass; end
         if (i_eol && row_last) begin

@@ -81,7 +81,7 @@ entries until the table is complete. Table reads over AXI return 0.
 | 0x10 | WIDTH | [15:0] stored only |
 | 0x18 | HEIGHT | [15:0] lines per frame |
 | 0x20 | VIDEO_FORMAT | [15:0] stored only (the driver writes 0, RGB) |
-| 0x78 | BYPASS | own addition (the driver does not use it): [0] requested (1: no table, each component's OUT_BPC MSBs pass unchanged), [8] in effect (read only). Taken at each frame start (SOF), so a frame is never half bypassed. Out of reset 0 (BYPASS_DEFAULT): the tables are used, as the driver expects. |
+| 0x78 | BYPASS | own addition (the driver does not use it): [0] requested (1: no table, each component's OUT_BPC MSBs pass unchanged), [8] in effect (read only). Taken at each frame start (SOF), so a frame is never half bypassed. After configuration 0 (BYPASS_DEFAULT): the tables are used, as the driver expects. Like the tables, the request survives ap_rst_n (pulsed by the driver at stream on / off), so it can be set before streaming. |
 | 0x800 | LUT 0 (red) | 512 words (IN_BPC 10), write only |
 | 0x1000 | LUT 1 (green) | as LUT 0 |
 | 0x1800 | LUT 2 (blue) | as LUT 0 |
@@ -110,7 +110,12 @@ routed, 2.5 ns): PPC 4 WNS +0.465 ns (worst: address stage -> RAM address, 1 lev
 
 BYPASS (2026-12-16): test `bypass` (frames alternate, a write mid-frame waits for the next SOF), 7 of 7 at PPC 1, 2, 4
 and OUT_BPC 10. Out of context at 400 MHz (4 ppc, 10 -> 10 bit, `M:\kria_isp_check\bypass\gs_ooc.tcl`): WNS +0.318 ns, the
-bypass registers +1.05 ns. Not on the board yet.
+bypass registers +1.05 ns. On the KV260 2026-12-16 (`Kria-TRIPLE-CAM_byp`, WNS +0.215 ns, `M:\kria_isp_check\bypass\kv_byp_test.sh`): BYPASS 0 after
+boot; IAS1 test patterns 2 / 3 at 4208 x 3120 XR30 bypassed give the same frames at driver gamma 1.0 and 2.2 (tables
+not used), the tables at 2.2 change 11.5 M / 13.0 M of 13.1 M pixels; written before streaming the setting holds
+through the driver's stream reset; switched on while streaming in both pipelines, the frame rates stay (30.01 / 9.00
+fps). 10 min soak and 30 start/stop cycles with BYPASS on in all five cores
+(`kv_p1_soak.sh 10 30`): 17998 / 5398 / 5178 frames, 0 failures, BYPASS still 0x101 everywhere afterwards.
 
 ## Board results
 

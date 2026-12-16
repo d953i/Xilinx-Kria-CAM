@@ -229,7 +229,7 @@ schedule for the HLS core; d9isp_scaler derives it from PIXELRATE and ignores th
 | 0x20028 | V LINERATE | HEIGHTIN x 65536 / HEIGHTOUT |
 | 0x20030 | V COLORMODE | 0 RGB in |
 | 0x20040 | V frames dropped | own addition, read only: frames dropped at the input (Frame drop above); 0 after aresetn_ctrl |
-| 0x20078 | BYPASS | own addition (the driver does not use it): [0] requested, [8] in effect (read only). Bypassed, both filters take the identity row (tap 2 = 4096) instead of the tables: at 1:1 every pixel passes unchanged, scaled each output pixel is the input pixel at its position (nearest, rounded down). Colour conversion and output format stay as configured. Taken at each frame start. Out of reset 0 (BYPASS_DEFAULT): filtered, as the driver expects. |
+| 0x20078 | BYPASS | own addition (the driver does not use it): [0] requested, [8] in effect (read only). Bypassed, both filters take the identity row (tap 2 = 4096) instead of the tables: at 1:1 every pixel passes unchanged, scaled each output pixel is the input pixel at its position (nearest, rounded down). Colour conversion and output format stay as configured. Taken at each frame start. After configuration 0 (BYPASS_DEFAULT): filtered, as the driver expects. Like the coefficients, the request survives aresetn_ctrl (pulsed by the driver at stream off), so it can be set before streaming. |
 | 0x20800 | V coefficients | as H, write only |
 
 Sizes, rates and colour modes are taken at each frame start; coefficient writes take effect at once (the driver
@@ -301,7 +301,13 @@ BYPASS (2026-12-16): test `bypass` (identity row at 1:1, scaled and with RGB -> 
 mid-frame waits for the next frame), 15 of 15 at PPC 1, 2, 4 and 8 bit; test_scaler422 6 of 6 at PPC 2 and 4. Out of
 context at 400 MHz (4 ppc, 10 bit, `M:\kria_isp_check\bypass\gs_ooc.tcl`): WNS +0.180 ns (worst path in the
 horizontal lane schedule, not in the bypass); coefficient registers with the bypass mux +0.302 (H) / +0.366 (V) ns.
-Not on the board yet.
+On the KV260 2026-12-16 (`Kria-TRIPLE-CAM_byp`, WNS +0.215 ns, `M:\kria_isp_check\bypass\kv_byp_test.sh` +
+`byp_check.py`): BYPASS 0 after boot; IAS1 test patterns 2 / 3, XR30: bypassed 4208 x 3120 -> 1920 x 1080 (H rate
+0x23111, V rate 0x2E38E) equals the nearest pixel of the bypassed 1:1 frame in every pixel (0 of 2.07 M differ),
+filtered differs; at 1:1 filtered and bypassed are the same (the driver's phase-0 row is the identity). Written before
+streaming the setting holds through the driver's reset; switched on while streaming in all three pipelines, the frame
+rates stay (IAS1 30.01, IAS0 9.17, RPi 9.00 fps). 10 min soak and 30 start/stop cycles with BYPASS on in all five cores
+(`kv_p1_soak.sh 10 30`): 17998 / 5398 / 5178 frames, 0 failures, BYPASS still 0x101 everywhere afterwards.
 
 ## Board results
 

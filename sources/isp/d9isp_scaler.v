@@ -41,7 +41,8 @@
 //           BYPASS 0x78: [0] requested, [8] in effect (read only). Bypassed, both filters take the identity row
 //           (tap 2 = 4096) instead of the tables: at 1:1 every pixel passes unchanged, otherwise each output pixel is
 //           the input pixel at its position (nearest, rounded down). Colour conversion and output format stay as
-//           configured. Taken at each frame start; out of reset BYPASS_DEFAULT (0: filtered, as the driver expects).
+//           configured. Taken at each frame start; after configuration BYPASS_DEFAULT (0: filtered, as the driver
+//           expects). Like the coefficients, the request survives aresetn_ctrl (pulsed by the driver at stream off).
 // AP_CTRL: [0] ap_start, [1] ap_done (clear on read), [2] ap_idle, [7] auto_restart. A frame starts at an SOF beat
 // while both cores are started and GPIO [0] is set (before that the SOF beat waits); beats outside a frame are
 // dropped. A frame whose SOF cuts the previous frame short while more than WAIT_LINES output lines of that one
@@ -164,7 +165,8 @@ reg  [31:0] h_rate, v_rate;
 reg  [31:0] gpio_d, gpio_t;
 reg         frame_on;
 reg  [31:0] v_dropped;                      // frames dropped at the input (0x20040)
-reg         c_bypass, act_bypass;           // BYPASS (0x20078) requested / in effect (taken at the frame start)
+reg         c_bypass = BYPASS_DEFAULT[0];   // BYPASS (0x20078) requested (not reset: kept over the driver's reset)
+reg         act_bypass;                     // in effect (taken at the frame start)
 wire        frame_start, frame_end, frame_skip;
 // a read: rd_idx is set with ARREADY (A), valid from A+1; rd_data is registered (valid A+2) and taken into
 // RDATA at the end of A+2 (d9isp_axil_regs). AP_CTRL's ap_done is cleared at that point too (rd_cap2).
@@ -183,7 +185,7 @@ always @(posedge clk) begin
         h_height <= 16'd0; h_win <= 16'd0; h_wout <= 16'd0; h_cm <= 8'd0; h_cmo <= 8'd0; h_rate <= 32'd0;
         v_hin <= 16'd0; v_width <= 16'd0; v_hout <= 16'd0; v_cm <= 8'd0; v_rate <= 32'd0;
         gpio_d <= 32'd0; gpio_t <= 32'd0; frame_on <= 1'b0; v_dropped <= 32'd0;
-        c_bypass <= BYPASS_DEFAULT[0]; act_bypass <= BYPASS_DEFAULT[0];
+        act_bypass <= c_bypass;
     end else begin
         if (frame_skip) v_dropped <= v_dropped + 32'd1;
         if (rd_cap2 && rd_hap) h_done <= 1'b0;

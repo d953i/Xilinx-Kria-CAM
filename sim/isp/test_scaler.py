@@ -672,3 +672,9 @@ async def bypass(dut):
         compare(b.take_frame(h_out, w_out), model(img, w_out, h_out, *tab), f"frame {f} (bypass {prev})")
         v = await axil_read(dut, V_BASE + BYPASS)
         assert v == ((prev << 8) | req), f"frame {f}: BYPASS reads {v:#x}"
+    # the request survives aresetn_ctrl (the driver's reset at stream off), as the coefficients do
+    await axil_write(dut, V_BASE + BYPASS, 1)
+    await b.reset()
+    assert await axil_read(dut, V_BASE + BYPASS) == 0x101, "BYPASS kept over aresetn_ctrl"
+    await configure(dut, w_in, h_in, w_out, h_out)
+    await run_frame(b, rand_img(h_in, w_in, rng), w_out, h_out, IDENT, IDENT, tag="bypassed frame after the reset")
