@@ -229,6 +229,7 @@ schedule for the HLS core; d9isp_scaler derives it from PIXELRATE and ignores th
 | 0x20028 | V LINERATE | HEIGHTIN x 65536 / HEIGHTOUT |
 | 0x20030 | V COLORMODE | 0 RGB in |
 | 0x20040 | V frames dropped | own addition, read only: frames dropped at the input (Frame drop above); 0 after aresetn_ctrl |
+| 0x20078 | BYPASS | own addition (the driver does not use it): [0] requested, [8] in effect (read only). Bypassed, both filters take the identity row (tap 2 = 4096) instead of the tables: at 1:1 every pixel passes unchanged, scaled each output pixel is the input pixel at its position (nearest, rounded down). Colour conversion and output format stay as configured. Taken at each frame start. Out of reset 0 (BYPASS_DEFAULT): filtered, as the driver expects. |
 | 0x20800 | V coefficients | as H, write only |
 
 Sizes, rates and colour modes are taken at each frame start; coefficient writes take effect at once (the driver
@@ -296,6 +297,12 @@ by a subtract-and-select per beat.
 With the per-beat schedule the worst paths at 4 ppc are the fanout of the per-clock "take the next beat" decision
 (beat done, input valid, FIFO room) to the beat counter, the lane positions and the input FIFO; at 2 ppc the URAM
 output -> tap select.
+BYPASS (2026-12-16): test `bypass` (identity row at 1:1, scaled and with RGB -> YUV; frames alternate, a write
+mid-frame waits for the next frame), 15 of 15 at PPC 1, 2, 4 and 8 bit; test_scaler422 6 of 6 at PPC 2 and 4. Out of
+context at 400 MHz (4 ppc, 10 bit, `M:\kria_isp_check\bypass\gs_ooc.tcl`): WNS +0.180 ns (worst path in the
+horizontal lane schedule, not in the bypass); coefficient registers with the bypass mux +0.302 (H) / +0.366 (V) ns.
+Not on the board yet.
+
 ## Board results
 
 KV260, 2026-12-07, kernel and device tree unchanged (`devicetree_lock.dtb`, kernel #5). `~/kv_scaler_ab.sh own`

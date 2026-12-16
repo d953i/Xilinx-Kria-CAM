@@ -81,6 +81,7 @@ entries until the table is complete. Table reads over AXI return 0.
 | 0x10 | WIDTH | [15:0] stored only |
 | 0x18 | HEIGHT | [15:0] lines per frame |
 | 0x20 | VIDEO_FORMAT | [15:0] stored only (the driver writes 0, RGB) |
+| 0x78 | BYPASS | own addition (the driver does not use it): [0] requested (1: no table, each component's OUT_BPC MSBs pass unchanged), [8] in effect (read only). Taken at each frame start (SOF), so a frame is never half bypassed. Out of reset 0 (BYPASS_DEFAULT): the tables are used, as the driver expects. |
 | 0x800 | LUT 0 (red) | 512 words (IN_BPC 10), write only |
 | 0x1000 | LUT 1 (green) | as LUT 0 |
 | 0x1800 | LUT 2 (blue) | as LUT 0 |
@@ -106,6 +107,10 @@ All pass for PPC 4, 2, 1 with 10 -> 8 bits, PPC 4 with 10 -> 10 and PPC 2 with 8
 
 Out of context (`M:\kria_isp_check\ooc450\gamma_ooc.tcl`, Vivado 2025.2, xck26-sfvc784-2LV-c, -retiming, placed and
 routed, 2.5 ns): PPC 4 WNS +0.465 ns (worst: address stage -> RAM address, 1 level), PPC 2 +0.486 ns; WHS +0.011 ns.
+
+BYPASS (2026-12-16): test `bypass` (frames alternate, a write mid-frame waits for the next SOF), 7 of 7 at PPC 1, 2, 4
+and OUT_BPC 10. Out of context at 400 MHz (4 ppc, 10 -> 10 bit, `M:\kria_isp_check\bypass\gs_ooc.tcl`): WNS +0.318 ns, the
+bypass registers +1.05 ns. Not on the board yet.
 
 ## Board results
 

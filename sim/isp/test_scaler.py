@@ -632,3 +632,43 @@ async def throughput(dut):
         assert used <= len(beats) + 12 * h_in, used
         await b.wait_beats(b.nbeats(h_out, w_out))
         compare(b.take_frame(h_out, w_out), model(img, w_out, h_out, lz, lz), "throughput frame")
+
+BYPASS = 0x78                                               # own register, in the V block
+IDENT = np.tile(np.array([0, 0, 4096, 0, 0, 0], dtype=np.int64), (64, 1))
+
+
+@cocotb.test()
+async def bypass(dut):
+    """BYPASS: both filters take the identity row (1:1 = the input, scaled = nearest pixel), CSC as configured;
+    taken at the frame start, a write in the middle of a frame waits for the next one."""
+    b = Bench(dut)
+    await b.start()
+    assert await axil_read(dut, V_BASE + BYPASS) == 0, "filtered out of reset"
+    rng = np.random.default_rng(21)
+    cv, ch = random_table(rng), random_table(rng)
+    await axil_write(dut, V_BASE + BYPASS, 1)
+    for (w_in, h_in, w_out, h_out), yuv in [((48, 12, 48, 12), False), ((48, 12, 48, 12), True),
+                                            ((96, 30, 40, 13), False), ((32, 20, 72, 46), True)]:
+        await configure(dut, w_in, h_in, w_out, h_out, cv, ch, yuv=yuv)
+        img = rand_img(h_in, w_in, rng)
+        await run_frame(b, img, w_out, h_out, IDENT, IDENT, yuv=yuv, tag=f"bypass {w_in}x{h_in} -> {w_out}x{h_out}")
+        if (w_in, h_in) == (w_out, h_out) and not yuv:
+            assert np.array_equal(model(img, w_out, h_out, IDENT, IDENT), img)
+    assert await axil_read(dut, V_BASE + BYPASS) == 0x101
+    # per frame: the write lands inside a frame, that frame keeps the setting before
+    w_in, h_in, w_out, h_out = 64, 16, 40, 12
+    await configure(dut, w_in, h_in, w_out, h_out, cv, ch)
+    await axil_write(dut, V_BASE + BYPASS, 0)
+    await run_frame(b, rand_img(h_in, w_in, rng), w_out, h_out, cv, ch, tag="settle")
+    for f, req in enumerate((1, 0, 1, 1, 0)):
+        img = rand_img(h_in, w_in, rng)
+        sender = cocotb.start_soon(b.send_beats(b.frame_beats(img)))
+        await ClockCycles(dut.aclk_axis, 60)
+        prev = (await axil_read(dut, V_BASE + BYPASS)) & 1
+        await axil_write(dut, V_BASE + BYPASS, req)
+        await sender
+        await b.wait_beats(b.nbeats(h_out, w_out))
+        tab = (IDENT, IDENT) if prev else (cv, ch)
+        compare(b.take_frame(h_out, w_out), model(img, w_out, h_out, *tab), f"frame {f} (bypass {prev})")
+        v = await axil_read(dut, V_BASE + BYPASS)
+        assert v == ((prev << 8) | req), f"frame {f}: BYPASS reads {v:#x}"

@@ -54,6 +54,7 @@ module d9isp_scaler_v #
     input  wire [15:0]          cfg_hin,
     input  wire [15:0]          cfg_hout,
     input  wire [31:0]          cfg_rate,   // LINERATE
+input  wire                 cfg_bypass, // identity row instead of the table (latched at the frame start)
     input  wire                 run,        // a frame may start
     output wire                 frame_start,
     output wire                 frame_skip, // an SOF beat dropped with its frame (it cut the previous one short)
@@ -95,6 +96,7 @@ reg  [15:0]  lim_line;                      // the input may write lines < lim_l
 reg  [AWL:0] in_col;                        // beat in the line (saturating)
 reg  [15:0]  f_hin, f_hout, f_nb;
 reg  [31:0]  f_rate;
+reg          f_byp;                         // bypass of the frame (identity row)
 reg          in_ok;                         // in_line < lim_line
 reg          col_ok;                        // in_col < beats per line (and < NBMAX)
 reg          l_last;                        // in_line + 1 == f_hin
@@ -132,7 +134,7 @@ always @(posedge clk) begin
     if (rst) begin
         in_on <= 1'b0; in_any <= 1'b0; in_done <= 1'b0; cut_pend <= 1'b0;
         in_line <= 16'd0; lines_done <= 16'd0; in_last <= 16'd0; in_col <= {(AWL+1){1'b0}};
-        f_hin <= 16'd0; f_hout <= 16'd0; f_nb <= 16'd0; f_rate <= 32'd0;
+        f_hin <= 16'd0; f_hout <= 16'd0; f_nb <= 16'd0; f_rate <= 32'd0; f_byp <= 1'b0;
     end else begin
         if (s_cut)
             cut_pend <= 1'b1;
@@ -141,7 +143,7 @@ always @(posedge clk) begin
         if (s_start) begin
             in_on <= 1'b1; in_any <= 1'b0; in_done <= 1'b0;
             in_line <= 16'd0; lines_done <= 16'd0; in_col <= {(AWL+1){1'b0}};
-            f_hin <= cfg_hin; f_hout <= cfg_hout; f_rate <= cfg_rate;
+            f_hin <= cfg_hin; f_hout <= cfg_hout; f_rate <= cfg_rate; f_byp <= cfg_bypass;
             f_nb <= (cfg_width + PPC - 1) >> LPPC;
         end
         if (s_cut) begin
@@ -251,7 +253,7 @@ always @(posedge clk) begin
         O_SET2: begin
             for (t = 0; t < 6; t = t + 1)
                 tslot[t] <= lt[t][17] ? 3'd0 : (lt[t] > $signed({2'b00, last_l})) ? last_l[2:0] : lt[t][2:0];
-            cline <= {cr2[oph], cr1[oph], cr0[oph]};
+            cline <= f_byp ? {48'd0, 16'h1000, 32'd0} : {cr2[oph], cr1[oph], cr0[oph]};   // bypass: tap 2 = 4096
             ob <= 16'd0;
             ost <= O_ISSUE;
         end

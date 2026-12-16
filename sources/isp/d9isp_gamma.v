@@ -26,6 +26,9 @@
 // Frames: a frame starts at an SOF beat while ap_start is set (before that the SOF beat waits); beats outside a frame
 // are dropped. A frame ends after HEIGHT lines (ap_done) or when the next SOF arrives first (HEIGHT 0: never ends).
 // AP_CTRL: [0] ap_start, [1] ap_done (clear on read), [2] ap_idle, [7] auto_restart. GIE 0x04, IER 0x08, ISR 0x0C.
+// Own addition (no v_gamma_lut register, the driver does not use it): BYPASS 0x78, [0] requested (1: no table, each
+// component's OUT_BPC MSBs pass unchanged), [8] in effect (read only). Taken at each frame start (SOF), so a frame
+// is never half bypassed; out of reset BYPASS_DEFAULT (0: the tables are used, as the driver expects).
 //
 // Pipeline (no clock enable, d9isp_axis_stage.v): input slice -> table address -> RAM (2 cycles, output register)
 // -> pixel register -> output FIFO.
@@ -38,6 +41,7 @@ module d9isp_gamma #
     parameter LUT_C0      = 2,                  // component served by LUT 0 / 1 / 2 (0 G, 1 B, 2 R)
     parameter LUT_C1      = 0,
     parameter LUT_C2      = 1,
+    parameter BYPASS_DEFAULT = 0,               // 1: bypassed out of reset (see BYPASS)
     parameter IN_TDATA_W  = ((3 * PPC * IN_BPC + 7) / 8) * 8,
     parameter TDATA_W     = ((3 * PPC * OUT_BPC + 7) / 8) * 8
 )
@@ -111,6 +115,7 @@ reg  [1:0]  ier, isr;
 reg  [15:0] c_width, c_height, c_format;
 reg         frame_on;
 wire        frame_end;
+reg         c_bypass, act_bypass;               // BYPASS requested / in effect (taken at SOF)
 
 reg         lut_pend;                           // a table write waits for a free RAM slot
 reg  [1:0]  lut_ch;                             // 0..2
@@ -130,7 +135,7 @@ always @(posedge ap_clk) begin
         s_axi_CTRL_arready <= 1'b0; s_axi_CTRL_rvalid <= 1'b0; s_axi_CTRL_rdata <= 32'd0; rd_pend <= 1'b0;
         rd_idx <= 11'd0; wr_en <= 1'b0; wr_idx <= 11'd0; wr_data <= 32'd0;
         ap_start <= 1'b0; ap_done <= 1'b0; auto_restart <= 1'b0; gie <= 1'b0; ier <= 2'd0; isr <= 2'd0;
-        c_width <= 16'd0; c_height <= 16'd0; c_format <= 16'd0;
+        c_width <= 16'd0; c_height <= 16'd0; c_format <= 16'd0; c_bypass <= BYPASS_DEFAULT[0];
         lut_pend <= 1'b0; lut_ch <= 2'd0; lut_wa <= {WAW{1'b0}}; lut_lo <= 16'd0; lut_hi <= 16'd0;
     end else begin
         // ---- frame events
@@ -177,6 +182,7 @@ always @(posedge ap_clk) begin
                 9'd4: c_width  <= wr_data[15:0];
                 9'd6: c_height <= wr_data[15:0];
                 9'd8: c_format <= wr_data[15:0];
+                9'd30: c_bypass <= wr_data[0];
                 default: ;
                 endcase
             end
@@ -204,6 +210,7 @@ always @(posedge ap_clk) begin
             11'd4: s_axi_CTRL_rdata <= {16'd0, c_width};
             11'd6: s_axi_CTRL_rdata <= {16'd0, c_height};
             11'd8: s_axi_CTRL_rdata <= {16'd0, c_format};
+            11'd30: s_axi_CTRL_rdata <= {23'd0, act_bypass, 7'd0, c_bypass};
             default: s_axi_CTRL_rdata <= 32'd0;
             endcase
         end
@@ -240,9 +247,9 @@ assign frame_end = s_pix && ((frame_on && i_sof && row != 16'd0) || (i_eol && ro
 
 always @(posedge ap_clk) begin
     if (rst) begin
-        frame_on <= 1'b0; row <= 16'd0;
+        frame_on <= 1'b0; row <= 16'd0; act_bypass <= BYPASS_DEFAULT[0];
     end else if (s_pix) begin
-        if (i_sof) row <= 16'd0;
+        if (i_sof) begin row <= 16'd0; act_bypass <= c_bypass; end
         if (i_eol && row_last) begin
             frame_on <= 1'b0; row <= 16'd0;
         end else begin
@@ -256,7 +263,8 @@ end
 // read stage 1: addresses (one per pixel component), stage 2: RAM latch, stage 3: RAM output register
 reg              v1, v2, v3, v4;
 reg  [1:0]       f1, f2, f3, f4;                // {sof, eol}
-reg  [IN_TDATA_W-1:0] px1;
+reg  [IN_TDATA_W-1:0] px1, px2, px3;            // bypass: the input pixels, aligned with the RAM output register
+reg              b1, b2, b3;                    // bypass of the beat
 assign lut_do = lut_pend && !v1;
 
 always @(posedge ap_clk) begin
@@ -265,7 +273,8 @@ always @(posedge ap_clk) begin
     v3 <= !rst && v2;
     v4 <= !rst && v3;
     f1 <= {i_sof, i_eol}; f2 <= f1; f3 <= f2; f4 <= f3;
-    px1 <= i_beat[2 +: IN_TDATA_W];
+    px1 <= i_beat[2 +: IN_TDATA_W]; px2 <= px1; px3 <= px2;
+    b1  <= (s_pix && i_sof) ? c_bypass : act_bypass; b2 <= b1; b3 <= b2;
 end
 
 wire [3*PPC*OUT_BPC-1:0] o_rgb;
@@ -294,11 +303,13 @@ for (c = 0; c < 3; c = c + 1) begin : g_ch
             qb <= ram[ab];
             qb_r <= qb;
         end
-        // pixel register: the OUT_BPC MSBs of the table values
+        // pixel register: the OUT_BPC MSBs of the table values (bypass: of the input)
+        wire [IN_BPC-1:0] pa = px3[(3 * PA + c) * IN_BPC +: IN_BPC];
+        wire [IN_BPC-1:0] pb = px3[(3 * PB + c) * IN_BPC +: IN_BPC];
         reg [OUT_BPC-1:0] oa, ob;
         always @(posedge ap_clk) begin
-            oa <= qa_r[IN_BPC-1 -: OUT_BPC];
-            ob <= qb_r[IN_BPC-1 -: OUT_BPC];
+            oa <= b3 ? pa[IN_BPC-1 -: OUT_BPC] : qa_r[IN_BPC-1 -: OUT_BPC];
+            ob <= b3 ? pb[IN_BPC-1 -: OUT_BPC] : qb_r[IN_BPC-1 -: OUT_BPC];
         end
         assign o_rgb[(3 * PA + c) * OUT_BPC +: OUT_BPC] = oa;
         if (2 * k + 1 < PPC) begin : g_b

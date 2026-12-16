@@ -370,3 +370,31 @@ async def throughput(dut):
     assert used <= len(beats) + 2
     await b.wait_beats(h * w // PPC)
     compare(b.take_frame(h, w), model(img, luts), "throughput frame")
+
+BYPASS = 0x78
+
+
+@cocotb.test()
+async def bypass(dut):
+    """BYPASS: the input's OUT_BPC MSBs pass instead of the tables, taken at each SOF (writes mid-frame wait)."""
+    b = Bench(dut)
+    await b.start()
+    assert await axil_read(dut, BYPASS) == 0, "tables in use out of reset"
+    rng = np.random.default_rng(7)
+    luts = rand_luts(rng)
+    await load_luts(dut, luts)
+    w, h = 64, 6
+    await configure(dut, w, h)
+    want = []
+    for f, req in enumerate((1, 0, 1, 1, 0)):
+        img = rand_img(h, w)
+        sender = cocotb.start_soon(b.send_beats(b.frame_beats(img)))
+        await ClockCycles(dut.ap_clk, 40)                     # inside the frame: this one keeps the setting before
+        prev = (await axil_read(dut, BYPASS)) & 1
+        await axil_write(dut, BYPASS, req)
+        await sender
+        await b.wait_beats(h * w // PPC)
+        got = b.take_frame(h, w)
+        compare(got, (img >> (IN_BPC - OUT_BPC)) if prev else model(img, luts), f"frame {f} (bypass {prev})")
+        v = await axil_read(dut, BYPASS)
+        assert v == ((prev << 8) | req), f"frame {f}: BYPASS reads {v:#x}"

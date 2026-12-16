@@ -37,7 +37,11 @@
 //   0x10000 reset GPIO (AXI GPIO channel 1): DATA 0x0 [0] video in, [1] IP AXIS (1 = running), TRI 0x4
 //   0x20000 V scaler: AP_CTRL 0x00, GIE 0x04, IER 0x08, ISR 0x0C, HEIGHTIN 0x10, WIDTH 0x18, HEIGHTOUT 0x20,
 //           LINERATE 0x28 (= HEIGHTIN * 65536 / HEIGHTOUT), COLORMODE 0x30, coefficients 0x800 as the H scaler;
-//           own addition (no VPSS register, the driver does not use it): 0x40 frames dropped (read only, 32 bits)
+//           own additions (no VPSS registers, the driver does not use them): 0x40 frames dropped (read only, 32 bits),
+//           BYPASS 0x78: [0] requested, [8] in effect (read only). Bypassed, both filters take the identity row
+//           (tap 2 = 4096) instead of the tables: at 1:1 every pixel passes unchanged, otherwise each output pixel is
+//           the input pixel at its position (nearest, rounded down). Colour conversion and output format stay as
+//           configured. Taken at each frame start; out of reset BYPASS_DEFAULT (0: filtered, as the driver expects).
 // AP_CTRL: [0] ap_start, [1] ap_done (clear on read), [2] ap_idle, [7] auto_restart. A frame starts at an SOF beat
 // while both cores are started and GPIO [0] is set (before that the SOF beat waits); beats outside a frame are
 // dropped. A frame whose SOF cuts the previous frame short while more than WAIT_LINES output lines of that one
@@ -58,6 +62,7 @@ module d9isp_scaler #
     parameter IN422    = 0,                 // input YUV 4:2:2 (output RGB / 4:4:4 / 4:2:2 / 4:2:0); PPC 2 or 4
     parameter MAX_OUT  = 8192,              // longest 4:2:0 output line (IN422: line buffer)
     parameter WAIT_LINES = 2,               // see d9isp_scaler_v: SOF after a frame cut short, else frame dropped
+    parameter BYPASS_DEFAULT = 0,           // 1: filters bypassed out of reset (see BYPASS)
     parameter TDATA_W  = ((3 * PPC * BPC + 7) / 8) * 8,
     parameter S_TDATA_W = TDATA_W,          // input TDATA width (>= the input pixel bits, see the header)
     parameter S_TDEST_W = 1                 // input TDEST width (ignored)
@@ -159,6 +164,7 @@ reg  [31:0] h_rate, v_rate;
 reg  [31:0] gpio_d, gpio_t;
 reg         frame_on;
 reg  [31:0] v_dropped;                      // frames dropped at the input (0x20040)
+reg         c_bypass, act_bypass;           // BYPASS (0x20078) requested / in effect (taken at the frame start)
 wire        frame_start, frame_end, frame_skip;
 // a read: rd_idx is set with ARREADY (A), valid from A+1; rd_data is registered (valid A+2) and taken into
 // RDATA at the end of A+2 (d9isp_axil_regs). AP_CTRL's ap_done is cleared at that point too (rd_cap2).
@@ -177,11 +183,12 @@ always @(posedge clk) begin
         h_height <= 16'd0; h_win <= 16'd0; h_wout <= 16'd0; h_cm <= 8'd0; h_cmo <= 8'd0; h_rate <= 32'd0;
         v_hin <= 16'd0; v_width <= 16'd0; v_hout <= 16'd0; v_cm <= 8'd0; v_rate <= 32'd0;
         gpio_d <= 32'd0; gpio_t <= 32'd0; frame_on <= 1'b0; v_dropped <= 32'd0;
+        c_bypass <= BYPASS_DEFAULT[0]; act_bypass <= BYPASS_DEFAULT[0];
     end else begin
         if (frame_skip) v_dropped <= v_dropped + 32'd1;
         if (rd_cap2 && rd_hap) h_done <= 1'b0;
         if (rd_cap2 && rd_vap) v_done <= 1'b0;
-        if (frame_start) frame_on <= 1'b1;
+        if (frame_start) begin frame_on <= 1'b1; act_bypass <= c_bypass; end
         if (frame_end) begin
             frame_on <= 1'b0;
             h_done <= 1'b1; v_done <= 1'b1;
@@ -220,6 +227,7 @@ always @(posedge clk) begin
             14'd8:  v_hout  <= wr_data[15:0];
             14'd10: v_rate  <= wr_data;
             14'd12: v_cm    <= wr_data[7:0];
+            14'd30: c_bypass <= wr_data[0];
             default: ;
             endcase
         end
@@ -255,6 +263,7 @@ always @(*) begin
         14'd10: rd_mux = v_rate;
         14'd12: rd_mux = {24'd0, v_cm};
         14'd16: rd_mux = v_dropped;
+        14'd30: rd_mux = {23'd0, act_bypass, 7'd0, c_bypass};
         default: ;
         endcase
     default: ;
@@ -298,7 +307,7 @@ wire [RWI-1:0] v_data;
 wire          v_sof, v_last, v_eol, v_valid, v_take, v_busy;
 d9isp_scaler_v #(.PPC(PPC), .BPC(BPC), .NC(NCI), .MAX_COLS(MAX_COLS), .URAM(URAM), .WAIT_LINES(WAIT_LINES)) u_v (
     .clk(clk), .rst(dp_rst),
-    .cfg_width(v_width), .cfg_hin(v_hin), .cfg_hout(v_hout), .cfg_rate(v_rate),
+    .cfg_width(v_width), .cfg_hin(v_hin), .cfg_hout(v_hout), .cfg_rate(v_rate), .cfg_bypass(c_bypass),
     .run(run), .frame_start(frame_start), .frame_skip(frame_skip), .busy(v_busy),
     .cw_en(cw_v2), .cw_phase(cw_ph), .cw_pair(cw_pr), .cw_data(cw_d2),
     .i_data(i_beat[RWI+1:2]), .i_sof(i_beat[1]), .i_eol(i_beat[0]), .i_valid(i_valid), .i_take(i_take),
@@ -326,7 +335,7 @@ wire          h_tuser, h_tlast, h_eof, h_tvalid, h_tready;
 wire          cfg_csc = (CSC == 2) ? (v_cm != 8'd0 && h_cmo == 8'd0) : (v_cm == 8'd0 && h_cmo == 8'd1);
 d9isp_scaler_h #(.PPC(PPC), .BPC(BPC), .CSC(CSC), .TDATA_W(TDATA_W)) u_h (
     .clk(clk), .rst(dp_rst),
-    .cfg_wout(h_wout), .cfg_rate(h_rate), .cfg_csc(cfg_csc),
+    .cfg_wout(h_wout), .cfg_rate(h_rate), .cfg_csc(cfg_csc), .cfg_bypass(act_bypass),
     .cw_en(cw_h2), .cw_phase(cw_ph), .cw_pair(cw_pr), .cw_data(cw_d2),
     .i_data(u_data), .i_sof(u_sof), .i_last(u_last), .i_eol(u_eol), .i_valid(u_valid), .i_take(u_take),
     .m_tdata(h_tdata), .m_tuser(h_tuser), .m_tlast(h_tlast), .m_eof(h_eof),

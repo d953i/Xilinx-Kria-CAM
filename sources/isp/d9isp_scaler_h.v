@@ -51,6 +51,7 @@ module d9isp_scaler_h #
     input  wire [15:0]          cfg_wout,   // latched at the frame's first line
     input  wire [31:0]          cfg_rate,   // PIXELRATE
     input  wire                 cfg_csc,
+input  wire                 cfg_bypass, // identity row instead of the table (latched with the frame's first line)
 
     input  wire                 cw_en,      // coefficient word: taps 2*cw_pair (low half) and 2*cw_pair + 1
     input  wire [5:0]           cw_phase,
@@ -132,7 +133,7 @@ reg  [5:0]   hcnt;
 reg          cfg_new;                       // the configuration was latched for the frame starting now
 reg  [15:0]  l_wout;
 reg  [31:0]  l_rate;
-reg          l_csc;
+reg          l_csc, l_byp;
 
 // per frame: divisions and start values
 reg  [DW-1:0] dq3, dqp;                     // quotients of 65536 and PPC * 65536 by rate
@@ -197,14 +198,14 @@ wire [RW-1:0]  vbeat  = {PPC{w_last}};
 always @(posedge clk) begin
     if (rst) begin
         hst <= H_IDLE; hcnt <= 6'd0; cfg_new <= 1'b0;
-        l_wout <= 16'd0; l_rate <= 32'd0; l_csc <= 1'b0;
+        l_wout <= 16'd0; l_rate <= 32'd0; l_csc <= 1'b0; l_byp <= 1'b0;
         remb <= 16'd0; rg <= {(PPC+1){1'b0}}; jn <= 17'sd0; vcnt <= 2'd0;
         eol_seen <= 1'b0; l_sof <= 1'b0; l_lastl <= 1'b0;
     end else begin
         case (hst)
         H_IDLE: begin
             if (i_valid && i_sof && !cfg_new) begin
-                l_wout <= cfg_wout; l_rate <= cfg_rate; l_csc <= cfg_csc && (CSC != 0);
+                l_wout <= cfg_wout; l_rate <= cfg_rate; l_csc <= cfg_csc && (CSC != 0); l_byp <= cfg_bypass;
                 dq3 <= {DW{1'b0}}; dqp <= {DW{1'b0}}; dr3 <= 26'd0; drp <= 26'd0;
                 hcnt <= 6'd0; hst <= H_CFG;
             end else if (l_start) begin           // beat 0 in: beat M0's start values, or none yet
@@ -290,7 +291,7 @@ for (k = 0; k < PPC; k = k + 1) begin : g_lane
     always @(posedge clk) begin
         vr    <= !rst && run && rg[k];
         tapr  <= win[(T0 + sel) * PXW +: 6 * PXW];
-        cfr   <= lane_cf[k];
+        cfr   <= l_byp ? {48'd0, 16'h1000, 32'd0} : lane_cf[k];                // bypass: tap 2 = 4096
         tapr2 <= tapr;
     end
     assign d1_v[k] = vr;
