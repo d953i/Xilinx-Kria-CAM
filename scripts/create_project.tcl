@@ -45,6 +45,10 @@ if {![info exists LSC]} { set LSC 1 }
 # pipelines; needs AE_AWB 1. 0 = without it.
 if {![info exists BNR]} { set BNR 1 }
 
+# Sharpening (sources/isp/d9isp_sharp.v, docs/ISP_SHARP.md) between the gamma LUT and the scaler in both raw pipelines
+# (IAS1 with GAMMA own, and the RPi one); 0 = without it.
+if {![info exists SHARP]} { set SHARP 1 }
+
 # 10-bit demosaic + gamma LUT; the data is cut to 8 bits only after the gamma LUT, IAS-AR1335 only
 # (0 = cut RAW10 to RAW8 before the demosaic, as before)
 if {![info exists ISP_10BIT]} { set ISP_10BIT 1 }
@@ -948,6 +952,19 @@ if {$::IAS_PIPE && ($::AE_AWB == 1)} {
         connect_isp_lite isp_bnr_0 s_axi
         set raw_out isp_bnr_0/m_axis
     }
+    if {$::SHARP && $own_gamma && [llength [get_bd_cells -quiet v_proc_ss_1]]} {
+        # between the gamma LUT and the scaler: same pixels (RGB, gam_obpc bits), TDEST 1 bit as the gamma LUT's
+        create_bd_cell -type module -reference d9isp_sharp isp_sharp_0
+        set_property -dict [list CONFIG.PPC $::ISP_PPC CONFIG.BPC $gam_obpc CONFIG.MAX_COLS $::ISP_MAX_COLS CONFIG.URAM 1 \
+            CONFIG.TUSER_W 1 CONFIG.TDEST_W 1 CONFIG.TDATA_W [expr {((3 * $::ISP_PPC * $gam_obpc + 7) / 8) * 8}]] \
+            [get_bd_cells isp_sharp_0]
+        delete_bd_objs [get_bd_intf_nets -of_objects [get_bd_intf_pins v_gamma_lut_0/m_axis_video]]
+        connect_bd_intf_net [get_bd_intf_pins v_gamma_lut_0/m_axis_video] [get_bd_intf_pins isp_sharp_0/s_axis]
+        connect_bd_intf_net [get_bd_intf_pins isp_sharp_0/m_axis] [get_bd_intf_pins v_proc_ss_1/s_axis]
+        connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins isp_sharp_0/aclk]
+        connect_bd_net [get_bd_pins isp_reset/peripheral_aresetn] [get_bd_pins isp_sharp_0/aresetn]
+        connect_isp_lite isp_sharp_0 s_axi
+    }
     connect_bd_intf_net [get_bd_intf_pins $raw_out] [get_bd_intf_pins isp_awb_0/s_axis]
     connect_bd_intf_net [get_bd_intf_pins isp_awb_0/m_axis] [get_bd_intf_pins isp_ae_0/s_axis]
     connect_bd_intf_net [get_bd_intf_pins isp_ae_0/m_axis] [get_bd_intf_pins axis_subset_conv0/S_AXIS]
@@ -1197,10 +1214,21 @@ if {$::RPI_PIPE} {
         set rpi_out isp_bnr_rpi/m_axis
     }
     connect_bd_intf_net [get_bd_intf_pins $rpi_out] [get_bd_intf_pins isp_awb_rpi/s_axis]
-    foreach {from to} {isp_awb_rpi/m_axis isp_ae_rpi/s_axis
-                       isp_ae_rpi/m_axis v_demosaic_rpi/s_axis_video  v_demosaic_rpi/m_axis_video isp_ccm_rpi/s_axis
-                       isp_ccm_rpi/m_axis v_gamma_lut_rpi/s_axis_video  v_gamma_lut_rpi/m_axis_video v_proc_ss_rpi/s_axis
-                       v_proc_ss_rpi/m_axis v_frmbuf_wr_rpi/s_axis_video} {
+    set g2s {v_gamma_lut_rpi/m_axis_video v_proc_ss_rpi/s_axis}
+    if {$::SHARP} {
+        create_bd_cell -type module -reference d9isp_sharp isp_sharp_rpi
+        set_property -dict [list CONFIG.PPC $rp CONFIG.BPC 10 CONFIG.MAX_COLS $::ISP_MAX_COLS CONFIG.URAM 1 \
+            CONFIG.TUSER_W 1 CONFIG.TDEST_W 1 CONFIG.TDATA_W $rtd] [get_bd_cells isp_sharp_rpi]
+        connect_bd_net $rclk [get_bd_pins isp_sharp_rpi/aclk]
+        connect_bd_net $rrst [get_bd_pins isp_sharp_rpi/aresetn]
+        connect_isp_lite isp_sharp_rpi s_axi
+        lappend rpi_cells [get_bd_cells isp_sharp_rpi]
+        set g2s {v_gamma_lut_rpi/m_axis_video isp_sharp_rpi/s_axis  isp_sharp_rpi/m_axis v_proc_ss_rpi/s_axis}
+    }
+    foreach {from to} [list isp_awb_rpi/m_axis isp_ae_rpi/s_axis \
+                       isp_ae_rpi/m_axis v_demosaic_rpi/s_axis_video  v_demosaic_rpi/m_axis_video isp_ccm_rpi/s_axis \
+                       isp_ccm_rpi/m_axis v_gamma_lut_rpi/s_axis_video  {*}$g2s \
+                       v_proc_ss_rpi/m_axis v_frmbuf_wr_rpi/s_axis_video] {
         connect_bd_intf_net [get_bd_intf_pins $from] [get_bd_intf_pins $to]
     }
     foreach p {isp_awb_rpi/aclk isp_ae_rpi/aclk v_demosaic_rpi/ap_clk isp_ccm_rpi/aclk v_gamma_lut_rpi/ap_clk
@@ -1299,7 +1327,7 @@ if {$isp_split} {
         # axis_subset_conv0 is removed later with DEMOSAIC own (the demosaic then follows isp_ae_0 directly)
         set chain {axis_subset_conv0 M_AXIS v_demosaic_0 m_axis_video isp_ccm_0 m_axis}
         if {$own_gamma} {
-            lappend chain v_gamma_lut_0 m_axis_video
+            lappend chain v_gamma_lut_0 m_axis_video isp_sharp_0 m_axis
             if {$own_scaler && $::SCALER_CLK eq "isp"} { lappend chain v_proc_ss_1 m_axis }
         }
         foreach {cell out} $chain {
@@ -1432,7 +1460,7 @@ if {$fb_split} {
 if {[llength [get_bd_cells -quiet isp_awb_0]]} {
     lappend isp_extra_cells [get_bd_cells isp_awb_0] [get_bd_cells isp_ae_0]
 }
-foreach c {isp_dpc_0 isp_lsc_0 isp_bnr_0 isp_lite} {
+foreach c {isp_dpc_0 isp_lsc_0 isp_bnr_0 isp_sharp_0 isp_lite} {
     if {[llength [get_bd_cells -quiet $c]]} { lappend isp_extra_cells [get_bd_cells $c] }
 }
 
@@ -1778,6 +1806,9 @@ if { ($::CAMERA == "RPI-IMX219") || $::IAS_PIPE} {
     if {[llength [get_bd_cells -quiet ISP/isp_bnr_0]]} {
         assign_bd_address -offset 0xB00A0000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_bnr_0/s_axi/reg0] -force
     }
+    if {[llength [get_bd_cells -quiet ISP/isp_sharp_0]]} {
+        assign_bd_address -offset 0xB00B0000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_sharp_0/s_axi/reg0] -force
+    }
 
     # Second camera (DUAL-AR1335), fixed for the device tree (_build_scripts ar1335-dual.dts):
     # CSI-2 RX 0xB0020000 (HPM1, next to the IAS1 one at 0xB0010000), frame buffer 0xA00A0000, scaler 0xA00C0000
@@ -1822,6 +1853,9 @@ if { ($::CAMERA == "RPI-IMX219") || $::IAS_PIPE} {
         }
         if {[llength [get_bd_cells -quiet ISP2/isp_bnr_rpi]]} {
             assign_bd_address -offset 0xB01A0000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP2/isp_bnr_rpi/s_axi/reg0] -force
+        }
+        if {[llength [get_bd_cells -quiet ISP2/isp_sharp_rpi]]} {
+            assign_bd_address -offset 0xB01B0000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP2/isp_sharp_rpi/s_axi/reg0] -force
         }
         assign_bd_address -target_address_space /ISP2/v_frmbuf_wr_rpi/m_axi_mm_video [get_bd_addr_segs cpu/SAXIGP0/HPC0_DDR_LOW] -force
         foreach rpi_seg {HPC0_QSPI HPC0_DDR_HIGH HPC0_LPS_OCM} {

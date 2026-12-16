@@ -151,17 +151,20 @@ async def recovers_after_a_stall(dut):
     def stall(y):                                           # output stopped for rows 4..9: the receiver overflows
         dut.m_tready.value = 0 if 4 <= y < 10 else 1        # (4 rows are absorbed by the cores' buffers at 4 ppc)
 
-    rows, brows, full = [], [], []
+    rows, brows, srows, full = [], [], [], []
     for k in range(7):
         await axil_write(dut, ISR, 0xFFFFFFFF)
         await b.one_frame(pkt, stall if k == 1 else None)
         rows.append(int(dut.dpc_rows.value))
         brows.append(int(dut.bnr_rows.value))
+        srows.append(int(dut.shp_rows.value))
         full.append(bool(await axil_read(dut, ISR) & ISR_SLBF))
-    dut._log.info(f"AW {AW}: rows per frame out of d9isp_dpc {rows}, d9isp_bnr {brows}, receiver line buffer full {full}")
+    dut._log.info(f"AW {AW}: rows per frame out of d9isp_dpc {rows}, d9isp_bnr {brows}, d9isp_sharp {srows}, "
+                  f"receiver line buffer full {full}")
     # the blanking (5 lines, 53 us) is shorter than the BNR's FLUSH (82 us): the BNR ends each frame at the next SOF, so
     # right after a frame its SIZE is still that of the frame before
     assert brows[1:] == rows[:-1], "the BNR passes every row the DPC sends"
+    assert srows == brows, "the sharpening passes every row the BNR sends"
     assert rows[0] == H and not full[0], "first frame, nothing stalled"
     assert rows[1] < H and full[1], "the stall makes the receiver drop lines"
     if AW >= 12:
@@ -172,7 +175,8 @@ async def recovers_after_a_stall(dut):
 
 @cocotb.test()
 async def frame_ends(dut):
-    """Two 5x5 windows in a row (DPC, BNR): BNR FLUSH 16384 (= the DPC's) loses each frame's last two rows, 32768 does not"""
+    """5x5 windows in a row (DPC, BNR, sharpening): BNR FLUSH 16384 (= the DPC's) loses each frame's last two rows, 32768
+    does not; the sharpening (FLUSH 98304, longer than the two before it together) keeps every frame whole"""
     if AW < 12:                                         # any short frame locks the small line buffer in (see above)
         return
     b = Chain(dut)
@@ -187,10 +191,10 @@ async def frame_ends(dut):
         for k in range(4):
             n0 = b.n
             await b.one_frame(pkt)
-            out.append((int(dut.dpc_rows.value), int(dut.bnr_rows.value), b.n - n0))
-        late = (int(dut.dpc_late.value), int(dut.bnr_late.value))
-        dut._log.info(f"{CHAIN}: BNR FLUSH {flush}, blanking {vblank} lines: rows DPC / BNR / demosaic out per frame {out}, "
-                      f"LATE DPC / BNR {late}")
+            out.append((int(dut.dpc_rows.value), int(dut.bnr_rows.value), b.n - n0, int(dut.shp_rows.value)))
+        late = (int(dut.dpc_late.value), int(dut.bnr_late.value), int(dut.shp_late.value))
+        dut._log.info(f"{CHAIN}: BNR FLUSH {flush}, blanking {vblank} lines: rows DPC / BNR / out / sharp SIZE per "
+                      f"frame {out}, LATE DPC / BNR / sharp {late}")
         result[(flush, vblank)] = (out, late)
         await b.bn_write(0x04, 3)                       # clear FRAME and LATE
         b.vblank = VBLANK_REAL
@@ -201,5 +205,7 @@ async def frame_ends(dut):
         assert all(o[1] == H - 2 for o in out[1:]) and late[1], "the board's fault: BNR ends the frame first"
     for key in ((32768, VBLANK_REAL), (32768, 2)):
         out, late = result[key]
-        assert all(o[0] == H and o[1] == H for o in out[1:]) and late == (0, 0), f"whole frames with {key}"
-        assert all(o[2] == H for o in out[2:]), f"the demosaic sends H rows per frame with {key}"
+        # (the sharpening's LATE, which the test cannot clear, still holds the rows it lost behind BNR FLUSH 16384)
+        assert all(o[0] == H and o[1] == H for o in out[1:]) and late[:2] == (0, 0), f"whole frames with {key}"
+        assert all(o[2] == H for o in out[2:]), f"H rows per frame out of the sharpening with {key}"
+        assert all(o[3] == H for o in out[2:]), f"sharpening SIZE with {key}"

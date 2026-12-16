@@ -46,6 +46,7 @@ module d9isp_win5 #
     input  wire                  i_eol,
     input  wire                  i_valid,
     output wire                  i_take,
+    output wire                  i_dat,         // i_take of a beat that enters the frame (gives an output beat later)
 
     input  wire                  room,
     output wire                  take,
@@ -97,6 +98,7 @@ wire s_rfl   = (mode == M_RFL) && can;
 wire s_col   = s_dat || s_cfl || s_rfl;        // a column slot: the window shifts
 wire s_row   = s_dat || s_rfl;                 // a slot with a beat of a row (line buffer read and write)
 assign i_take = s_disc || s_dat;
+assign i_dat  = s_dat;                         // output beats follow these in order, one each (d9isp_sharp's RGB FIFO)
 assign take   = s_col && out_due;
 
 wire [2:0] row_cat  = (rc == 3'd2) ? C_Y2 : (rc == 3'd3) ? C_Y3 : (rc == 3'd4) ? C_YN : C_NONE;

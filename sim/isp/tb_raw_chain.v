@@ -9,10 +9,12 @@
 // PARTICULAR PURPOSE. Please see the CERN-OHL-S v2 for applicable conditions.
 
 // Raw front end as a chain, as the IAS1 pipeline of the block design: d9isp_csi2rx -> d9isp_dpc -> d9isp_lsc -> d9isp_bnr ->
-// d9isp_demosaic, for what only shows between the cores (stalls that run back into the receiver's line buffer, the frame
-// ends of the two 5x5 windows in a row). d9isp_awb / d9isp_ae, which follow the BNR in the design, are left out: pixel
-// pipelines without frame-end logic. Sensor side: D-PHY PPI; behind the demosaic: m_tready of the test. LSC and BNR are
-// bypassed out of reset (same flow, same latency); the BNR's registers are written by the test (FLUSH, BYPASS).
+// d9isp_demosaic -> d9isp_sharp, for what only shows between the cores (stalls that run back into the receiver's line
+// buffer, the frame ends of the three 5x5 windows in a row). d9isp_awb / d9isp_ae after the BNR and d9isp_ccm /
+// d9isp_gamma before the sharpening, which the design has too, are left out: pixel pipelines without frame-end logic.
+// Sensor side: D-PHY PPI; behind the sharpening: m_tready of the test. LSC, BNR and sharpening are bypassed out of reset
+// (same flow, same latency); the BNR's registers are written by the test (FLUSH, BYPASS), the sharpening keeps its reset
+// FLUSH.
 
 module tb_raw_chain #
 (
@@ -56,13 +58,19 @@ module tb_raw_chain #
     output wire        dpc_late,                            // STATUS.LATE: lines dropped after a flush
     output wire [15:0] bnr_rows,
     output wire [31:0] bnr_frames,
-    output wire        bnr_late
+    output wire        bnr_late,
+    output wire [15:0] shp_rows,
+    output wire [31:0] shp_frames,
+    output wire        shp_late
 );
 
 localparam TW = ((PPC * 10 + 7) / 8) * 8;
 wire [TW-1:0] r_d, p_d, l_d, n_d;
 wire          r_u, r_l, r_v, r_r, p_u, p_l, p_v, p_r, l_u, l_l, l_v, l_r, n_u, n_l, n_v, n_r;
 wire [9:0]    r_dest, p_dest, l_dest, n_dest;
+localparam DW = ((3 * PPC * 10 + 7) / 8) * 8;
+wire [DW-1:0] d_d;
+wire          d_u, d_l, d_v, d_r;
 
 d9isp_csi2rx #(.PPC(PPC), .DT(43), .AW(AW)) u_csi (
     .rxbyteclkhs(rxbyteclkhs), .cl_stopstate(cl_stopstate), .cl_rxclkactivehs(cl_rxclkactivehs), .cl_enable(),
@@ -138,9 +146,9 @@ d9isp_demosaic #(.PPC(PPC), .TDEST_W(10)) u_dmsc (
     .ap_clk(video_aclk), .ap_rst_n(video_aresetn),
     .s_axis_video_tdata(n_d), .s_axis_video_tuser(n_u), .s_axis_video_tdest(n_dest), .s_axis_video_tlast(n_l),
     .s_axis_video_tvalid(n_v), .s_axis_video_tready(n_r),
-    .m_axis_video_tdata(), .m_axis_video_tkeep(), .m_axis_video_tstrb(), .m_axis_video_tid(), .m_axis_video_tdest(),
-    .m_axis_video_tuser(m_tuser), .m_axis_video_tlast(m_tlast), .m_axis_video_tvalid(m_tvalid),
-    .m_axis_video_tready(m_tready),
+    .m_axis_video_tdata(d_d), .m_axis_video_tkeep(), .m_axis_video_tstrb(), .m_axis_video_tid(), .m_axis_video_tdest(),
+    .m_axis_video_tuser(d_u), .m_axis_video_tlast(d_l), .m_axis_video_tvalid(d_v),
+    .m_axis_video_tready(d_r),
     .s_axi_CTRL_awaddr(dm_awaddr), .s_axi_CTRL_awvalid(dm_awvalid), .s_axi_CTRL_awready(dm_awready),
     .s_axi_CTRL_wdata(dm_wdata), .s_axi_CTRL_wstrb(4'hF), .s_axi_CTRL_wvalid(dm_wvalid),
     .s_axi_CTRL_wready(dm_wready), .s_axi_CTRL_bresp(), .s_axi_CTRL_bvalid(), .s_axi_CTRL_bready(1'b1),
@@ -148,5 +156,20 @@ d9isp_demosaic #(.PPC(PPC), .TDEST_W(10)) u_dmsc (
     .s_axi_CTRL_rresp(), .s_axi_CTRL_rvalid(), .s_axi_CTRL_rready(1'b1),
     .interrupt()
 );
+
+d9isp_sharp #(.PPC(PPC), .BPC(10), .TDEST_W(1)) u_shp (
+    .aclk(video_aclk), .aresetn(video_aresetn),
+    .s_axis_tdata(d_d), .s_axis_tuser(d_u), .s_axis_tdest(1'b0), .s_axis_tlast(d_l),
+    .s_axis_tvalid(d_v), .s_axis_tready(d_r),
+    .m_axis_tdata(), .m_axis_tuser(m_tuser), .m_axis_tdest(), .m_axis_tlast(m_tlast),
+    .m_axis_tvalid(m_tvalid), .m_axis_tready(m_tready),
+    .s_axi_awaddr(8'd0), .s_axi_awvalid(1'b0), .s_axi_awready(), .s_axi_wdata(32'd0), .s_axi_wstrb(4'd0),
+    .s_axi_wvalid(1'b0), .s_axi_wready(), .s_axi_bresp(), .s_axi_bvalid(), .s_axi_bready(1'b1),
+    .s_axi_araddr(8'd0), .s_axi_arvalid(1'b0), .s_axi_arready(), .s_axi_rdata(), .s_axi_rresp(), .s_axi_rvalid(),
+    .s_axi_rready(1'b1)
+);
+assign shp_rows   = u_shp.size_h;
+assign shp_frames = u_shp.frame_cnt;
+assign shp_late   = u_shp.st_late;
 
 endmodule

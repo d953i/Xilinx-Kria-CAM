@@ -23,6 +23,7 @@
     ISP_TOP=d9isp_dpc python run_sim.py        # defect pixel correction (test_dpc.py): ISP_PPC=1/2/4
     ISP_TOP=d9isp_lsc python run_sim.py        # lens shading correction (test_lsc.py): ISP_PPC=1/2/4
     ISP_TOP=d9isp_bnr python run_sim.py        # Bayer noise reduction (test_bnr.py): ISP_PPC=1/2/4
+    ISP_TOP=d9isp_sharp python run_sim.py      # sharpening (test_sharp.py): ISP_PPC=1/2/4, ISP_BPC=10 or 8
     ISP_TOP=d9isp_scaler python run_sim.py     # scaler (test_scaler.py): ISP_PPC=1/2/4, ISP_BPC=10 or 8
     ISP_TOP=d9isp_scaler ISP_IN422=1 python run_sim.py
                                                # the IAS0 scaler, YUV 4:2:2 in (test_scaler422.py): ISP_PPC=2/4;
@@ -44,7 +45,7 @@ RTL = HERE.parent.parent / "sources" / "isp"
 TESTS = {"tb_d9isp": "test_isp", "tb_d9isp_ccm": "test_ccm", "d9isp_csi2rx": "test_csi2rx",
          "d9isp_demosaic": "test_demosaic", "d9isp_gamma": "test_gamma", "d9isp_scaler": "test_scaler",
          "d9isp_frmbuf_wr": "test_frmbuf", "d9isp_dpc": "test_dpc", "d9isp_lsc": "test_lsc", "d9isp_bnr": "test_bnr",
-         "tb_raw_chain": "test_raw_chain"}
+         "d9isp_sharp": "test_sharp", "tb_raw_chain": "test_raw_chain"}
 
 
 def main():

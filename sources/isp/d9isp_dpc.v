@@ -184,7 +184,7 @@ wire [PPC*25*BPC-1:0] w_tap;
 
 d9isp_win5 #(.PPC(PPC), .BPC(BPC), .MAX_COLS(MAX_COLS), .URAM(URAM)) u_win (
     .clk(aclk), .rst(rst), .flush(c_flush),
-    .i_px(i_beat[2 +: PPC*BPC]), .i_sof(i_sof), .i_eol(i_beat[0]), .i_valid(i_valid), .i_take(i_take),
+    .i_px(i_beat[2 +: PPC*BPC]), .i_sof(i_sof), .i_eol(i_beat[0]), .i_valid(i_valid), .i_take(i_take), .i_dat(),
     .room(room), .take(take),
     .w_go(w_go), .w_sof(w_sof), .w_eol(w_eol), .w_eof(w_eof), .w_tap(w_tap), .late(late)
 );
