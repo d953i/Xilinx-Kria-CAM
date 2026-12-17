@@ -13,7 +13,10 @@
 module tb_d9isp_ccm #
 (
     parameter PPC = 2,
-    parameter BPC = 10
+    parameter BPC = 10,
+    parameter BYPASS_DEFAULT = 1,
+    parameter [143:0] M_DEFAULT = 144'h0400_0000_0000_0000_0400_0000_0000_0000_0400,
+    parameter [35:0]  O_DEFAULT = 36'h000_000_000
 )
 (
     input  wire                           aclk,
@@ -46,7 +49,7 @@ module tb_d9isp_ccm #
     output wire [31:0] ccm_rdata,  output wire [1:0] ccm_rresp, output wire ccm_rvalid, input wire ccm_rready
 );
 
-d9isp_ccm #(.PPC(PPC), .BPC(BPC)) u_ccm (
+d9isp_ccm #(.PPC(PPC), .BPC(BPC), .BYPASS_DEFAULT(BYPASS_DEFAULT), .M_DEFAULT(M_DEFAULT), .O_DEFAULT(O_DEFAULT)) u_ccm (
     .aclk(aclk), .aresetn(aresetn),
     .s_axis_tdata(s_tdata), .s_axis_tkeep(s_tkeep), .s_axis_tstrb(s_tstrb), .s_axis_tuser(s_tuser),
     .s_axis_tid(s_tid), .s_axis_tdest(s_tdest), .s_axis_tlast(s_tlast), .s_axis_tvalid(s_tvalid),

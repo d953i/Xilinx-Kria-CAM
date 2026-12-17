@@ -2131,6 +2131,12 @@ if {$top_ias1} {
         CONFIG.AE_LINES_MAX_DEFAULT $isp_lines_max CONFIG.AE_LINES_DEFAULT $isp_lines \
         CONFIG.AE_AGAIN_MAX_DEFAULT [expr {$::RAW_RPI ? 0x4000 : 0x1F00}] \
         CONFIG.RTW [expr {(($::ISP_PPC * 10 + 7) / 8) * 8}] CONFIG.OTW [expr {((3 * $::ISP_PPC * $gam_obpc + 7) / 8) * 8}]]
+    if {!$::RAW_RPI} {
+        # AR1335 colour matrix out of reset, processing on (docs/ISP_CCM.md "Calibration with a chart", 2026-12-17):
+        # the calibrated matrix, zero offsets, as configure_ccm.sh loads for ias1. M22 .. M00 (Q5.10, two's complement)
+        lappend ias1_cfg CONFIG.CCM_BYPASS_DEFAULT 0 \
+            CONFIG.CCM_M_DEFAULT 0x0984FB84FEF8FEAA0668FEEE0013FB1908D4 CONFIG.CCM_O_DEFAULT 0x000000000
+    }
     set ias1_cells [dict create awb isp_awb_0 ae isp_ae_0 dmsc v_demosaic_0 ccm isp_ccm_0 gamma v_gamma_lut_0 \
         scaler v_proc_ss_1 fb v_frmbuf_wr_0]
     foreach {k c} {dpc isp_dpc_0 lsc isp_lsc_0 bnr isp_bnr_0 sharp isp_sharp_0} {

@@ -14,7 +14,8 @@
     python run_sim.py                          # tb_d9isp (d9isp_awb + d9isp_ae), PPC=2 (4K-UHD), all tests
     ISP_PPC=1 python run_sim.py                # PPC=1 (FullHD configuration)
     python run_sim.py test_ae_digital          # one test
-    ISP_TOP=tb_d9isp_ccm python run_sim.py     # d9isp_ccm (test_ccm.py), ISP_BPC=10 (default) or 8
+    ISP_TOP=tb_d9isp_ccm python run_sim.py     # d9isp_ccm (test_ccm.py), ISP_BPC=10 (default) or 8;
+                                               # ISP_CCM_CAL=1: with the IAS1 reset defaults (matrix, offsets, BYPASS 0)
     ISP_TOP=d9isp_csi2rx python run_sim.py     # CSI-2 RX controller (test_csi2rx.py): ISP_DT=0x2B (RAW10, default),
                                                # 0x1E (YUV422 8-bit), 0x2A (RAW8), 0x2C (RAW12); ISP_LANES=4
     ISP_TOP=d9isp_demosaic python run_sim.py   # demosaic (test_demosaic.py): ISP_PPC=1/2/4, ISP_BPC=10 or 8
@@ -99,6 +100,11 @@ def main():
     elif top != "tb_d9isp":
         params["BPC"] = bpc
         tag = f"{top}_ppc{ppc}_bpc{bpc}"
+    if top == "tb_d9isp_ccm" and os.environ.get("ISP_CCM_CAL", "0") == "1":
+        # a calibrated set with offsets, processing on (create_project.tcl passes the IAS1 matrix the same way)
+        params.update({"BYPASS_DEFAULT": 0, "M_DEFAULT": "144'h0B78F9FAFE8EFE73070BFE820024F97A0A63",
+                       "O_DEFAULT": "36'hFB0FB0FB0"})
+        tag += "_cal"
     in422 = top == "d9isp_scaler" and os.environ.get("ISP_IN422", "0") == "1"
     if in422:
         params.update({"IN422": 1, "CSC": 2})
@@ -131,7 +137,8 @@ def main():
         testcase=sys.argv[1:] or None,
         extra_env={"ISP_PPC": str(ppc), "ISP_BPC": str(bpc), "ISP_DT": hex(dt), "ISP_LANES": str(lanes),
                    "ISP_OBPC": str(obpc), "ISP_CHAIN": os.environ.get("ISP_CHAIN", "ias1"),
-                   "ISP_TOP_CFG": os.environ.get("ISP_TOP_CFG", "async")},
+                   "ISP_TOP_CFG": os.environ.get("ISP_TOP_CFG", "async"),
+                   "ISP_CCM_CAL": os.environ.get("ISP_CCM_CAL", "0")},
         results_xml=str(build_dir / "results.xml"),
     )
 

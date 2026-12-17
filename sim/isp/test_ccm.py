@@ -39,6 +39,16 @@ BYPASS, ID = 0x78, 0x7C
 IDENT = [[ONE, 0, 0], [0, ONE, 0], [0, 0, ONE]]
 ZERO3 = [0, 0, 0]
 
+# reset defaults of the instance (run_sim.py ISP_CCM_CAL=1: the IAS1 set of create_project.tcl)
+CAL = os.environ.get("ISP_CCM_CAL", "0") == "1"
+if CAL:
+    _m = [0x0A63, 0xF97A, 0x0024, 0xFE82, 0x070B, 0xFE73, 0xFE8E, 0xF9FA, 0x0B78]       # M00 .. M22
+    DEF_M = [[(v - 0x10000 if v & 0x8000 else v) for v in _m[3 * r:3 * r + 3]] for r in range(3)]
+    DEF_O = [-80, -80, -80]
+    DEF_BYPASS = 0
+else:
+    DEF_M, DEF_O, DEF_BYPASS = IDENT, ZERO3, 1
+
 
 # --------------------------------------------------------------------------- AXI-Lite
 async def axil_write(dut, addr, data):
@@ -270,22 +280,41 @@ def rand_matrix(rng, span=3.0, rows_to_one=False):
 # --------------------------------------------------------------------------- tests
 @cocotb.test()
 async def test_reset_state(dut):
-    """ID, defaults: enabled, bypassed (requested and in effect), identity matrix, zero offsets."""
+    """ID, defaults: enabled, bypassed (requested and in effect), identity matrix, zero offsets (or the
+    instance's M_DEFAULT / O_DEFAULT / BYPASS_DEFAULT)."""
     b = await start(dut)
     assert await axil_read(dut, ID) == 0x43434D31
     assert await axil_read(dut, CTRL) == 1
-    assert await axil_read(dut, BYPASS) == 0x101
+    assert await axil_read(dut, BYPASS) == 0x101 * DEF_BYPASS
     for r in range(3):
         for c in range(3):
-            assert sext(await axil_read(dut, CUR_M + 4 * (3 * r + c)), 32) == IDENT[r][c]
-            assert sext(await axil_read(dut, M_BASE + 4 * (3 * r + c)), 32) == IDENT[r][c]
-        assert await axil_read(dut, CUR_OFF + 4 * r) == 0
+            assert sext(await axil_read(dut, CUR_M + 4 * (3 * r + c)), 32) == DEF_M[r][c]
+            assert sext(await axil_read(dut, M_BASE + 4 * (3 * r + c)), 32) == DEF_M[r][c]
+        assert sext(await axil_read(dut, CUR_OFF + 4 * r), 32) == DEF_O[r]
+        assert sext(await axil_read(dut, OFF_BASE + 4 * r), 32) == DEF_O[r]
+
+
+@cocotb.test()
+async def test_default_matrix(dut):
+    """No register writes at all: the first frames already use the reset matrix and offsets (or pass raw when
+    BYPASS_DEFAULT = 1)."""
+    b = await start(dut)
+    rng = np.random.default_rng(7)
+    frames = [edge_img(rng) for _ in range(2)]
+    await run(b, frames)
+    for f in range(2):
+        if DEF_BYPASS:
+            assert b.out[f][1] == [s[0] for s in b.sent[f]], f"frame {f} not passed through"
+        else:
+            check(b, f, frames, DEF_M, DEF_O, "reset matrix")
 
 
 @cocotb.test()
 async def test_bypass_default(dut):
     """Out of reset the video passes bit-exactly, padding bits included, even with a matrix committed."""
     b = await start(dut, rand_pad=True)
+    if not DEF_BYPASS:
+        await axil_write(dut, BYPASS, 1)            # this instance processes out of reset: request bypass first
     rng = np.random.default_rng(1)
     await write_matrix(dut, rand_matrix(rng), [17, -9, 33])
     frames = [rand_img(rng) for _ in range(2)]
@@ -300,6 +329,8 @@ async def test_identity(dut):
     """BYPASS off, identity matrix: pixels unchanged, padding bits zeroed."""
     b = await start(dut, rand_pad=True)
     await axil_write(dut, BYPASS, 0)
+    if CAL:
+        await write_matrix(dut, IDENT, ZERO3)       # the reset matrix is not identity here
     rng = np.random.default_rng(2)
     frames = [edge_img(rng) for _ in range(2)]
     await run(b, frames)

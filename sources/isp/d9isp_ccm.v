@@ -29,7 +29,8 @@
 // bits above 3 * PPC * BPC leave as zero.
 //
 // BYPASS (0x78) bit 0: from the next SOF the video leaves unmodified (raw TDATA, padding included,
-// same latency). Out of reset BYPASS = BYPASS_DEFAULT (1), like d9isp_awb and d9isp_ae.
+// same latency). Out of reset BYPASS = BYPASS_DEFAULT (1), like d9isp_awb and d9isp_ae; the matrix and offsets
+// out of reset are M_DEFAULT / O_DEFAULT (identity, zero unless the instance passes a calibrated set).
 //
 // Pipeline: a skid buffer (registered s_tready), then six stages that stall together:
 //   1 pixel and coefficient registers, 2 products, 3 product registers (DSP48E2 M and P),
@@ -43,8 +44,12 @@ module d9isp_ccm #
     parameter TDEST_W        = 1,
     parameter TID_W          = 1,
     parameter ENABLE_DEFAULT = 1,
-    parameter BYPASS_DEFAULT = 1       // 1: video passes through unmodified out of reset until
+    parameter BYPASS_DEFAULT = 1,      // 1: video passes through unmodified out of reset until
                                        //    software clears BYPASS (configure_ccm.sh does)
+    // matrix and offsets out of reset (all three register sets: written, committed, in use), so a calibrated
+    // camera has its colours without software. M00 in the lowest 16 bits, then M01 .. M22; OFF_R lowest, then G, B
+    parameter [9*16-1:0] M_DEFAULT = 144'h0400_0000_0000_0000_0400_0000_0000_0000_0400,   // identity
+    parameter [3*12-1:0] O_DEFAULT = 36'h000_000_000
 )
 (
     (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axis:m_axis:s_axi, ASSOCIATED_RESET aresetn" *)
@@ -152,14 +157,14 @@ always @(posedge aclk) begin
         act_bypass <= (BYPASS_DEFAULT != 0);
         frame_cnt  <= 32'd0;
         for (i = 0; i < 9; i = i + 1) begin
-            sh_m[i]  <= (i % 4 == 0) ? ONE : {CW{1'b0}};
-            pd_m[i]  <= (i % 4 == 0) ? ONE : {CW{1'b0}};
-            act_m[i] <= (i % 4 == 0) ? ONE : {CW{1'b0}};
+            sh_m[i]  <= M_DEFAULT[16*i +: 16];
+            pd_m[i]  <= M_DEFAULT[16*i +: 16];
+            act_m[i] <= M_DEFAULT[16*i +: 16];
         end
         for (i = 0; i < 3; i = i + 1) begin
-            sh_o[i]  <= {OW{1'b0}};
-            pd_o[i]  <= {OW{1'b0}};
-            act_o[i] <= {OW{1'b0}};
+            sh_o[i]  <= O_DEFAULT[12*i +: 12];
+            pd_o[i]  <= O_DEFAULT[12*i +: 12];
+            act_o[i] <= O_DEFAULT[12*i +: 12];
         end
     end else begin
         // frame start: take the committed set, the enable and the bypass request

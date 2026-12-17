@@ -59,6 +59,9 @@ module d9isp_top #
     parameter DPC_FLUSH_DEFAULT    = 16384,
     parameter BNR_FLUSH_DEFAULT    = 32768,
     parameter SHARP_FLUSH_DEFAULT  = 98304,
+    parameter CCM_BYPASS_DEFAULT   = 1,         // colour matrix out of reset: 1 raw video until software clears BYPASS,
+    parameter [143:0] CCM_M_DEFAULT = 144'h0400_0000_0000_0000_0400_0000_0000_0000_0400,  // 0 with this matrix
+    parameter [35:0]  CCM_O_DEFAULT = 36'h000_000_000,                                    // and offsets (d9isp_ccm)
     parameter MEM_FIFO_AW          = 5,         // stream FIFO in front of the writer (MEM_ASYNC): 2^MEM_FIFO_AW beats
     // derived
     parameter RTW                  = ((PPC * 10 + 7) / 8) * 8,          // raw TDATA
@@ -557,7 +560,8 @@ d9isp_demosaic #(.PPC(PPC), .IN_BPC(10), .BPC(10), .MAX_COLS(MAX_COLS), .IN_TDAT
     .interrupt(dmsc_irq)
 );
 
-d9isp_ccm #(.PPC(PPC), .BPC(10), .TUSER_W(1), .TDEST_W(1), .TID_W(1)) u_ccm (
+d9isp_ccm #(.PPC(PPC), .BPC(10), .TUSER_W(1), .TDEST_W(1), .TID_W(1), .BYPASS_DEFAULT(CCM_BYPASS_DEFAULT),
+            .M_DEFAULT(CCM_M_DEFAULT), .O_DEFAULT(CCM_O_DEFAULT)) u_ccm (
     .aclk(isp_clk), .aresetn(isp_aresetn),
     .s_axis_tdata(d_d), .s_axis_tkeep(d_k), .s_axis_tstrb(d_s), .s_axis_tuser(d_u), .s_axis_tid(d_i),
     .s_axis_tdest(d_t), .s_axis_tlast(d_l), .s_axis_tvalid(d_v), .s_axis_tready(d_r),

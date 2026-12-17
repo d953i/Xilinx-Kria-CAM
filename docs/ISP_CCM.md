@@ -210,3 +210,12 @@ Worst patches after the CCM: foliage 13.9, dark skin 13.2, blue 13.1, cyan 11.2;
 print, camera and print error cannot be separated. The grey card did not quite cover the right-most patch column
 (extrapolated there). The grey-card frame is not a lens-shading calibration: it mixes lamp fall-off with the
 vignetting. The RPi IMX519 is not calibrated (identity). Captures: `M:\kria_isp_check\hw\ccm_cal5`.
+
+Default look (`configure_ccm.sh` ias1, `v4l2_ar1335.sh`): this matrix, saturation 1.0, offsets 0, gamma 0.6. The
+gamma also starts at 0.6 without scripts: `_build_scripts` kernel patch 0017 reads `d9isp,gamma-default = <6>` from
+the IAS1 gamma node (on the KV260 2026-12-17: controls 6 after boot, RPi 10; soak `kv_p1_soak.sh 10 30` passed). A
+black offset of -80 with saturation 1.2 looked better on the lit chart and was dropped the same day: in a dim room
+the linear signal is only ~60 codes, so the offset removed R and B first and the picture turned green (means
+R 14 G 46 B 26 of 255). Any black or flare offset has to follow the scene, not be fixed. The bitstream can carry the
+matrix as reset value (`d9isp_ccm` `M_DEFAULT` / `O_DEFAULT` / `BYPASS_DEFAULT`, set for IAS1 by
+`create_project.tcl` through `d9isp_top` `CCM_*_DEFAULT`), so the colours are right without software.
