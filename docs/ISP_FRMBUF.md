@@ -13,7 +13,7 @@ the KV260 2026-12-07 (`create_project.tcl` `FRMBUF own`, 14th argument of `build
 | AXI4 master | 256-bit (4 ppc) / 128-bit, bursts of 128 beats, 16 outstanding (our settings) | 128-bit (HPC0's width: no width converter), bursts of up to 16 beats, never across 4 KB, 16 outstanding |
 | When not started | holds the stream (back-pressure upstream) | takes and drops the stream (never stalls the pipeline) |
 | Frame start | registers taken at ap_start | registers taken at the frame's SOF (a buffer programmed after ap_done is used for the next frame) |
-| Clock | 300 MHz (IAS1, `FRMBUF_CLK_MHZ`), 200 MHz (IAS0) | built for 300 MHz |
+| Clock | 333.333 MHz (IAS1, `FRMBUF_CLK_MHZ`, since 2026-12-17; 300 before), 200 MHz (IAS0) | built for 333 MHz (the PS-PL port limit) |
 
 ## Function
 
@@ -59,9 +59,11 @@ the KV260 2026-12-07 (`create_project.tcl` `FRMBUF own`, 14th argument of `build
 - **Per plane** (`d9isp_fb_plane`; 1 to 3 planes by `HAS_SEMI` / `HAS_PLANAR`):
   - a gearbox in units of PPC bytes (k = 1..4 units per beat into 16-byte words) with byte strobes: bytes past the
     line's length (WIDTH x bytes per pixel) are not written, the line's last word may be partial;
-  - a FIFO of {strobes, word} (144 bits, 2^FAW = 512 deep: two RAMB36), first word falling through to WDATA;
+  - a FIFO of {strobes, word} (144 bits, 2^FAW = 512 deep: two RAMB36) with two read stages (RAM output latch, then an
+    output register that drives WDATA; 2026-12-17, for 333 MHz: before, the first word fell through from the RAM);
   - a line-length FIFO (words per finished line);
-  - the burst scheduler: line address (plane address + line x STRIDE), words offered in the line; a burst is up to
+  - the burst scheduler: line address (plane address + line x STRIDE; the next one, address + STRIDE, is computed a
+    clock ahead since 2026-12-17), words offered in the line; a burst is up to
     16 words, never across 4 KB and never past the line end; within a line that is still coming only full bursts.
 - **AXI4 write**: round robin over the planes with a burst ready, AW registered, a queue of (plane, length) in AW
   order feeds W from that plane's FIFO (W may come before its AW), up to MAXB = 16 bursts in flight, B counted;

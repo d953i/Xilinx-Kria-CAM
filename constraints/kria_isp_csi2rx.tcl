@@ -10,12 +10,10 @@
 # registers, so the constraint also caught paths inside one clock (e.g. byte clock -> byte clock), which were then
 # timed datapath-only, without clock skew and against the wrong limit (report_methodology TIMING-16, "point 7").
 foreach csi [get_cells -quiet -hierarchical -filter {ORIG_REF_NAME == d9isp_csi2rx || REF_NAME == d9isp_csi2rx}] {
-    set clks {}
-    foreach p {rxbyteclkhs video_aclk lite_aclk dphy_clk} {
-        set c [get_clocks -quiet -of_objects [get_pins -quiet $csi/$p]]
-        if {[llength $c]} { lappend clks [lindex $c 0] }
-    }
-    set clks [lsort -unique $clks]
+    # The clocks of the receiver's own registers, not of named ports: inside d9isp_top the ports are isp_clk /
+    # s_axi_aclk (video_aclk / lite_aclk in the stand-alone IP), and a port list missed them (build _vcu 2026-12-17:
+    # reset and snapshot crossings timed as synchronous, -3.3 ns)
+    set clks [lsort -unique [get_clocks -quiet -of_objects [get_pins -quiet -hierarchical -filter "NAME =~ $csi/* && IS_CLOCK"]]]
     foreach to $clks {
         set per_to [get_property PERIOD $to]
         set to_cells [get_cells -quiet [all_registers -cells -clock $to] -filter "NAME =~ $csi/* && NAME !~ $csi/u_fifo/mem_reg*"]

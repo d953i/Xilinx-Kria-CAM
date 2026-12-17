@@ -30,10 +30,14 @@
                                                # ISP_S_TDATA_W=32 ISP_S_TDEST_W=10: its input bus in the design
     ISP_TOP=d9isp_frmbuf_wr python run_sim.py  # frame buffer writer (test_frmbuf.py): ISP_PPC=4 ISP_BPC=10 (IAS1),
                                                # 2 / 8 (IAS0)
+    ISP_TOP=d9isp_top python run_sim.py        # the whole pipeline behind one register port (test_top.py):
+                                               # ISP_TOP_CFG=async (3 clocks, default), sync (1 clock), min (no
+                                               # receiver / DPC / LSC / BNR / sharpening / writer); ISP_PPC=2/4
 
 Needs cocotb >= 2.0, numpy and Verilator >= 5.036 on PATH.
 """
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -45,7 +49,27 @@ RTL = HERE.parent.parent / "sources" / "isp"
 TESTS = {"tb_d9isp": "test_isp", "tb_d9isp_ccm": "test_ccm", "d9isp_csi2rx": "test_csi2rx",
          "d9isp_demosaic": "test_demosaic", "d9isp_gamma": "test_gamma", "d9isp_scaler": "test_scaler",
          "d9isp_frmbuf_wr": "test_frmbuf", "d9isp_dpc": "test_dpc", "d9isp_lsc": "test_lsc", "d9isp_bnr": "test_bnr",
-         "d9isp_sharp": "test_sharp", "tb_raw_chain": "test_raw_chain"}
+         "d9isp_sharp": "test_sharp", "tb_raw_chain": "test_raw_chain", "d9isp_top": "test_top"}
+TOP_CFGS = {"async": {"ISP_ASYNC": 1, "MEM_ASYNC": 1, "MEM_LITE_ASYNC": 1},
+            "sync": {},
+            "min": {"HAS_CSI2RX": 0, "HAS_DPC": 0, "HAS_LSC": 0, "HAS_BNR": 0, "HAS_SHARP": 0, "HAS_FRMBUF": 0}}
+
+
+def one_clock_wrapper():
+    """d9isp_top with isp_clk and mem_clk tied to s_axi_aclk (its sync configurations). cocotb's clocks are separate
+    signals: three of them with the same edges would race in Verilator (one domain's flops update before another's
+    sample), which the hardware's single clock net does not do. The wrapper has d9isp_top's ports and parameters but
+    those two clocks (the header is taken from d9isp_top.v)."""
+    src = (RTL / "d9isp_top.v").read_text()
+    src = re.sub(r"//[^\n]*", "", src)
+    head = src[src.index("module d9isp_top"):src.index(");", src.index("input  wire"))]
+    params = re.findall(r"parameter\s+(\w+)\s*=", head)
+    head = re.sub(r"\(\*[^*]*\*\)", "", head)
+    head = re.sub(r"\n\s*input\s+wire\s+(isp_clk|mem_clk),", "", head)
+    head = head.replace("module d9isp_top", "module tb_d9isp_top_1clk", 1)
+    inst = ", ".join(f".{p}({p})" for p in params if p not in ("RTW", "OTW"))
+    return (f"{head});\nwire isp_clk = s_axi_aclk;\nwire mem_clk = s_axi_aclk;\n"
+            f"d9isp_top #({inst}) u_top (.*);\nendmodule\n")
 
 
 def main():
@@ -66,6 +90,12 @@ def main():
     elif top == "tb_raw_chain":
         params["AW"] = int(os.environ.get("ISP_AW", "12"))
         tag = f"{top}_ppc{ppc}_aw{params['AW']}"
+    elif top == "d9isp_top":
+        cfg = os.environ.get("ISP_TOP_CFG", "async")
+        params.update({"MAX_COLS": 1024, "BAYER_DEFAULT": 1, **TOP_CFGS[cfg]})
+        tag = f"{top}_ppc{ppc}_{cfg}"
+        if cfg != "async":
+            top = "tb_d9isp_top_1clk"           # one clock net: s_axi_aclk also as isp_clk and mem_clk
     elif top != "tb_d9isp":
         params["BPC"] = bpc
         tag = f"{top}_ppc{ppc}_bpc{bpc}"
@@ -79,6 +109,10 @@ def main():
         tag += f"_s{params['S_TDATA_W']}"
     build_dir = HERE / f"sim_build_{tag}" if top != "tb_d9isp" else HERE / f"sim_build_ppc{ppc}"
     tb = HERE / f"{top}.v"
+    if top == "tb_d9isp_top_1clk":
+        build_dir.mkdir(exist_ok=True)
+        tb = build_dir / f"{top}.sv"
+        tb.write_text(one_clock_wrapper())
     runner = get_runner("verilator")
     runner.build(
         sources=sorted(RTL.glob("*.v")) + ([tb] if tb.exists() else []),
@@ -90,12 +124,14 @@ def main():
     )
     runner.test(
         hdl_toplevel=top,
-        test_module=os.environ.get("ISP_TEST_MODULE", "test_scaler422" if in422 else TESTS.get(top, "test_isp")),
+        test_module=os.environ.get("ISP_TEST_MODULE", "test_scaler422" if in422 else
+                                   TESTS.get(top, "test_top" if top == "tb_d9isp_top_1clk" else "test_isp")),
         test_dir=HERE,
         build_dir=build_dir,
         testcase=sys.argv[1:] or None,
         extra_env={"ISP_PPC": str(ppc), "ISP_BPC": str(bpc), "ISP_DT": hex(dt), "ISP_LANES": str(lanes),
-                   "ISP_OBPC": str(obpc), "ISP_CHAIN": os.environ.get("ISP_CHAIN", "ias1")},
+                   "ISP_OBPC": str(obpc), "ISP_CHAIN": os.environ.get("ISP_CHAIN", "ias1"),
+                   "ISP_TOP_CFG": os.environ.get("ISP_TOP_CFG", "async")},
         results_xml=str(build_dir / "results.xml"),
     )
 

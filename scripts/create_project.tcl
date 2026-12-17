@@ -49,6 +49,15 @@ if {![info exists BNR]} { set BNR 1 }
 # (IAS1 with GAMMA own, and the RPi one); 0 = without it.
 if {![info exists SHARP]} { set SHARP 1 }
 
+# d9isp_top (sources/isp/d9isp_top.v, docs/ISP_TOP.md): the listed raw pipelines as one d9isp_top each, with one
+# AXI-Lite register port (1 MB) in place of the single cores: ias1 = the IAS1 pipeline (IAS-AR1335, DUAL-AR1335,
+# TRIPLE-CAM; RPI-IMX519), rpi = the RPi IMX519 pipeline of TRIPLE-CAM. The block design is built with the single cores
+# first; the "D9ISP_TOP" section then puts a d9isp_top into the pipeline's CSI-2 RX hierarchy (next to the AMD D-PHY)
+# and hands it their clocks, resets, GPIO resets and interrupts (same interrupt numbers). Register addresses: IAS1
+# 0xB0400000, RPi 0xB0500000 (device tree _build_scripts triple-cam-top.dts). Needs the own cores (CSI_RX .. FRMBUF own,
+# SCALER_CLK isp) and AE_AWB 1. Empty = the single cores.
+if {![info exists D9ISP_TOP]} { set D9ISP_TOP {} }
+
 # 10-bit demosaic + gamma LUT; the data is cut to 8 bits only after the gamma LUT, IAS-AR1335 only
 # (0 = cut RAW10 to RAW8 before the demosaic, as before)
 if {![info exists ISP_10BIT]} { set ISP_10BIT 1 }
@@ -126,8 +135,17 @@ if {![info exists FRMBUF_OUTSTANDING]} { set FRMBUF_OUTSTANDING 16 }
 # (see "CLOCKS" below); empty or equal to AXI_CLK_MHZ = the AXI clock. The PS-PL ports take up to 333 MHz. HPC0 is
 # 128 bits wide: 3.2 GB/s raw at 200 MHz, which carried about 2.03 GB/s in practice, short of the 2.07 GB/s of 10-bit
 # RGB 4800x3600 x 30 fps; at 300 MHz (Kria-DUAL-AR1335_fb300, WNS +0.003 ns) 4800x3600 runs exact at 30 fps, and
-# 5120x3840 (2.4 GB/s) with IAS0 alongside too (KV260 2026-12-07, docs/ISP_SCALER.md). Default 300 (user 2026-12-07).
-if {![info exists FRMBUF_CLK_MHZ]} { set FRMBUF_CLK_MHZ 300 }
+# 5120x3840 (2.4 GB/s) with IAS0 alongside too (KV260 2026-12-07, docs/ISP_SCALER.md). Default 300 (user 2026-12-07);
+# 333.333 (the PS-PL port maximum, as the VCU designs use; user 2026-12-17) needs its own MMCM (fb_clk, "CLOCKS").
+if {![info exists FRMBUF_CLK_MHZ]} { set FRMBUF_CLK_MHZ 333.333 }
+
+# VCU (H.264 / H.265 encoder + decoder hard block of the K26), as in the zcu104_vcu design: 1 = on (user 2026-12-17:
+# an option, off unless set). Encoder 0/1 -> HP0/HP1, decoder 0/1 -> HP2/HP3 (128-bit), MCU -> HPC1 (32-bit), each
+# through two AXI register slices (VCU side / PS side) at 333.333 MHz (the writer clock fb_clk when FRMBUF_CLK_MHZ is
+# 333.333, else an MMCM vcu_clk of its own); registers on HPM0_LPD at 0x80000000 (1 MB) at 100 MHz, the VCU's own
+# AXI-Lite clock (no crossing); PLL reference 33.333 MHz; reset EMIO GPIO 19 (Linux gpio 97, high = reset; the VCU
+# runs by default); interrupt on the next free pl_ps_irq input. Linux: devicetree-kv260 triple-cam-*-vcu.dtsi.
+if {![info exists KV260_VCU]} { set KV260_VCU 0 }
 
 # Frame buffer writers of the AR1335 pipelines (IAS-AR1335, DUAL-AR1335: v_frmbuf_wr_0, and v_frmbuf_wr_ias0 of
 # IAS0): amd = AMD v_frmbuf_wr; own = sources/isp/d9isp_frmbuf_wr.v (docs/ISP_FRMBUF.md) under their cell names and
@@ -425,6 +443,12 @@ if {$::CAM_INTERFACE == "RPI"} {
         set_property used_in_synthesis false [get_files */kria_isp_csi2rx.tcl]
         set_property used_in_implementation true [get_files */kria_isp_csi2rx.tcl]
     }
+    if {[llength $::D9ISP_TOP]} {
+        # clock crossings inside d9isp_top (its receiver's: kria_isp_csi2rx.tcl above)
+        add_files -fileset constrs_1 -norecurse $srcRoot/constraints/d9isp_top.tcl
+        set_property used_in_synthesis false [get_files */d9isp_top.tcl]
+        set_property used_in_implementation true [get_files */d9isp_top.tcl]
+    }
     # camera I2C pads, sensor reset / power enable and D-PHY I/O standards of the raw pipeline's connector
     set raw_xdc [expr {$::RAW_RPI ? "kria_rpi_imx519.xdc" : "kria_ias1_ar1335.xdc"}]
     add_files -fileset constrs_1 -norecurse $srcRoot/constraints/$raw_xdc
@@ -444,6 +468,13 @@ if {$::CAM_INTERFACE == "RPI"} {
     add_files -fileset constrs_1 -norecurse $srcRoot/constraints/kria_isp_ar1335.xdc
     set_property used_in_synthesis false [get_files */kria_isp_ar1335.xdc]
     set_property used_in_implementation true [get_files */kria_isp_ar1335.xdc]
+}
+
+if {$::KV260_VCU} {
+    # register slices at the VCU / PS8 boundaries (pblocks)
+    add_files -fileset constrs_1 -norecurse $srcRoot/constraints/kv260_vcu.xdc
+    set_property used_in_synthesis false [get_files */kv260_vcu.xdc]
+    set_property used_in_implementation true [get_files */kv260_vcu.xdc]
 }
 
 update_ip_catalog
@@ -594,6 +625,20 @@ proc assign_csi2rx_addr {h base} {
         [get_bd_addr_segs -of_objects [get_bd_intf_pins $h/csi/s_axi]] -force
     assign_bd_address -offset [expr {$base + 0x1000}] -range 4K -target_address_space /cpu/Data \
         [get_bd_addr_segs -of_objects [get_bd_intf_pins $h/phy/s_axi]] -force
+}
+
+# Fixed register address of a d9isp_top (D9ISP_TOP) in CSI-2 RX hierarchy <h>: 1 MB at base (the D-PHY registers
+# behind it at base + 0x1000, through its m_axi_dphy); its frame writes go to HPC0 DDR low only
+proc assign_d9isp_top_addr {h base} {
+    assign_bd_address -offset $base -range 1M -target_address_space /cpu/Data \
+        [get_bd_addr_segs -of_objects [get_bd_intf_pins $h/d9isp/s_axi]] -force
+    assign_bd_address -offset 0 -range 4K -target_address_space [get_bd_addr_spaces $h/d9isp/m_axi_dphy] \
+        [get_bd_addr_segs -of_objects [get_bd_intf_pins $h/phy/s_axi]] -force
+    set as [get_bd_addr_spaces $h/d9isp/m_axi_mm_video]
+    assign_bd_address -target_address_space $as [get_bd_addr_segs cpu/SAXIGP0/HPC0_DDR_LOW] -force
+    foreach seg {HPC0_QSPI HPC0_DDR_HIGH HPC0_LPS_OCM} {
+        exclude_bd_addr_seg [get_bd_addr_segs cpu/SAXIGP0/$seg] -target_address_space $as
+    }
 }
 
 set own_csi [expr {$::CSI_RX eq "own" && $::IAS_PIPE}]
@@ -1411,10 +1456,37 @@ if {$fb_split} {
     set fb_out [expr {$isp_split ? 4 : 3}]
     set_property -dict [list CONFIG.NUM_OUT_CLKS $fb_out CONFIG.CLKOUT${fb_out}_USED {true} \
         CONFIG.CLKOUT${fb_out}_REQUESTED_OUT_FREQ $::FRMBUF_CLK_MHZ] [get_bd_cells cpu_clk]
-    set clk_fb [get_bd_pins cpu_clk/clk_out$fb_out]
+    # Does one VCO (800..1600 MHz, 100 MHz in, integer multiplier) give every cpu_clk output with an integer divider
+    # (0.1 %)? (The block design's FREQ_HZ shows the wizard's result only after validation, so it is worked out here.)
+    set fb_freqs [list 200 $::AXI_CLK_MHZ $::FRMBUF_CLK_MHZ]
+    if {$isp_split} { lappend fb_freqs $::ISP_CLK_MHZ }
+    set fb_own 1
+    for {set m 8} {$m <= 16 && $fb_own} {incr m} {
+        set ok 1
+        foreach f $fb_freqs {
+            set d [expr {round(100.0 * $m / $f)}]
+            if {$d < 1 || abs(100.0 * $m / $d - $f) > 0.001 * $f} { set ok 0 }
+        }
+        if {$ok} { set fb_own 0 }
+    }
+    if {$fb_own} {
+        # cpu_clk's VCO (shared with the D-PHY, AXI and ISP clocks) has no divider for it (333.333 MHz next to 400 and
+        # 200 gives 320): an MMCM of its own on pl_clk0 (fb_clk, VCO 1000 MHz for 333.333). The writer clock domain
+        # crosses asynchronously everywhere (isp_cdc / fb_cdc, the interconnects' converters, d9isp_top MEM_ASYNC).
+        set_property -dict [list CONFIG.NUM_OUT_CLKS [expr {$fb_out - 1}] CONFIG.CLKOUT${fb_out}_USED {false}] [get_bd_cells cpu_clk]
+        create_bd_cell -type ip -vlnv xilinx.com:ip:clk_wiz:6.0 fb_clk
+        set_property -dict [list CONFIG.USE_LOCKED {true} CONFIG.USE_RESET {false} CONFIG.NUM_OUT_CLKS {1} \
+            CONFIG.CLKOUT1_USED {true} CONFIG.CLKOUT1_REQUESTED_OUT_FREQ $::FRMBUF_CLK_MHZ] [get_bd_cells fb_clk]
+        connect_bd_net [get_bd_pins cpu/pl_clk0] [get_bd_pins fb_clk/clk_in1]
+        set clk_fb [get_bd_pins fb_clk/clk_out1]
+        puts stdout "FRAME BUFFER WRITER CLOCK: no cpu_clk VCO for {$fb_freqs} MHz: own MMCM fb_clk"
+    } else {
+        set clk_fb [get_bd_pins cpu_clk/clk_out$fb_out]
+    }
     create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:5.0 fb_reset
     connect_bd_net $clk_fb [get_bd_pins fb_reset/slowest_sync_clk]
     connect_bd_net [get_bd_pins cpu/pl_resetn0] [get_bd_pins fb_reset/ext_reset_in]
+    if {$fb_own} { connect_bd_net [get_bd_pins fb_clk/locked] [get_bd_pins fb_reset/dcm_locked] }
     set rst_fb_ic [get_bd_pins fb_reset/interconnect_aresetn]
     set rst_fb [get_bd_pins fb_reset/peripheral_aresetn]
 
@@ -1452,9 +1524,98 @@ if {$fb_split} {
         connect_bd_net $src $pin
         if {[string match -nocase *clk* $p]} { lappend fb_moved $p }
     }
-    puts stdout "FRAME BUFFER WRITER CLOCK $::FRMBUF_CLK_MHZ MHz (clk_out$fb_out): [join [lsort $fb_moved] {, }]\
+    puts stdout "FRAME BUFFER WRITER CLOCK $::FRMBUF_CLK_MHZ MHz ([string trimleft $clk_fb /]): [join [lsort $fb_moved] {, }]\
         ([expr {$fb_src eq "/isp_cdc/M_AXIS" ? "isp_cdc" : "fb_cdc after $fb_src"}])"
     lappend isp_extra_cells [get_bd_cells fb_reset]
+    regenerate_bd_layout
+    save_bd_design
+}
+
+##### VCU (KV260_VCU) ###########################################################
+#
+# Taken from the zcu104_vcu design (its scripts/create_project.tcl and constraints), which met 333 MHz on the ZCU104's
+# XCZU7EV: the VCU -> PS8 hard-block routes are long, so each master goes through two register slices (vcu_rs_*_v next
+# to the VCU, vcu_rs_*_p next to the PS8; pblocks in constraints/kv260_vcu.xdc). The register port is HPM0_LPD on the
+# VCU's AXI-Lite clock (100 MHz: its pulse-width limit is 125 MHz) with an AXI4 -> AXI4-Lite protocol converter, so
+# no register access crosses a clock. Resets: vcu_rst (AXI clock: the register slices), vcu_lite_rst (100 MHz: the
+# converter), vcu_core_rst (100 MHz, + EMIO GPIO 19: vcu_resetn).
+if {$::KV260_VCU} {
+    set_property -dict [list \
+        CONFIG.PSU__USE__S_AXI_GP1 {1} CONFIG.PSU__SAXIGP1__DATA_WIDTH {32} \
+        CONFIG.PSU__USE__S_AXI_GP2 {1} CONFIG.PSU__SAXIGP2__DATA_WIDTH {128} \
+        CONFIG.PSU__USE__S_AXI_GP3 {1} CONFIG.PSU__SAXIGP3__DATA_WIDTH {128} \
+        CONFIG.PSU__USE__S_AXI_GP4 {1} CONFIG.PSU__SAXIGP4__DATA_WIDTH {128} \
+        CONFIG.PSU__USE__S_AXI_GP5 {1} CONFIG.PSU__SAXIGP5__DATA_WIDTH {128} \
+        CONFIG.PSU__USE__M_AXI_GP2 {1} CONFIG.PSU__MAXIGP2__DATA_WIDTH {32}] [get_bd_cells cpu]
+
+    # clocks: 333.333 (AXI), 33.333 (PLL reference), 100 (AXI-Lite); fb_clk has them from its 1000 MHz VCO
+    if {[llength [get_bd_cells -quiet fb_clk]] && abs($::FRMBUF_CLK_MHZ - 333.333) < 0.01} {
+        set vclk fb_clk
+    } else {
+        set vclk vcu_clk
+        create_bd_cell -type ip -vlnv xilinx.com:ip:clk_wiz:6.0 vcu_clk
+        set_property -dict [list CONFIG.USE_LOCKED {true} CONFIG.USE_RESET {false} CONFIG.NUM_OUT_CLKS {1} \
+            CONFIG.CLKOUT1_USED {true} CONFIG.CLKOUT1_REQUESTED_OUT_FREQ {333.333}] [get_bd_cells vcu_clk]
+        connect_bd_net [get_bd_pins cpu/pl_clk0] [get_bd_pins vcu_clk/clk_in1]
+    }
+    set_property -dict [list CONFIG.NUM_OUT_CLKS {3} \
+        CONFIG.CLKOUT2_USED {true} CONFIG.CLKOUT2_REQUESTED_OUT_FREQ {33.333} \
+        CONFIG.CLKOUT3_USED {true} CONFIG.CLKOUT3_REQUESTED_OUT_FREQ {100.000}] [get_bd_cells $vclk]
+    set v_axi  [get_bd_pins $vclk/clk_out1]
+    set v_ref  [get_bd_pins $vclk/clk_out2]
+    set v_lite [get_bd_pins $vclk/clk_out3]
+
+    foreach {r c} [list vcu_rst $v_axi vcu_lite_rst $v_lite vcu_core_rst $v_lite] {
+        create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:5.0 $r
+        connect_bd_net $c [get_bd_pins $r/slowest_sync_clk]
+        connect_bd_net [get_bd_pins cpu/pl_resetn0] [get_bd_pins $r/ext_reset_in]
+        connect_bd_net [get_bd_pins $vclk/locked] [get_bd_pins $r/dcm_locked]
+    }
+    # EMIO GPIO 19, high = reset (Linux xlnx_vcu reset-gpios, active low on vcu_resetn); asynchronous to the PL, so
+    # through vcu_core_rst's synchronizing aux input
+    create_bd_cell -type ip -vlnv xilinx.com:ip:xlslice:1.0 vcu_gpio_19
+    set_property -dict [list CONFIG.DIN_WIDTH {95} CONFIG.DIN_FROM {19} CONFIG.DIN_TO {19}] [get_bd_cells vcu_gpio_19]
+    connect_bd_net [get_bd_pins cpu/emio_gpio_o] [get_bd_pins vcu_gpio_19/Din]
+    set_property CONFIG.C_AUX_RESET_HIGH {1} [get_bd_cells vcu_core_rst]
+    connect_bd_net [get_bd_pins vcu_gpio_19/Dout] [get_bd_pins vcu_core_rst/aux_reset_in]
+
+    create_bd_cell -type ip -vlnv xilinx.com:ip:vcu:1.2 vcu
+    set_property -dict [list CONFIG.ENABLE_ENCODER {TRUE} CONFIG.ENABLE_DECODER {TRUE} CONFIG.ENC_BUFFER_EN {FALSE}] \
+        [get_bd_cells vcu]
+    connect_bd_net $v_ref [get_bd_pins vcu/pll_ref_clk]
+    connect_bd_net [get_bd_pins vcu_core_rst/peripheral_aresetn] [get_bd_pins vcu/vcu_resetn]
+    foreach p {m_axi_enc_aclk m_axi_dec_aclk m_axi_mcu_aclk} { connect_bd_net $v_axi [get_bd_pins vcu/$p] }
+    foreach {vp pp pc} {M_AXI_ENC0 S_AXI_HP0_FPD saxihp0_fpd_aclk  M_AXI_ENC1 S_AXI_HP1_FPD saxihp1_fpd_aclk
+                        M_AXI_DEC0 S_AXI_HP2_FPD saxihp2_fpd_aclk  M_AXI_DEC1 S_AXI_HP3_FPD saxihp3_fpd_aclk
+                        M_AXI_MCU  S_AXI_HPC1_FPD saxihpc1_fpd_aclk} {
+        set rs vcu_rs_[string tolower [string range $vp 6 end]]
+        foreach s {_v _p} {
+            create_bd_cell -type ip -vlnv xilinx.com:ip:axi_register_slice:2.1 $rs$s
+            set_property -dict [list CONFIG.REG_AW {1} CONFIG.REG_AR {1} CONFIG.REG_W {1} CONFIG.REG_R {1} \
+                CONFIG.REG_B {1}] [get_bd_cells $rs$s]
+            connect_bd_net $v_axi [get_bd_pins $rs$s/aclk]
+            connect_bd_net [get_bd_pins vcu_rst/interconnect_aresetn] [get_bd_pins $rs$s/aresetn]
+        }
+        connect_bd_intf_net [get_bd_intf_pins vcu/$vp] [get_bd_intf_pins ${rs}_v/S_AXI]
+        connect_bd_intf_net [get_bd_intf_pins ${rs}_v/M_AXI] [get_bd_intf_pins ${rs}_p/S_AXI]
+        connect_bd_intf_net [get_bd_intf_pins ${rs}_p/M_AXI] [get_bd_intf_pins cpu/$pp]
+        connect_bd_net $v_axi [get_bd_pins cpu/$pc]
+    }
+
+    # registers: HPM0_LPD (100 MHz) -> AXI4-Lite -> the VCU's AXI-Lite port
+    create_bd_cell -type ip -vlnv xilinx.com:ip:axi_protocol_converter:2.1 vcu_lite_pc
+    set_property -dict [list CONFIG.SI_PROTOCOL {AXI4} CONFIG.MI_PROTOCOL {AXI4LITE} CONFIG.DATA_WIDTH {32} \
+        CONFIG.TRANSLATION_MODE {2}] [get_bd_cells vcu_lite_pc]
+    connect_bd_net $v_lite [get_bd_pins vcu_lite_pc/aclk]
+    connect_bd_net [get_bd_pins vcu_lite_rst/interconnect_aresetn] [get_bd_pins vcu_lite_pc/aresetn]
+    connect_bd_net $v_lite [get_bd_pins cpu/maxihpm0_lpd_aclk]
+    connect_bd_net $v_lite [get_bd_pins vcu/s_axi_lite_aclk]
+    connect_bd_intf_net [get_bd_intf_pins cpu/M_AXI_HPM0_LPD] [get_bd_intf_pins vcu_lite_pc/S_AXI]
+    connect_bd_intf_net [get_bd_intf_pins vcu_lite_pc/M_AXI] [get_bd_intf_pins vcu/S_AXI_LITE]
+
+    connect_irq2ps vcu vcu_host_interrupt 0
+    puts stdout "VCU: AXI [string trimleft $v_axi /], reference [string trimleft $v_ref /], AXI-Lite\
+        [string trimleft $v_lite /]; reset EMIO 19"
     regenerate_bd_layout
     save_bd_design
 }
@@ -1748,68 +1909,334 @@ if {$::CAMERA == "ISP-AR1335"} {
     
 }
 
+##### D9ISP_TOP ################################################################
+#
+# Each pipeline listed in D9ISP_TOP becomes one d9isp_top (see the setting). Its cores were built above as single
+# cells; here a d9isp_top goes into the pipeline's CSI-2 RX hierarchy <h> in place of d9isp_csi2rx and its AXI
+# crossbar, next to the D-PHY (PPI, D-PHY registers through m_axi_dphy). New hierarchy pins carry what the other cores
+# had: the writer clock and reset, the EMIO GPIO resets of demosaic / gamma LUT / scaler / writer, the interrupts (same
+# concat inputs, so the same numbers in the device tree) and the frame writes (same fb_interconnect port). The cores,
+# their clock converters (<cell>_cc, isp_cdc, fb_cdc) and the interconnect ports they used go. The register port is
+# the one the CSI-2 RX had (ps2pl, AXI clock).
+
+# a pin to connect to so that <pin> joins the net it is on now: another pin of that net that does not belong to a
+# cell (or interconnect) whose path starts with one of <skip> (cells about to go, ports about to be rewired)
+proc d9_src {pin skip} {
+    set p [get_bd_pins $pin]
+    set n [get_bd_nets -quiet -of_objects $p]
+    if {![llength $n]} { error "D9ISP_TOP: $pin is not connected" }
+    foreach q [get_bd_pins -of_objects $n] {
+        if {$q eq $p} { continue }
+        set ok 1
+        foreach s $skip { if {[string match $s/* [string trimleft $q /]]} { set ok 0; break } }
+        if {$ok} { return $q }
+    }
+    error "D9ISP_TOP: no source for $pin"
+}
+# pins on the net of <pin> other than <pin> itself
+proc d9_peers {pin} {
+    set p [get_bd_pins $pin]
+    set n [get_bd_nets -quiet -of_objects $p]
+    if {![llength $n]} { return {} }
+    return [lsearch -all -inline -not -exact [get_bd_pins -of_objects $n] $p]
+}
+proc d9_intf_peer {pin} {
+    set p [get_bd_intf_pins $pin]
+    set n [get_bd_intf_nets -quiet -of_objects $p]
+    if {![llength $n]} { return {} }
+    return [lsearch -inline -not -exact [get_bd_intf_pins -of_objects $n] $p]
+}
+
+# AXI interconnect <ic>: the master ports still connected move down to M00, M01, ... with their clocks and resets;
+# returns how many are left (0: the caller deletes the interconnect)
+proc d9_compact_ic {ic} {
+    set n [get_property CONFIG.NUM_MI [get_bd_cells $ic]]
+    set keep {}
+    set gone 0
+    for {set i 0} {$i < $n} {incr i} {
+        set m M[format %02u $i]
+        set peer [d9_intf_peer $ic/${m}_AXI]
+        if {[llength $peer]} {
+            lappend keep [list $peer [d9_src $ic/${m}_ACLK [list $ic]] [d9_src $ic/${m}_ARESETN [list $ic]]]
+        } else {
+            incr gone
+        }
+    }
+    if {![llength $keep]} { return 0 }
+    if {!$gone} { return [llength $keep] }
+    for {set i 0} {$i < $n} {incr i} {
+        set m M[format %02u $i]
+        set inet [get_bd_intf_nets -quiet -of_objects [get_bd_intf_pins $ic/${m}_AXI]]
+        if {[llength $inet]} { delete_bd_objs $inet }
+        foreach s {ACLK ARESETN} {
+            set pin [get_bd_pins $ic/${m}_$s]
+            set net [get_bd_nets -quiet -of_objects $pin]
+            if {[llength $net]} { disconnect_bd_net $net $pin }
+        }
+    }
+    set_property CONFIG.NUM_MI [llength $keep] [get_bd_cells $ic]
+    set j 0
+    foreach k $keep {
+        lassign $k peer clk rst
+        set m M[format %02u $j]
+        connect_bd_intf_net -boundary_type upper [get_bd_intf_pins $ic/${m}_AXI] $peer
+        connect_bd_net $clk [get_bd_pins $ic/${m}_ACLK]
+        connect_bd_net $rst [get_bd_pins $ic/${m}_ARESETN]
+        incr j
+    }
+    puts stdout "D9ISP_TOP: $ic $n -> $j master ports"
+    return $j
+}
+
+# g: group of the pipeline's cells (ISP, ISP2); h: its CSI-2 RX hierarchy; cells: role -> cell name in g (dpc lsc bnr
+# sharp may be missing); cfg: CONFIG of d9isp_top; isp_rst: static reset of the ISP clock domain; mem_rst: that of the
+# writer's; lanes: D-PHY data lanes. Both resets are output pins of proc_sys_reset cells.
+proc d9isp_top_replace {g h cells cfg isp_rst mem_rst lanes} {
+    set t $h/d9isp
+    foreach k {awb ae dmsc ccm gamma scaler fb} { set $k $g/[dict get $cells $k] }
+
+    # what goes: the single cores, their clock converters, receiver and crossbar of the hierarchy
+    set del [list $h/csi $h/xbar]
+    dict for {k c} $cells {
+        lappend del $g/$c
+        if {[llength [get_bd_cells -quiet $g/${c}_cc]]} { lappend del $g/${c}_cc }
+    }
+    foreach c {isp_cdc fb_cdc} {
+        if {[llength [get_bd_cells -quiet $g/$c]]} { lappend del $g/$c }
+    }
+
+    # sources of the new hierarchy inputs (from the cores' nets) and sinks of its outputs
+    set srcs [dict create]
+    foreach {p donor} [list mem_clk $fb/ap_clk dmsc_resetn $dmsc/ap_rst_n gamma_resetn $gamma/ap_rst_n \
+                            scaler_resetn $scaler/aresetn_ctrl fb_resetn $fb/ap_rst_n] {
+        dict set srcs $p [d9_src $donor $del]
+    }
+    set sinks [dict create]
+    foreach {p donor} [list awb_irq $awb/irq ae_irq $ae/irq dmsc_irq $dmsc/interrupt gamma_irq $gamma/interrupt \
+                            fb_irq $fb/interrupt] {
+        dict set sinks $p [d9_peers $donor]
+    }
+    set mm_peer [d9_intf_peer $fb/m_axi_mm_video]
+
+    puts stdout "D9ISP_TOP $t replaces: [join [lsort $del] {, }]"
+    delete_bd_objs {*}[lmap c $del {get_bd_cells $c}]
+    set vo [get_bd_intf_pins $h/video_out]
+    set vn [get_bd_intf_nets -quiet -of_objects $vo]
+    if {[llength $vn]} { delete_bd_objs $vn }
+    delete_bd_objs $vo
+
+    # ISP clock domain on its static reset (not the receiver's video reset GPIO: that would reset every block)
+    set vr [get_bd_pins $h/video_aresetn]
+    set vrn [get_bd_nets -quiet -of_objects $vr]
+    if {[llength $vrn]} { disconnect_bd_net $vrn $vr }
+    connect_bd_net [get_bd_pins $isp_rst] $vr
+
+    dict for {p src} $srcs {
+        create_bd_pin -dir I -type [expr {$p eq "mem_clk" ? "clk" : "rst"}] $h/$p
+        connect_bd_net $src [get_bd_pins $h/$p]
+    }
+    create_bd_pin -dir I -type rst $h/mem_aresetn
+    connect_bd_net [get_bd_pins $mem_rst] [get_bd_pins $h/mem_aresetn]
+
+    create_bd_cell -type module -reference d9isp_top $t
+    set_property -dict $cfg [get_bd_cells $t]
+    connect_bd_intf_net [get_bd_intf_pins $h/csirxss_s_axi] [get_bd_intf_pins $t/s_axi]
+    connect_bd_intf_net [get_bd_intf_pins $t/m_axi_dphy] [get_bd_intf_pins $h/phy/s_axi]
+    foreach {from to} [list $h/lite_aclk $t/s_axi_aclk $h/lite_aresetn $t/s_axi_aresetn $h/dphy_clk_200M $t/dphy_clk \
+                            $t/dphy_core_rst $h/phy/core_rst $h/video_aclk $t/isp_clk $h/video_aresetn $t/isp_aresetn \
+                            $h/mem_clk $t/mem_clk $h/mem_aresetn $t/mem_aresetn $h/dmsc_resetn $t/dmsc_resetn \
+                            $h/gamma_resetn $t/gamma_resetn $h/scaler_resetn $t/scaler_resetn $h/fb_resetn $t/fb_resetn \
+                            $t/csi_irq $h/csirxss_csi_irq $h/phy/rxbyteclkhs $t/rxbyteclkhs \
+                            $h/phy/cl_stopstate $t/cl_stopstate $h/phy/cl_rxclkactivehs $t/cl_rxclkactivehs \
+                            $t/cl_enable $h/phy/cl_enable] {
+        connect_bd_net [get_bd_pins $from] [get_bd_pins $to]
+    }
+    for {set l 0} {$l < 4} {incr l} {
+        foreach s {rxdatahs rxvalidhs rxactivehs rxsynchs stopstate errsoths errsotsynchs} {
+            if {$l < $lanes} {
+                connect_bd_net [get_bd_pins $h/phy/dl${l}_$s] [get_bd_pins $t/dl${l}_$s]
+            } else {
+                connect_bd_net [get_bd_pins $h/[expr {$s eq "rxdatahs" ? "zero8" : "zero1"}]/dout] [get_bd_pins $t/dl${l}_$s]
+            }
+        }
+        if {$l < $lanes} {
+            foreach s {enable forcerxmode} { connect_bd_net [get_bd_pins $t/dl${l}_$s] [get_bd_pins $h/phy/dl${l}_$s] }
+        }
+    }
+    dict for {p peers} $sinks {
+        create_bd_pin -dir O -type intr $h/$p
+        connect_bd_net [get_bd_pins $t/$p] [get_bd_pins $h/$p]
+        if {[llength $peers]} { connect_bd_net [get_bd_pins $h/$p] {*}$peers }
+    }
+    create_bd_intf_pin -mode Master -vlnv xilinx.com:interface:aximm_rtl:1.0 $h/m_axi_mm_video
+    connect_bd_intf_net [get_bd_intf_pins $t/m_axi_mm_video] [get_bd_intf_pins $h/m_axi_mm_video]
+    connect_bd_intf_net -boundary_type upper [get_bd_intf_pins $h/m_axi_mm_video] $mm_peer
+    # raw stream input: unused with the own receiver (HAS_CSI2RX 1)
+    create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant:1.1 $h/raw_off
+    set_property -dict [list CONFIG.CONST_WIDTH {1} CONFIG.CONST_VAL {0}] [get_bd_cells $h/raw_off]
+    connect_bd_net [get_bd_pins $h/raw_off/dout] [get_bd_pins $t/s_axis_raw_tvalid]
+    puts stdout "D9ISP_TOP $t: [join [lmap {k v} $cfg {format %s=%s [string range $k 7 end] $v}] {, }]"
+}
+
+# Group pins left dangling by the cores that went (e.g. the RPi cores' AXI-Lite ports at ISP2's boundary, then the
+# ISP boundary pins of the vpss_interconnect ports that led there): a pin of a top-level hierarchy whose inner or outer
+# net reaches nothing else is removed, repeated until none is left; d9_compact_ic then frees the interconnect ports.
+# (distinct ends: inside a hierarchy the ports of a net include the hierarchy's own pin, which is also one of its pins)
+proc d9_net_ends {n intf} {
+    if {![llength $n]} { return 0 }
+    if {$intf} {
+        set e [concat [get_bd_intf_pins -quiet -of_objects $n] [get_bd_intf_ports -quiet -of_objects $n]]
+    } else {
+        set e [concat [get_bd_pins -quiet -of_objects $n] [get_bd_ports -quiet -of_objects $n]]
+    }
+    return [llength [lsort -unique $e]]
+}
+proc d9_prune_groups {} {
+    while 1 {
+        set gone {}
+        # plain hierarchies only (an AXI interconnect is a hierarchy too, its ports are not ours to remove)
+        foreach g [get_bd_cells -quiet -filter {TYPE == hier && VLNV !~ "*axi_interconnect*"}] {
+            foreach ip [get_bd_intf_pins -quiet -of_objects $g] {
+                if {[d9_net_ends [get_bd_intf_nets -quiet -boundary_type lower -of_objects $ip] 1] < 2 ||
+                    [d9_net_ends [get_bd_intf_nets -quiet -boundary_type upper -of_objects $ip] 1] < 2} { lappend gone $ip }
+            }
+            # plain pins only: the member pins of an interface pin have no nets of their own
+            foreach pn [get_bd_pins -quiet -of_objects $g -filter {INTF != TRUE}] {
+                if {[d9_net_ends [get_bd_nets -quiet -boundary_type lower -of_objects $pn] 0] < 2 ||
+                    [d9_net_ends [get_bd_nets -quiet -boundary_type upper -of_objects $pn] 0] < 2} { lappend gone $pn }
+            }
+        }
+        if {![llength $gone]} { return }
+        puts stdout "D9ISP_TOP: unused group pins removed: [join [lsort $gone] {, }]"
+        delete_bd_objs {*}$gone
+    }
+}
+
+set top_ias1 [expr {"ias1" in $::D9ISP_TOP && $::IAS_PIPE}]
+set top_rpi  [expr {"rpi" in $::D9ISP_TOP && $::RPI_PIPE}]
+if {$top_ias1 || $top_rpi} {
+    if {!($own_csi && $own_dmsc && $own_gamma && $own_scaler && $own_frmbuf && $::AE_AWB == 1 && $::ISP_10BIT)} {
+        error "D9ISP_TOP needs the own cores (CSI_RX, DEMOSAIC, GAMMA, SCALER, FRMBUF own, ISP_PPC 2 or 4), AE_AWB 1 and ISP_10BIT 1"
+    }
+    if {$top_ias1 && $isp_split && $::SCALER_CLK ne "isp"} { error "D9ISP_TOP ias1 needs SCALER_CLK isp" }
+}
+if {$top_ias1} {
+    # clocks: AXI (clk_out2), ISP (clk_out3 with isp_split), writer (FRMBUF_CLK_MHZ with fb_split)
+    set mem_ne_isp [expr {$fb_split || $isp_split}]
+    set ias1_cfg [list CONFIG.PPC $::ISP_PPC CONFIG.LANES [expr {$::RAW_RPI ? 2 : 4}] CONFIG.OBPC $gam_obpc \
+        CONFIG.MAX_COLS $::ISP_MAX_COLS CONFIG.URAM 1 CONFIG.CSI_AW 12 CONFIG.HAS_CSI2RX 1 CONFIG.HAS_DPC $::DPC \
+        CONFIG.HAS_LSC $::LSC CONFIG.HAS_BNR $::BNR CONFIG.HAS_SHARP $::SHARP CONFIG.HAS_FRMBUF 1 \
+        CONFIG.HAS_RGBX10 $cut_late CONFIG.ISP_ASYNC $isp_split CONFIG.MEM_ASYNC $mem_ne_isp \
+        CONFIG.MEM_LITE_ASYNC $fb_split CONFIG.BAYER_DEFAULT [expr {$::RAW_RPI ? 0 : 1}] \
+        CONFIG.AE_LINES_MAX_DEFAULT $isp_lines_max CONFIG.AE_LINES_DEFAULT $isp_lines \
+        CONFIG.AE_AGAIN_MAX_DEFAULT [expr {$::RAW_RPI ? 0x4000 : 0x1F00}] \
+        CONFIG.RTW [expr {(($::ISP_PPC * 10 + 7) / 8) * 8}] CONFIG.OTW [expr {((3 * $::ISP_PPC * $gam_obpc + 7) / 8) * 8}]]
+    set ias1_cells [dict create awb isp_awb_0 ae isp_ae_0 dmsc v_demosaic_0 ccm isp_ccm_0 gamma v_gamma_lut_0 \
+        scaler v_proc_ss_1 fb v_frmbuf_wr_0]
+    foreach {k c} {dpc isp_dpc_0 lsc isp_lsc_0 bnr isp_bnr_0 sharp isp_sharp_0} {
+        if {[llength [get_bd_cells -quiet ISP/$c]]} { dict set ias1_cells $k $c }
+    }
+    set ias1_isp_rst [expr {$isp_split ? "ISP/isp_hs_reset/peripheral_aresetn" : "ISP/isp_reset/peripheral_aresetn"}]
+    set ias1_mem_rst [expr {$fb_split ? "ISP/fb_reset/peripheral_aresetn" : "ISP/isp_reset/peripheral_aresetn"}]
+    d9isp_top_replace ISP ISP/mipi_csi2_rx_subsyst_0 $ias1_cells $ias1_cfg $ias1_isp_rst $ias1_mem_rst \
+        [expr {$::RAW_RPI ? 2 : 4}]
+}
+if {$top_rpi} {
+    # one clock: the AXI clock (2 ppc)
+    set rpi_cfg [list CONFIG.PPC 2 CONFIG.LANES 2 CONFIG.OBPC 10 CONFIG.MAX_COLS $::ISP_MAX_COLS CONFIG.URAM 1 \
+        CONFIG.CSI_AW 12 CONFIG.HAS_CSI2RX 1 CONFIG.HAS_DPC $::DPC CONFIG.HAS_LSC $::LSC CONFIG.HAS_BNR $::BNR \
+        CONFIG.HAS_SHARP $::SHARP CONFIG.HAS_FRMBUF 1 CONFIG.HAS_RGBX10 1 CONFIG.ISP_ASYNC 0 CONFIG.MEM_ASYNC 0 \
+        CONFIG.MEM_LITE_ASYNC 0 CONFIG.BAYER_DEFAULT 0 CONFIG.AE_LINES_MAX_DEFAULT 3715 CONFIG.AE_LINES_DEFAULT 1000 \
+        CONFIG.AE_AGAIN_MAX_DEFAULT 0x4000 CONFIG.RTW 24 CONFIG.OTW 64]
+    set rpi_cells [dict create awb isp_awb_rpi ae isp_ae_rpi dmsc v_demosaic_rpi ccm isp_ccm_rpi gamma v_gamma_lut_rpi \
+        scaler v_proc_ss_rpi fb v_frmbuf_wr_rpi]
+    foreach {k c} {dpc isp_dpc_rpi lsc isp_lsc_rpi bnr isp_bnr_rpi sharp isp_sharp_rpi} {
+        if {[llength [get_bd_cells -quiet ISP2/$c]]} { dict set rpi_cells $k $c }
+    }
+    d9isp_top_replace ISP2 ISP2/mipi_csi2_rx_subsyst_2 $rpi_cells $rpi_cfg ISP/isp_reset/peripheral_aresetn \
+        ISP/isp_reset/peripheral_aresetn 2
+}
+if {$top_ias1 || $top_rpi} {
+    d9_prune_groups
+    # interconnect ports of the cores that went (vpss_interconnect, isp_lite, and ps2pl's port of isp_lite)
+    foreach ic {ISP/isp_lite ISP/vpss_interconnect} {
+        if {[llength [get_bd_cells -quiet $ic]] && [d9_compact_ic $ic] == 0} {
+            puts stdout "D9ISP_TOP: $ic has no master port left, removed"
+            delete_bd_objs [get_bd_cells $ic]
+        }
+    }
+    d9_prune_groups
+    d9_compact_ic ps2pl
+    regenerate_bd_layout
+    save_bd_design
+}
+
 if { ($::CAMERA == "RPI-IMX219") || $::IAS_PIPE} {
 
     assign_bd_address -target_address_space /cpu/Data [get_bd_addr_segs iic2cam/S_AXI/Reg] -force
-    if {$own_csi} {
+    if {$top_ias1} {
+        assign_d9isp_top_addr ISP/mipi_csi2_rx_subsyst_0 0xB0400000
+    } elseif {$own_csi} {
         assign_csi2rx_addr ISP/mipi_csi2_rx_subsyst_0 0xB0010000
     } else {
         assign_bd_address -target_address_space /cpu/Data [get_bd_addr_segs ISP/mipi_csi2_rx_subsyst_0/csirxss_s_axi/Reg] -force
     }
-    if {$own_dmsc} {
-        # d9isp_demosaic at v_demosaic's address (_build_scripts ar1335-ias.dts: v_demosaic@a0000000)
-        assign_bd_address -offset 0xA0000000 -range 64K -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_demosaic_0/s_axi_CTRL/reg0] -force
-    } else {
-        assign_bd_address -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_demosaic_0/s_axi_CTRL/Reg] -force
-    }
-    if {$own_frmbuf} {
-        # d9isp_frmbuf_wr at v_frmbuf_wr's address (_build_scripts ar1335-ias.dts: v_frmbuf_wr@a0010000)
-        assign_bd_address -offset 0xA0010000 -range 64K -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_frmbuf_wr_0/s_axi_CTRL/reg0] -force
-    } else {
-        assign_bd_address -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_frmbuf_wr_0/s_axi_CTRL/Reg] -force
-    }
-    if {$own_gamma} {
-        # d9isp_gamma at v_gamma_lut's address (_build_scripts ar1335-ias.dts: gamma_lut@a0020000)
-        assign_bd_address -offset 0xA0020000 -range 64K -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_gamma_lut_0/s_axi_CTRL/reg0] -force
-    } else {
-        assign_bd_address -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_gamma_lut_0/s_axi_CTRL/Reg] -force
-    }
-    if {$::IAS_PIPE} {
-        # d9isp_ccm at the old CSC address (_build_scripts ar1335-ias.dts: isp_ccm@a0030000)
-        assign_bd_address -offset 0xA0030000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_ccm_0/s_axi/reg0] -force
-    } else {
-        assign_bd_address -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_proc_ss_0/s_axi_ctrl/Reg] -force
-    }
-    if {$own_scaler} {
-        # d9isp_scaler at the VPSS address, 256 KB (_build_scripts ar1335-ias.dts: scaler@a0040000)
-        assign_bd_address -offset 0xA0040000 -range 256K -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_proc_ss_1/s_axi_ctrl/reg0] -force
-    } else {
-        assign_bd_address -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_proc_ss_1/s_axi_ctrl/Reg] -force
-    }
-    assign_bd_address -target_address_space /ISP/v_frmbuf_wr_0/$fbw_as [get_bd_addr_segs cpu/SAXIGP0/HPC0_DDR_LOW] -force
-    exclude_bd_addr_seg [get_bd_addr_segs cpu/SAXIGP0/HPC0_QSPI] -target_address_space [get_bd_addr_spaces ISP/v_frmbuf_wr_0/$fbw_as]
-    exclude_bd_addr_seg [get_bd_addr_segs cpu/SAXIGP0/HPC0_DDR_HIGH] -target_address_space [get_bd_addr_spaces ISP/v_frmbuf_wr_0/$fbw_as]
-    exclude_bd_addr_seg [get_bd_addr_segs cpu/SAXIGP0/HPC0_LPS_OCM] -target_address_space [get_bd_addr_spaces ISP/v_frmbuf_wr_0/$fbw_as]
+    if {!$top_ias1} {
+        if {$own_dmsc} {
+            # d9isp_demosaic at v_demosaic's address (_build_scripts ar1335-ias.dts: v_demosaic@a0000000)
+            assign_bd_address -offset 0xA0000000 -range 64K -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_demosaic_0/s_axi_CTRL/reg0] -force
+        } else {
+            assign_bd_address -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_demosaic_0/s_axi_CTRL/Reg] -force
+        }
+        if {$own_frmbuf} {
+            # d9isp_frmbuf_wr at v_frmbuf_wr's address (_build_scripts ar1335-ias.dts: v_frmbuf_wr@a0010000)
+            assign_bd_address -offset 0xA0010000 -range 64K -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_frmbuf_wr_0/s_axi_CTRL/reg0] -force
+        } else {
+            assign_bd_address -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_frmbuf_wr_0/s_axi_CTRL/Reg] -force
+        }
+        if {$own_gamma} {
+            # d9isp_gamma at v_gamma_lut's address (_build_scripts ar1335-ias.dts: gamma_lut@a0020000)
+            assign_bd_address -offset 0xA0020000 -range 64K -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_gamma_lut_0/s_axi_CTRL/reg0] -force
+        } else {
+            assign_bd_address -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_gamma_lut_0/s_axi_CTRL/Reg] -force
+        }
+        if {$::IAS_PIPE} {
+            # d9isp_ccm at the old CSC address (_build_scripts ar1335-ias.dts: isp_ccm@a0030000)
+            assign_bd_address -offset 0xA0030000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_ccm_0/s_axi/reg0] -force
+        } else {
+            assign_bd_address -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_proc_ss_0/s_axi_ctrl/Reg] -force
+        }
+        if {$own_scaler} {
+            # d9isp_scaler at the VPSS address, 256 KB (_build_scripts ar1335-ias.dts: scaler@a0040000)
+            assign_bd_address -offset 0xA0040000 -range 256K -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_proc_ss_1/s_axi_ctrl/reg0] -force
+        } else {
+            assign_bd_address -target_address_space /cpu/Data [get_bd_addr_segs ISP/v_proc_ss_1/s_axi_ctrl/Reg] -force
+        }
+        assign_bd_address -target_address_space /ISP/v_frmbuf_wr_0/$fbw_as [get_bd_addr_segs cpu/SAXIGP0/HPC0_DDR_LOW] -force
+        exclude_bd_addr_seg [get_bd_addr_segs cpu/SAXIGP0/HPC0_QSPI] -target_address_space [get_bd_addr_spaces ISP/v_frmbuf_wr_0/$fbw_as]
+        exclude_bd_addr_seg [get_bd_addr_segs cpu/SAXIGP0/HPC0_DDR_HIGH] -target_address_space [get_bd_addr_spaces ISP/v_frmbuf_wr_0/$fbw_as]
+        exclude_bd_addr_seg [get_bd_addr_segs cpu/SAXIGP0/HPC0_LPS_OCM] -target_address_space [get_bd_addr_spaces ISP/v_frmbuf_wr_0/$fbw_as]
 
-    # Fixed addresses for the device tree (_build_scripts ar1335-ias.dts: isp_awb@a0080000, isp_ae@a0090000)
-    if {[llength [get_bd_cells -quiet ISP/isp_awb_0]]} {
-        assign_bd_address -offset 0xA0080000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_awb_0/s_axi/reg0] -force
-        assign_bd_address -offset 0xA0090000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_ae_0/s_axi/reg0] -force
-    }
-    # Raw-domain blocks of Phase 2 on isp_lite (HPM1), fixed for the device tree (ar1335-ias.dts: isp_dpc@b0080000); the
-    # RPi pipeline of TRIPLE-CAM 0x00100000 higher
-    if {[llength [get_bd_cells -quiet ISP/isp_dpc_0]]} {
-        assign_bd_address -offset 0xB0080000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_dpc_0/s_axi/reg0] -force
-    }
-    # isp_lsc@b0090000: registers 0x0000.., gain table 0x4000..0x7FFF
-    if {[llength [get_bd_cells -quiet ISP/isp_lsc_0]]} {
-        assign_bd_address -offset 0xB0090000 -range 32K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_lsc_0/s_axi/reg0] -force
-    }
-    if {[llength [get_bd_cells -quiet ISP/isp_bnr_0]]} {
-        assign_bd_address -offset 0xB00A0000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_bnr_0/s_axi/reg0] -force
-    }
-    if {[llength [get_bd_cells -quiet ISP/isp_sharp_0]]} {
-        assign_bd_address -offset 0xB00B0000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_sharp_0/s_axi/reg0] -force
+        # Fixed addresses for the device tree (_build_scripts ar1335-ias.dts: isp_awb@a0080000, isp_ae@a0090000)
+        if {[llength [get_bd_cells -quiet ISP/isp_awb_0]]} {
+            assign_bd_address -offset 0xA0080000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_awb_0/s_axi/reg0] -force
+            assign_bd_address -offset 0xA0090000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_ae_0/s_axi/reg0] -force
+        }
+        # Raw-domain blocks of Phase 2 on isp_lite (HPM1), fixed for the device tree (ar1335-ias.dts: isp_dpc@b0080000); the
+        # RPi pipeline of TRIPLE-CAM 0x00100000 higher
+        if {[llength [get_bd_cells -quiet ISP/isp_dpc_0]]} {
+            assign_bd_address -offset 0xB0080000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_dpc_0/s_axi/reg0] -force
+        }
+        # isp_lsc@b0090000: registers 0x0000.., gain table 0x4000..0x7FFF
+        if {[llength [get_bd_cells -quiet ISP/isp_lsc_0]]} {
+            assign_bd_address -offset 0xB0090000 -range 32K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_lsc_0/s_axi/reg0] -force
+        }
+        if {[llength [get_bd_cells -quiet ISP/isp_bnr_0]]} {
+            assign_bd_address -offset 0xB00A0000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_bnr_0/s_axi/reg0] -force
+        }
+        if {[llength [get_bd_cells -quiet ISP/isp_sharp_0]]} {
+            assign_bd_address -offset 0xB00B0000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP/isp_sharp_0/s_axi/reg0] -force
+        }
     }
 
     # Second camera (DUAL-AR1335), fixed for the device tree (_build_scripts ar1335-dual.dts):
@@ -1839,29 +2266,33 @@ if { ($::CAMERA == "RPI-IMX219") || $::IAS_PIPE} {
     # Third camera (TRIPLE-CAM), fixed for the device tree (_build_scripts triple-cam.dts): the IAS1 layout moved up by
     # 0x00100000, CSI-2 RX 0xB0030000
     if {$::RPI_PIPE} {
-        assign_csi2rx_addr ISP2/mipi_csi2_rx_subsyst_2 0xB0030000
-        foreach {cell seg off range} {v_demosaic_rpi s_axi_CTRL 0xA0100000 64K  v_frmbuf_wr_rpi s_axi_CTRL 0xA0110000 64K
-                                      v_gamma_lut_rpi s_axi_CTRL 0xA0120000 64K  isp_ccm_rpi s_axi 0xA0130000 4K
-                                      v_proc_ss_rpi s_axi_ctrl 0xA0140000 256K  isp_awb_rpi s_axi 0xA0180000 4K
-                                      isp_ae_rpi s_axi 0xA0190000 4K} {
-            assign_bd_address -offset $off -range $range -target_address_space /cpu/Data \
-                [get_bd_addr_segs ISP2/$cell/$seg/reg0] -force
-        }
-        if {[llength [get_bd_cells -quiet ISP2/isp_dpc_rpi]]} {
-            assign_bd_address -offset 0xB0180000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP2/isp_dpc_rpi/s_axi/reg0] -force
-        }
-        if {[llength [get_bd_cells -quiet ISP2/isp_lsc_rpi]]} {
-            assign_bd_address -offset 0xB0190000 -range 32K -target_address_space /cpu/Data [get_bd_addr_segs ISP2/isp_lsc_rpi/s_axi/reg0] -force
-        }
-        if {[llength [get_bd_cells -quiet ISP2/isp_bnr_rpi]]} {
-            assign_bd_address -offset 0xB01A0000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP2/isp_bnr_rpi/s_axi/reg0] -force
-        }
-        if {[llength [get_bd_cells -quiet ISP2/isp_sharp_rpi]]} {
-            assign_bd_address -offset 0xB01B0000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP2/isp_sharp_rpi/s_axi/reg0] -force
-        }
-        assign_bd_address -target_address_space /ISP2/v_frmbuf_wr_rpi/m_axi_mm_video [get_bd_addr_segs cpu/SAXIGP0/HPC0_DDR_LOW] -force
-        foreach rpi_seg {HPC0_QSPI HPC0_DDR_HIGH HPC0_LPS_OCM} {
-            exclude_bd_addr_seg [get_bd_addr_segs cpu/SAXIGP0/$rpi_seg] -target_address_space [get_bd_addr_spaces ISP2/v_frmbuf_wr_rpi/m_axi_mm_video]
+        if {$top_rpi} {
+            assign_d9isp_top_addr ISP2/mipi_csi2_rx_subsyst_2 0xB0500000
+        } else {
+            assign_csi2rx_addr ISP2/mipi_csi2_rx_subsyst_2 0xB0030000
+            foreach {cell seg off range} {v_demosaic_rpi s_axi_CTRL 0xA0100000 64K  v_frmbuf_wr_rpi s_axi_CTRL 0xA0110000 64K
+                                          v_gamma_lut_rpi s_axi_CTRL 0xA0120000 64K  isp_ccm_rpi s_axi 0xA0130000 4K
+                                          v_proc_ss_rpi s_axi_ctrl 0xA0140000 256K  isp_awb_rpi s_axi 0xA0180000 4K
+                                          isp_ae_rpi s_axi 0xA0190000 4K} {
+                assign_bd_address -offset $off -range $range -target_address_space /cpu/Data \
+                    [get_bd_addr_segs ISP2/$cell/$seg/reg0] -force
+            }
+            if {[llength [get_bd_cells -quiet ISP2/isp_dpc_rpi]]} {
+                assign_bd_address -offset 0xB0180000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP2/isp_dpc_rpi/s_axi/reg0] -force
+            }
+            if {[llength [get_bd_cells -quiet ISP2/isp_lsc_rpi]]} {
+                assign_bd_address -offset 0xB0190000 -range 32K -target_address_space /cpu/Data [get_bd_addr_segs ISP2/isp_lsc_rpi/s_axi/reg0] -force
+            }
+            if {[llength [get_bd_cells -quiet ISP2/isp_bnr_rpi]]} {
+                assign_bd_address -offset 0xB01A0000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP2/isp_bnr_rpi/s_axi/reg0] -force
+            }
+            if {[llength [get_bd_cells -quiet ISP2/isp_sharp_rpi]]} {
+                assign_bd_address -offset 0xB01B0000 -range 4K -target_address_space /cpu/Data [get_bd_addr_segs ISP2/isp_sharp_rpi/s_axi/reg0] -force
+            }
+            assign_bd_address -target_address_space /ISP2/v_frmbuf_wr_rpi/m_axi_mm_video [get_bd_addr_segs cpu/SAXIGP0/HPC0_DDR_LOW] -force
+            foreach rpi_seg {HPC0_QSPI HPC0_DDR_HIGH HPC0_LPS_OCM} {
+                exclude_bd_addr_seg [get_bd_addr_segs cpu/SAXIGP0/$rpi_seg] -target_address_space [get_bd_addr_spaces ISP2/v_frmbuf_wr_rpi/m_axi_mm_video]
+            }
         }
     }
 
@@ -1887,7 +2318,16 @@ if { ($::CAMERA == "RPI-IMX219") || $::IAS_PIPE} {
 # cpu_clk outputs; cpu_rst is clocked by pl_clk0 but resets the AXI-Lite side of the 200 MHz clock)
 set_property CONFIG.USE_LOCKED {true} [get_bd_cells cpu_clk]
 foreach psr [get_bd_cells -hierarchical -filter {VLNV =~ xilinx.com:ip:proc_sys_reset:*}] {
+    # (fb_reset on an own fb_clk waits for that one: connected above)
+    if {[llength [get_bd_nets -quiet -of_objects [get_bd_pins $psr/dcm_locked]]]} { continue }
     connect_bd_net [get_bd_pins cpu_clk/locked] [get_bd_pins $psr/dcm_locked]
+}
+
+if {$::KV260_VCU} {
+    # VCU registers on HPM0_LPD (0x8000_0000..0x9FFF_FFFF), as in zcu104_vcu: encoder MCU SRAM +0, encoder +0x9000,
+    # VCU_SLCR +0x40000, logicore settings +0x41000; its masters see the whole PS address map (assign_bd_address)
+    assign_bd_address -offset 0x80000000 -range 1M -target_address_space [get_bd_addr_spaces cpu/Data] \
+        [get_bd_addr_segs vcu/S_AXI_LITE/Reg] -force
 }
 
 assign_bd_address

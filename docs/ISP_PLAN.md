@@ -45,6 +45,9 @@ resolution. Phase 2 does not touch the IAS0 pipeline (the AP1302 is its ISP).
     `fb_interconnect` (crossbar and HPC0 side) and the PS port HPC0: at 200 MHz HPC0 carried about 2.03 GB/s,
     short of 10-bit 4800x3600 at 30 fps (2.07 GB/s); at 300 MHz it carries at least 2.6 GB/s
     (`Kria-DUAL-AR1335_fb300`, ISP_SCALER.md).
+  - 333.333 MHz (`FRMBUF_CLK_MHZ` default since 2026-12-17, the PS-PL port maximum, as the VCU designs use): the
+    same writer path on its own MMCM `fb_clk` (cpu_clk has no VCO for 400 / 200 / 333.333). With `KV260_VCU 1` the
+    VCU's AXI masters run on it too ([KV260_VCU.md](KV260_VCU.md)).
 - **Pixels per clock per pipeline, not 4 everywhere.** 4 pixels per clock doubles the datapath of every core (DSPs,
   LUTs, line buffer width; the AMD scaler about doubles), and three pipelines share one K26. Rule: pixels per clock
   x clock >= 1.5 x the pipeline's peak pixel rate. All cores support 1, 2 and 4.
@@ -448,6 +451,41 @@ frame buffer writer at 300 MHz (16 endpoints under 0.1 ns); at 400 MHz the AE ha
 40 (unchanged blocks; was 3 and 0 in `_ae`: placement). Lens shading followed
 (on the board 2026-12-15, [ISP_LSC.md](ISP_LSC.md)); its build met timing with only +0.026 ns, the tightest path in
 d9isp_ae (IAS1, `e_next` through three carry chains into a clock enable): a pipeline stage there is the next timing fix.
+
+### One top level: d9isp_top
+
+2026-12-17: the whole pipeline of one camera as one Verilog module, `sources/isp/d9isp_top.v`
+([ISP_TOP.md](ISP_TOP.md)), so that d9ISP goes into other designs as one file list, one constraint file or one
+Vivado IP (`scripts/package_d9isp_top.tcl`). In it:
+- the receiver (PPI in) and every block up to the frame buffer writer (AXI4 out);
+- one AXI4-Lite port with a fixed 1 MB map, the D-PHY registers passed through;
+- an info block (ID, configuration);
+- optional clock crossings (register port / ISP clock / writer clock);
+- every block optional.
+
+Verilator / cocotb (`test_top.py`): register map with DECERR, and frames bit-exact. It passes three clocks, one clock
+and the minimal configuration, at 2 and 4 ppc.
+
+In this design: `create_project.tcl` `D9ISP_TOP {ias1 rpi}` replaces the single cores of the IAS1 and RPi pipelines
+with one d9isp_top each:
+- IAS1 at 0xB0400000, async 400 / 200 / 333 MHz (the writer at 300 MHz before 2026-12-17);
+- RPi at 0xB0500000, one clock at 200 MHz;
+- device tree `triple-cam-top.dts`. The `_configs_v4l2` scripts now find every block through the device tree, so
+  they serve both layouts.
+
+Board build: `Kria-TRIPLE-CAM_vcu` (2026-12-17). It is d9isp_top plus the writer at 333 MHz plus the VCU
+(`KV260_VCU 1`). The `_top` build without them was stopped in favour of it.
+
+| Check | Result |
+|---|---|
+| Timing | WNS +0.147 ns (writer / VCU AXI 333 MHz), WHS +0.010 ns; ISP 400 MHz +0.190, AXI 200 MHz +0.428 |
+| Clock crossings | the CDC scripts took the clocks of a cell by port name and missed them inside d9isp_top (-3.3 ns, timed as synchronous); they now take the clocks of the cell's own registers, and paths that start in d9isp_axil_cdc's hold registers are constrained too. All clock pairs safe |
+| IAS1 test patterns | the six md5s (in / def / str, patterns 2 and 3) equal the `_shp` ones |
+| Soak `kv_p1_soak.sh 10 30` | IAS1 29.95 fps, RPi 8.98, IAS0 8.81; 0 CSI-2 errors, 3050 / 0 I2C, 30 start / stop cycles without failures |
+| VCU | 1080p H.264 encode 99.7 fps, decode 117 / 117 frames, 0 concealed ([KV260_VCU.md](KV260_VCU.md)) |
+
+The board scripts must take every register address from the device tree: the soak still had the single-core
+addresses, and a `devmem` to an address with nothing behind it hung the AXI bus (the board then needs a power cycle).
 
 ## Phase 3: software and system features
 

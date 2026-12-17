@@ -661,27 +661,33 @@ end
 assign busy = pend;
 
 // ---------------------------------------------------------------------------- word FIFO (block RAM, first word falls through)
+// Two read stages: the RAM's read latch (a) and its output register (b, wf_d), so the W data leaves a register and
+// not the RAM's slow latch output (that path into the interconnect's FIFO limited the writer clock, 2026-12-17).
 localparam FD = 1 << FAW;
 (* ram_style = "block" *) reg [143:0] fm [0:FD-1];
 reg  [FAW:0]  fw, fr;
-reg  [143:0]  o_d;
-reg           o_v;
-wire          load = (fw != fr) && (!o_v || wf_pop);
+reg  [143:0]  a_d, b_d;
+reg           a_v, b_v;
+wire          load_b = a_v && (!b_v || wf_pop);
+wire          load_a = (fw != fr) && (!a_v || load_b);
 always @(posedge clk) begin
     if (w_v) fm[fw[FAW-1:0]] <= {w_s, w_d};
-    if (load) o_d <= fm[fr[FAW-1:0]];
+    if (load_a) a_d <= fm[fr[FAW-1:0]];
+    if (load_b) b_d <= a_d;
 end
 always @(posedge clk) begin
     if (rst) begin
-        fw <= {(FAW+1){1'b0}}; fr <= {(FAW+1){1'b0}}; o_v <= 1'b0;
+        fw <= {(FAW+1){1'b0}}; fr <= {(FAW+1){1'b0}}; a_v <= 1'b0; b_v <= 1'b0;
     end else begin
         if (w_v) fw <= fw + 1'b1;
-        if (load) begin fr <= fr + 1'b1; o_v <= 1'b1; end
-        else if (wf_pop) o_v <= 1'b0;
+        if (load_a) begin fr <= fr + 1'b1; a_v <= 1'b1; end
+        else if (load_b) a_v <= 1'b0;
+        if (load_b) b_v <= 1'b1;
+        else if (wf_pop) b_v <= 1'b0;
     end
 end
-assign wf_v = o_v;
-assign wf_d = o_d;
+assign wf_v = b_v;
+assign wf_d = b_d;
 reg room_r;
 wire [FAW:0] fcnt = fw - fr;                // (sized: the pointers wrap)
 always @(posedge clk) room_r <= !rst && (fcnt < FD - 8);
@@ -696,6 +702,11 @@ wire [12:0] lh   = ll[lr[3:0]];
 
 // ---------------------------------------------------------------------------- burst scheduler
 reg  [63:0]  la;                            // line address
+// next line's address, registered (la <= la + stride directly put the take decision in front of a 64-bit carry
+// chain, the writer's slowest path, 2026-12-17). Valid one clock after la changes: a take follows a change of la
+// two clocks later at the earliest (offer registered, take_d), an empty line waits for it (la_new).
+reg  [63:0]  la_inc;
+reg          la_new;                        // la changed last clock: la_inc not yet valid
 reg  [12:0]  wi;                            // words of the line offered
 reg  [FAW+1:0] uw;                          // words in the FIFO not yet offered
 wire [63:0]  a_now  = la + {wi, 4'b0000};
@@ -703,6 +714,12 @@ wire [8:0]   to4k   = 9'd256 - {1'b0, a_now[11:4]};
 wire [8:0]   cap    = (to4k < 9'd16) ? to4k : 9'd16;
 wire [12:0]  rem    = lh - wi;
 reg          take_d;
+wire         la_step = (bq_take && lh_v && wi + bq_len == lh) ||               // the line is done
+                       (lh_v && lh == 13'd0 && !bq_take && !la_new);            // an empty line
+always @(posedge clk) begin
+    la_inc <= la + {48'd0, stride};
+    la_new <= rst || ld || la_step;
+end
 always @(posedge clk) begin
     if (rst) begin
         lw <= 5'd0; lr <= 5'd0; wi <= 13'd0; uw <= {(FAW+2){1'b0}}; bq_rdy <= 1'b0; take_d <= 1'b0;
@@ -725,16 +742,16 @@ always @(posedge clk) begin
         end
         if (bq_take) begin
             if (lh_v && wi + bq_len == lh) begin            // the line is done
-                lr <= lr + 1'b1; la <= la + {48'd0, stride}; wi <= 13'd0;
+                lr <= lr + 1'b1; la <= la_inc; wi <= 13'd0;
             end else begin
                 wi <= wi + bq_len;
             end
         end
-        if (lh_v && lh == 13'd0 && !bq_take) begin           // an empty line
-            lr <= lr + 1'b1; la <= la + {48'd0, stride};
+        if (lh_v && lh == 13'd0 && !bq_take && !la_new) begin  // an empty line
+            lr <= lr + 1'b1; la <= la_inc;
         end
     end
 end
-assign idle = !pend && (gf == 0) && (fw == fr) && !o_v && !lh_v && (uw == 0) && !w_v && !l_v;
+assign idle = !pend && (gf == 0) && (fw == fr) && !a_v && !b_v && !lh_v && (uw == 0) && !w_v && !l_v;
 
 endmodule
