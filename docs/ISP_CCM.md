@@ -70,7 +70,7 @@ demosaic and gamma LUT in hardware. `_build_scripts` `ar1335-ias.dts` has a `xln
 `isp_ccm@a0030000` (no interrupt). `_build_scripts/_configs_v4l2/configure_ccm.sh` programs it with devmem:
 
 ```
-./configure_ccm.sh                    # default matrix (CCM_DEFAULT; identity until calibrated, see "On the KV260")
+./configure_ccm.sh                    # default matrix (CCM_DEFAULT: IAS1 calibrated, see "Calibration with a chart"; RPi identity)
 SAT=1.3 ./configure_ccm.sh            # more saturation: S(SAT) x matrix, row sums kept
 CCM="1.6 -0.4 -0.2  -0.3 1.5 -0.2  -0.1 -0.5 1.6" ./configure_ccm.sh
 ./configure_ccm.sh identity | bypass | normal | status
@@ -168,7 +168,45 @@ with the matching DTB, IAS1 at 1920x1080 (camera aimed at a printed colour-bar c
 | Grey matrix (all 1/3) | R = G = B in every pixel (max difference 0) |
 | Frame rate | 30.01 fps, as with the CSC |
 
-The matrix stays at identity (`CCM_DEFAULT` in `configure_ccm.sh`): the only reference so far is the IAS0 picture,
-whose AP1302 processing gives the white paper of the chart an orange-pink cast, and the printed bars have no
-known values. A chart with published values (ColorChecker or similar), captured linear (`kv_ccm_test.sh` writes
-the IAS1 frame with gamma 1.0), is what the calibration needs.
+The matrix stayed at identity until the chart calibration below (2026-12-17): the printed colour bars have no
+known values, and the IAS0 (AP1302) picture is no reference.
+
+## Calibration with a chart (IAS1, 2026-12-17)
+
+Chart: Pixel Perfect "24 Standard Color Calibration Chart", a ColorChecker Classic clone (same 24 colours and
+layout, black surround), plus its 18% grey card. The IAS1 module has an IR-cut filter (a TV remote does not show
+on the picture), so no IR term is needed. Tools: `kv_ccm_chart.sh` on the board, `ccm_cal.py` + `ccm_chart.py`
+(numpy) on a PC (`M:\kria_isp_check\hw`; vmapache14 `~/tools/ccm-venv`).
+
+1. Chart flat and square to the camera, filling about 2/3 of the frame; one light source from the side (no window
+   or lamp in the frame, no glare on the patches). `AE_TARGET=90 ./kv_ccm_chart.sh` stops the live view, sets
+   CCM identity and gamma 1.0, captures 6 linear RGB frames (`ccm_chart_linear.rgb`) and one viewing frame, and
+   restarts the live view. AE_TARGET 140 clipped the white patches.
+2. Without moving camera, light or stand: the grey card in the chart's place, the same capture again. A smooth 2D
+   cubic per channel fitted to the card is the light falling on the chart (lamp fall-off and lens vignetting
+   together); the chart frames are divided by it, normalised at the chart centre.
+3. `ccm_cal.py chart_flat.rgb --view ccm_chart_view.rgb --corners "..." --no-flat`. The script's own flat field
+   samples white paper around the card, which this chart does not have, hence `--no-flat` and the grey card.
+   `--corners` comes from the patch centres of patches 1, 6, 24 and 19 in the viewing frame, mapped through the
+   `ccm_chart.py` geometry (the clone's patch spacing differs; only the patch centres matter).
+4. `CCM="..." ./configure_ccm.sh` on the live view; the result went into `CCM_DEFAULT` for ias1.
+
+| Capture | Mean dE76 (18 colours), identity → CCM | Grey ramp (camera / target) | Flare estimate |
+|---|---|---|---|
+| Window behind the chart, room light | 28.5 → 9.4 | 0.82 .. 1.10 | 8.7 % |
+| Side lamp, no flat field | 22.4 → 11.5 | 0.69 .. 1.20 | 23 % |
+| **Side lamp, grey-card flat field** | **28.1 → 7.0** | **0.95 .. 1.10** | **6.8 %** |
+
+The light on the chart varied 0.43 .. 1.0 from corner to centre; without the grey card the fit reads that as flare
+and skews the matrix. Matrix (rows output R, G, B), noise gain R 2.52 G 1.66 B 2.64:
+
+```
+ 2.2068 -1.2252  0.0184
+-0.2674  1.6013 -0.3339
+-0.2582 -1.1210  2.3792
+```
+
+Worst patches after the CCM: foliage 13.9, dark skin 13.2, blue 13.1, cyan 11.2; without measured values of this
+print, camera and print error cannot be separated. The grey card did not quite cover the right-most patch column
+(extrapolated there). The grey-card frame is not a lens-shading calibration: it mixes lamp fall-off with the
+vignetting. The RPi IMX519 is not calibrated (identity). Captures: `M:\kria_isp_check\hw\ccm_cal5`.
