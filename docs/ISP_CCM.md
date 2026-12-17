@@ -219,3 +219,9 @@ the linear signal is only ~60 codes, so the offset removed R and B first and the
 R 14 G 46 B 26 of 255). Any black or flare offset has to follow the scene, not be fixed. The bitstream can carry the
 matrix as reset value (`d9isp_ccm` `M_DEFAULT` / `O_DEFAULT` / `BYPASS_DEFAULT`, set for IAS1 by
 `create_project.tcl` through `d9isp_top` `CCM_*_DEFAULT`), so the colours are right without software.
+On the KV260 2026-12-17 (build `Kria-TRIPLE-CAM_ccm`, WNS +0.087 / WHS +0.010): right after boot, before any
+script, the IAS1 CCM reads back the calibrated matrix (shadow and active `08D4 FB19 0013 FEEE 0668 FEAA FEF8 FB84
+0984`), offsets 0, BYPASS 0; RPi identity. VCU encode and the chart look right in a lit room; soak
+`kv_p1_soak.sh 10 30` passed (30.00 / 9.00 / 8.61 fps, I2C 3054/0, 30 cycles 0 failures, IAS1 bit 18 as before).
+In a dark room AE runs into maximum exposure and gain and the picture turns dim, striped and tinted: that is the
+sensor at its limit, not the matrix.
