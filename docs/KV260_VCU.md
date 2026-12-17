@@ -30,8 +30,8 @@ From `_build_scripts` `_configs_kernel/linux-xlnx-6.18` (see KV260_Linux_patches
   buffer gets channels without one, else the MCU refuses them ("resource unavailable (8e)"); multi-planar API;
 - decoder: AMD's `al5d` (`/dev/allegroDecodeIP`, files/ + patches 0011 / 0013), firmware `al5d.fw` + `al5d_b.fw`,
   used by vcu-ctrl-sw (`AL_Decoder.exe`);
-- device tree `triple-cam-top-vcu.dts`: the nodes need `interrupt-parent = <&gic>`, and the decoder takes its DMA
-  buffers from `psmem_multimedia` (the default CMA pool of 128 MB had no free 64 MB block).
+- device tree `triple-cam-top-vcu.dts`: the nodes need `interrupt-parent = <&gic>`, and both take their DMA
+  buffers from `psmem_multimedia` (the default CMA pool of 128 MB had no free 64 MB block for the decoder, and the encoder's allocations there failed with -EBUSY; patch 0016 makes the encoder use `memory-region`).
 
 ## Boot firmware: PS-PL interface widths
 
@@ -60,4 +60,42 @@ sudo ~/vcu-ctrl-sw/bin/AL_Decoder.exe -i enc.h264 -avc -o dec.yuv
 | Decode of that stream | 117 frames, 0 concealed (the tool converts NV12 -> I420 in software and writes 364 MB, so it runs at 7 fps) |
 | Cameras at the same time | soak 10 min: IAS1 29.95, RPi 8.98, IAS0 8.81 fps, no errors (ISP_PLAN.md, d9isp_top) |
 
-Not done yet: encoding camera frames (GStreamer), DMA-buf sharing between the frame buffer writers and the encoder.
+## Camera to H.264 with GStreamer
+
+`_build_scripts` `_configs_v4l2/camera_to_h264.sh` (Ubuntu's GStreamer 1.28, `v4l2h264enc`):
+
+```
+./camera_to_h264.sh ias0 -n 300 -b 10000000 -o ~/ias0.mp4     # MP4 file
+./camera_to_h264.sh ias0 -n 0 -u 172.21.0.5                    # RTP/UDP port 5000 until Ctrl-C (prints an SDP)
+./camera_to_h264.sh ias1 -n 90                                 # IAS1, NV12 made on the CPU
+```
+
+The pipeline for IAS0:
+
+```
+v4l2src device=/dev/video1 num-buffers=300 ! video/x-raw,format=NV12,width=1920,height=1080,framerate=9/1 \
+  ! v4l2h264enc extra-controls=controls,frame_level_rate_control_enable=1,video_bitrate=10000000 \
+  ! h264parse ! h264timestamper ! mp4mux ! filesink location=ias0.mp4
+```
+
+| What | Why |
+|---|---|
+| NV12 from the camera | the encoder takes NV12 only. The IAS0 scaler (`SCALER0 own`, `IN422`) writes YUV 4:2:0: its source pad set to `MEDIA_BUS_FMT_VYYUYY8_1X24` (0x2100, `v4l2-ctl --set-subdev-fmt`; media-ctl has no name for it), then the writer offers NV12. The d9ISP scalers of IAS1 and RPi output RGB / YUV 4:4:4 only, and GStreamer has no format for the writer's VU24 / XV32: RGB plus `videoconvert` on the CPU, about 4.7 fps at 1080p (the CPU reads the frames from uncached DMA memory) |
+| `framerate` in the caps | v4l2src reports no rate and GStreamer took 120/1; the encoder's rate control shares the bitrate over that rate |
+| `frame_level_rate_control_enable=1` | without it allegro-dvt encodes at constant QP 30 and ignores `video_bitrate` (0.6 Mbit/s whatever was asked) |
+| `h264timestamper` | the encoder's buffers reach mp4mux without PTS otherwise ("Buffer has no PTS") |
+| copy, not DMA-buf | the writer exports NV12 as two planes (NM12 comes first in its format list), the encoder imports one: "Got 2 dmabuf but needed 1". GStreamer copies the frame into the encoder's buffer (3 MB per frame, no limit at 9 fps) |
+| kernel patch 0016 | 0014 put a filler NAL in front of every slice; h264parse took it as an access unit of its own, and the MP4 had an empty sample per frame. Now zero bytes; and the encoder's buffers come from `psmem_multimedia` (the default CMA pool failed with -EBUSY) |
+
+Results on the KV260 (2026-12-17):
+
+| Test | Result |
+|---|---|
+| IAS0, 270 frames, 10 Mbit/s | 269 frames, 9.4 Mbit/s, 8.6 fps (the AP1302 mode), ffmpeg decodes without a message; 2 Mbit/s asked: 2.2 |
+| IAS1, 90 frames (CPU conversion) | 89 frames, 4.7 fps, clean |
+| RTP to the board itself (`udpsrc ! rtph264depay`) | 60 frames 1920x1080, clean |
+| three runs in a row, no cache drop | no CMA failure (patch 0016) |
+
+Open: H.264 High profile (the mainline driver offers Baseline only), NV12 at 30 fps from IAS1 / RPi (a 4:2:0
+output in d9isp_scaler, as the IAS0 scaler has, would give zero conversion), DMA-buf import (one-plane NV12 from the
+writer).
