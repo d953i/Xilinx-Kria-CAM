@@ -463,7 +463,7 @@ localparam F_IDLE  = 5'd0,  F_MEAN = 5'd1,  F_PRE  = 5'd2,  F_CHK  = 5'd3,  F_RE
            F_DG    = 5'd15, F_LCL  = 5'd16, F_DG2  = 5'd17, F_GHI  = 5'd18, F_GLO    = 5'd19,
            F_APPLY = 5'd20, F_LA   = 5'd21, F_GMIN = 5'd22, F_GMAX = 5'd23, F_AREQ   = 5'd24,
            F_RQC   = 5'd25, F_ADIV = 5'd26, F_RES2 = 5'd27, F_REQ  = 5'd28, F_REQW   = 5'd29,
-           F_CHW   = 5'd30;
+           F_CHW   = 5'd30, F_DG3 = 5'd31;
 
 reg  [4:0]  fst;
 reg         issued;
@@ -593,6 +593,12 @@ always @(posedge aclk) begin
             lines_cur <= sy_lines;
             again_cur <= sy_ag;
             sync_pend <= 1'b1;
+            // auto: the sensor now has the synced values, so the next split compares against them (else a split
+            // equal to the last request would post nothing and leave the sensor at the synced exposure)
+            if (c_auto && !rq_pend) begin
+                rq_lines <= sy_lines;
+                rq_ag    <= sy_ag;
+            end
         end
         if (lim_pulse)
             resplit <= 1'b1;
@@ -854,7 +860,7 @@ always @(posedge aclk) begin
             end else begin                               // nothing to change on the sensor
                 lines_new <= lines_cur;
                 a_q       <= again_cur;
-                fst       <= again_on ? F_ADIV : F_GHI;
+                fst       <= F_DG3;
             end
         end
 
@@ -862,10 +868,23 @@ always @(posedge aclk) begin
             if (ap_pulse) begin                          // software's answer: what the sensor gets
                 lines_new <= ap_lines;
                 a_q       <= ap_ag;
-                fst       <= again_on ? F_ADIV : F_GHI;
+                fst       <= F_DG3;
             end else if (tmo_pulse) begin                // lapsed: as requested
                 a_q       <= a_req;
-                fst       <= again_on ? F_ADIV : F_GHI;
+                fst       <= F_DG3;
+            end
+        end
+
+        F_DG3: begin                                     // G = E / lines again, with the lines in effect
+            if (!issued) begin                           // (answer, sync or unchanged), not the split's
+                alu_start <= 1'b1; alu_op <= 1'b1; issued <= 1'b1;
+                alu_a <= {8'd0, e_next};
+                alu_b <= {16'd0, (lines_new == 16'd0) ? 16'd1 : lines_new};
+            end else if (alu_done) begin
+                issued <= 1'b0;
+                g_tot  <= (alu_y[47:24] != 24'd0) ? 24'hFFFFFF : alu_y[23:0];
+                dg_tmp <= (alu_y[47:16] != 32'd0) ? 16'hFFFF : alu_y[15:0];   // all digital without AGAIN
+                fst    <= again_on ? F_ADIV : F_GHI;
             end
         end
 

@@ -890,6 +890,77 @@ async def test_ae_mode_change(dut):
 
 
 @cocotb.test()
+async def test_ae_sync_at_limit(dut):
+    """Review 2026-12-17: the AE sits at its line limit (2000, digital ~2.1) when someone sets the sensor to 1500 lines
+    (the driver model SYNCs it). The AE recomputes E; its next split gives 2000 lines again, equal to its last
+    request: it must still request them (the sensor has 1500), not keep the synced 1500 lines with a digital gain
+    computed for 2000 (the output then stayed ~25 % dark)."""
+    b = await start(dut, gap=0.02, stall=0.02, blank=3000)
+    rng = np.random.default_rng(12)
+    k = Kernel(dut, lines=1000)
+    hist = []
+    # 2000 lines -> mean ~120: lines at the limit, digital ~2.1. After the SYNC (1500) E restarts at 1500 x 2.1 and
+    # its first step already splits to 2000 lines, the value last requested
+    scene = {"k": 0.06}
+    await ae_loop_setup(dut)
+    await k.sync(gain_limits=False)
+    k.start()
+    await axil_write(dut, "ae", AE_CTRL, EN | AUTO | DRV)
+    await run_frames(b, sensor_gen(rng, k, scene, hist), 45)
+    await wait_idle_request(dut)
+    assert k.lines == 2000 and await axil_read(dut, "ae", AE_CUR_LINES) == 2000
+
+    k.lines = 1500                                  # set by hand on the sensor: the frame interrupt SYNCs it
+    a0, s0 = k.applies, k.syncs
+    b.out.clear()
+    await run_frames(b, sensor_gen(rng, k, scene, hist), 30)
+    await wait_idle_request(dut)
+    lines = await axil_read(dut, "ae", AE_CUR_LINES)
+    dg = await axil_read(dut, "ae", AE_CUR_DG) / ONE
+    mean = b.out[-1].mean()
+    dut._log.info(f"after SYNC 1500: lines {lines} (sensor {k.lines}), dgain {dg:.3f}, mean {mean:.1f}, "
+                  f"syncs {k.syncs - s0}, requests {k.applies - a0}")
+    k.stop()
+    assert k.syncs > s0, "no SYNC"
+    assert k.applies > a0, "the AE did not request its lines again after the SYNC"
+    assert k.lines == 2000 and lines == 2000
+    assert 1.9 < dg < 2.4, dg
+    assert abs(mean - 256) < 256 * 0.06
+
+
+@cocotb.test()
+async def test_ae_answer_clamped(dut):
+    """Review 2026-12-17: the driver answers fewer lines (1500) than the AE asks (2000, within the LLIM it was given;
+    e.g. the sensor's range shrank and LLIM is not rewritten yet). The residual digital gain must follow the lines in
+    effect (E / 1500), not the requested ones: the output reaches the target, the sensor keeps 1500."""
+    b = await start(dut, gap=0.02, stall=0.02, blank=3000)
+    rng = np.random.default_rng(13)
+    k = Kernel(dut, lines=1000)
+    hist = []
+    scene = {"k": 0.12}                             # needs ~2130 lines x 1.0
+    await ae_loop_setup(dut)
+    await k.sync(gain_limits=False)                 # LLIM 8..2000
+    k.lmax = 1500                                   # the sensor now clamps to 1500; LLIM stays 2000
+
+    async def no_limits():
+        return None
+    k.limits = no_limits
+    k.start()
+    await axil_write(dut, "ae", AE_CTRL, EN | AUTO | DRV)
+    await run_frames(b, sensor_gen(rng, k, scene, hist), 45)
+    await wait_idle_request(dut)
+    lines = await axil_read(dut, "ae", AE_CUR_LINES)
+    dg = await axil_read(dut, "ae", AE_CUR_DG) / ONE
+    mean = b.out[-1].mean()
+    dut._log.info(f"answers clamped to 1500: lines {lines} (sensor {k.lines}), dgain {dg:.3f}, mean {mean:.1f}, "
+                  f"requests {k.applies}")
+    k.stop()
+    assert k.lines == 1500 and lines == 1500
+    assert 1.3 < dg < 1.6, dg                       # ~2130 / 1500
+    assert abs(mean - 256) < 256 * 0.06
+
+
+@cocotb.test()
 async def test_bypass_video(dut):
     """Both blocks come out of reset bypassed. BYPASS (0x78) of each block passes the stream
     unmodified from the next SOF on; set and cleared mid-frame and independently per block,

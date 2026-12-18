@@ -26,10 +26,12 @@ foreach cdc [get_cells -quiet -hierarchical -filter {ORIG_REF_NAME == d9isp_axil
             set_max_delay -datapath_only -from $from -to $to_cells $per
         }
         # The hold registers of d9isp_axil_cdc (request address / data / strobes) are read after the toggle by
-        # registers outside the cell (the block's register file): paths that start in the cell on the other clock
+        # registers outside the cell (the block's register file): paths that start in the cell on the other clock.
+        # Not the FIFO RAM: it is clocked on both sides, and -from the cell would take its same-clock read paths
+        # (and their hold checks) out of normal timing (review 2026-12-17)
         foreach from $clks {
             if {$from eq $to} continue
-            set from_cells [get_cells -quiet [all_registers -cells -clock $from] -filter "NAME =~ $cdc/*"]
+            set from_cells [get_cells -quiet [all_registers -cells -clock $from] -filter "NAME =~ $cdc/* && NAME !~ $cdc/u_fifo/mem_reg*"]
             if {[llength $from_cells] == 0} continue
             set per [expr {min($per_to, [get_property PERIOD $from])}]
             set_max_delay -datapath_only -from $from_cells -to $to $per

@@ -197,7 +197,9 @@ always @(posedge clk) begin
             5'd0:  begin r_start <= wr_data[0] | (r_start & !ev_done); r_flush <= wr_data[5]; r_auto <= wr_data[7]; end
             5'd1:  r_gie    <= wr_data[0];
             5'd2:  r_ier    <= wr_data[1:0];
-            5'd3:  r_isr    <= r_isr ^ wr_data[1:0];
+            // toggle on write; an event of this clock still sets its bit (the IRQ handler's write-back of DONE
+            // landing with the next SOF lost READY, review 2026-12-17)
+            5'd3:  r_isr    <= (r_isr ^ wr_data[1:0]) | {ev_start && r_ier[1], ev_done && r_ier[0]};
             5'd4:  r_width  <= wr_data[15:0];
             5'd6:  r_height <= wr_data[15:0];
             5'd8:  r_stride <= wr_data[15:0];
@@ -537,7 +539,10 @@ assign m_axi_mm_video_RREADY   = 1'b1;
 reg drained_r, aw_quiet;
 always @(posedge clk) begin
     aw_quiet  <= !rst && !awv && !aw_hold && (wq_w == wq_r) && !wact && (ob == 6'd0);
-    drained_r <= !rst && !awv && !aw_hold && (wq_w == wq_r) && !wact && (ob == 6'd0) && !s1_v && !s2_v && (&p_idle);
+    // !b_in: the frame's last beat, taken this clock, is in s1 only next clock (without it ap_done could fire with
+    // that beat still in the pipe when the line before it had drained, review 2026-12-17)
+    drained_r <= !rst && !awv && !aw_hold && (wq_w == wq_r) && !wact && (ob == 6'd0) && !b_in && !s1_v && !s2_v &&
+                 (&p_idle);
 end
 assign drained  = drained_r;
 assign flush_ok = aw_quiet;
@@ -688,10 +693,6 @@ always @(posedge clk) begin
 end
 assign wf_v = b_v;
 assign wf_d = b_d;
-reg room_r;
-wire [FAW:0] fcnt = fw - fr;                // (sized: the pointers wrap)
-always @(posedge clk) room_r <= !rst && (fcnt < FD - 8);
-assign room = room_r;
 
 // ---------------------------------------------------------------------------- line lengths
 (* ram_style = "distributed" *) reg [12:0] ll [0:15];
@@ -699,6 +700,15 @@ reg  [4:0]  lw, lr;
 always @(posedge clk) if (l_v) ll[lw[3:0]] <= l_n;
 wire        lh_v = (lw != lr);
 wire [12:0] lh   = ll[lr[3:0]];
+
+// room: the word FIFO, and the line-length FIFO (16): narrow lines (4 words per NV12 line at width 64) could finish
+// more than 16 lines while AW/W stall, and l_v would overwrite an unissued length (review 2026-12-17); 4 slots for
+// lines still in the pipe
+reg room_r;
+wire [FAW:0] fcnt = fw - fr;                // (sized: the pointers wrap)
+wire [4:0]   lcnt = lw - lr;
+always @(posedge clk) room_r <= !rst && (fcnt < FD - 8) && (lcnt < 5'd12);
+assign room = room_r;
 
 // ---------------------------------------------------------------------------- burst scheduler
 reg  [63:0]  la;                            // line address
