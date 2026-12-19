@@ -137,11 +137,19 @@ E      = total exposure, Q.10 in "sensor lines x analog gain x digital gain"   (
 L      = sensor lines in effect (1 when SENSOR = 0)
 A      = sensor analog gain in effect (1.0 unless SENSOR = 1 and AGAIN = 1)
 E_tgt  = L * A * TARGET / mean          (the statistics are taken before this block's digital gain)
-         if SAT_COUNT > COUNT >> SAT_SHIFT:  E_tgt = min(E_tgt, 7/8 E)     (highlight protection)
+         if SAT_COUNT > COUNT >> SAT_SHIFT:              E_tgt = min(E_tgt, 7/8 E)   (highlight protection)
+         else if SAT_COUNT > COUNT >> (SAT_SHIFT + 1):   E_tgt = min(E_tgt, E)       (hysteresis: no increase)
 E     += (E_tgt - E) >> SPEED,
          clamped to [LINES_MIN * AGAIN_MIN * DGAIN_MIN, LINES_MAX * AGAIN_MAX * DGAIN_MAX]
-no update while |mean - TARGET| <= TOLERANCE and highlights are not over the limit (CONVERGED)
+mean_o = mean x the digital gain of the frame the statistics come from          (MEAN_OUT register)
+no update (CONVERGED) while |mean_o - TARGET| <= TOLERANCE and highlights are not over the upper limit,
+         or while mean_o < TARGET and highlights are between the two limits
 ```
+
+The dead band is on the output's mean: on the raw mean (before 2026-12-18) a loop that holds a digital gain other
+than 1.0 never converged and stepped E every period (IAS1 on the board: mean 231.7, digital gain 1.10). SAT_TH
+compares the pixels after AWB, which subtracts the black level: a clipped green pixel arrives as 1023 - BLACK, so the
+d9isp driver's default for SAT_TH is 1015 - BLACK (black level from the device tree) instead of the reset value 1015.
 
 * **SENSOR = 0:** E is the digital gain. This mode is fully automatic, needs no software, and does not
   touch the sensor. Because it only uses gain, it cannot recover highlights that the sensor already clipped.
@@ -251,7 +259,7 @@ writer). On the board (BIN md5 fc867dc7) the AE loop answered every request in t
 | 0x14 | LINES_LIMIT | [15:0] MIN, [31:16] MAX | 8 / `LINES_MAX_DEFAULT` (3149; FullHD build 1573; IMX519 3715) | Sensor integration lines. The driver writes the sensor's exposure range here (and again after a mode change). |
 | 0x18 | DGAIN | [15:0] | 1.0 | Manual digital gain |
 | 0x1C | LINES | [15:0] | `LINES_DEFAULT` (3118; FullHD build 1512; IMX519 1000) | Manual lines |
-| 0x20 | SAT | [9:0] SAT_TH, [19:16] SAT_SHIFT | 1015 / 6 | Highlight limit is COUNT >> SAT_SHIFT. SAT_SHIFT = 0 disables it. |
+| 0x20 | SAT | [9:0] SAT_TH, [19:16] SAT_SHIFT | 1015 / 6 | Highlight limits COUNT >> SAT_SHIFT (back off) and COUNT >> (SAT_SHIFT + 1) (no increase). SAT_SHIFT = 0 disables them. Set SAT_TH to at most 1023 - BLACK - 8 |
 | 0x24 | ROI_X | [15:0] X0, [31:16] X1 | 0 / 0xFFFF | |
 | 0x28 | ROI_Y | [15:0] Y0, [31:16] Y1 | 0 / 0xFFFF | |
 | 0x2C | REQ | [15:0] lines, [16] analog gain requested (AGAIN), [31] pending, RO | 0 | The sensor request |
@@ -272,6 +280,7 @@ writer). On the board (BIN md5 fc867dc7) the AE loop answered every request in t
 | 0x68 | AGAIN | [15:0] | 1.0 | Manual analog gain, Q6.10 |
 | 0x6C | CUR_AGAIN | [15:0] RO | 1.0 | Analog gain in effect (the last answer), Q6.10 |
 | 0x70 | SYNC | [15:0] lines, [31:16] analog gain Q6.10 | `LINES_DEFAULT` / 1.0 | The sensor's values, changed by someone else: in effect at once, E recomputed at the next frame; a pending request stays pending |
+| 0x74 | MEAN_OUT | [23:0] RO | | Last frame's mean after its digital gain, Q.4: what TARGET and TOLERANCE are compared with |
 | 0x78 | BYPASS | [0] BYPASS, [8] ACTIVE (RO) | 0x101 | See below |
 | 0x7C | ID | RO | 0x41455F32 | "AE_2" (sensor requests; "AE_1" had its own I2C writer) |
 

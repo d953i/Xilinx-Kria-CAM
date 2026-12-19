@@ -18,9 +18,14 @@
 //   E_tgt  = L * A * TARGET / mean        (L = lines, A = analog gain in effect; 1 if not
 //                                          controlled; the statistics are taken before the
 //                                          digital gain of this block)
-//            limited to 7/8 E when more than count >> SAT_SHIFT pixels saturate
+//            limited to 7/8 E when more than count >> SAT_SHIFT pixels saturate, and to E (no increase) while
+//            more than count >> (SAT_SHIFT + 1) do (hysteresis: a scene just over the upper threshold does not
+//            alternate between backing off and brightening again)
 //   E     += (E_tgt - E) >> SPEED,  clamped to [Lmin * Amin * Gmin, Lmax * Amax * Gmax]
-//   no update while |mean - TARGET| <= TOL (and highlights are not saturated)
+//   no update (CONVERGED) while |mean_out - TARGET| <= TOL and highlights are not over the upper threshold, or
+//   while the image is darker than TARGET but held by the lower threshold. mean_out (MEAN_OUT) is the mean after
+//   this block's digital gain of the frame the statistics come from: the output the target is meant for (the
+//   statistics themselves are taken before the gain).
 //
 // SENSOR = 0: E is the digital gain applied by this block (Q6.10).
 // SENSOR = 1: E is split, in this order of preference, into
@@ -170,6 +175,9 @@ reg  [15:0]    snap_w, snap_h;
 reg            snap_pulse;
 reg  [31:0]    frame_cnt;
 reg  [23:0]    mean;            // Q.4
+reg  [23:0]    mean_o;          // Q.4, mean x the digital gain of the statistics' frame (R1)
+reg  [GW-1:0]  dg_last;         // digital gain of the frame that just ended (taken at its successor's SOF)
+reg  [GW-1:0]  snap_dg;         // digital gain of the snapshot's frame
 reg            converged;
 
 reg  [39:0]    exp_q;           // total exposure, Q.10
@@ -240,10 +248,10 @@ always @(posedge aclk) begin
                        c_en <= wr_data[0]; c_auto <= wr_data[1]; c_sensor <= wr_data[2];
                        c_req_irq <= wr_data[3]; c_irq_en <= wr_data[4]; c_again <= wr_data[6];
                    end
-            6'd1:  begin
-                       if (wr_data[0]) st_frame <= 1'b0;
-                       if (wr_data[1]) st_upd   <= 1'b0;
-                       if (wr_data[3]) st_tmo   <= 1'b0;
+            6'd1:  begin                 // W1C; an event of this clock still sets its bit (R11, review 2026-12-17)
+                       if (wr_data[0] && !snap_pulse) st_frame <= 1'b0;
+                       if (wr_data[1] && !upd_pulse)  st_upd   <= 1'b0;
+                       if (wr_data[3] && !tmo_pulse)  st_tmo   <= 1'b0;
                    end
             6'd2:  begin c_target <= wr_data[BPC-1:0]; c_tol <= wr_data[31:16]; end
             6'd3:  begin c_speed <= wr_data[2:0]; c_period <= wr_data[15:8]; c_delay <= wr_data[23:16]; end
@@ -298,6 +306,7 @@ always @(*) begin
     6'd26: rd_data = {16'd0, man_ag};
     6'd27: rd_data = {16'd0, again_cur};
     6'd28: rd_data = {sy_ag, sy_lines};
+    6'd29: rd_data = {8'd0, mean_o};
     6'd30: rd_data = {23'd0, act_bypass, 7'd0, c_bypass};
     6'd31: rd_data = ID;
     default: rd_data = 32'd0;
@@ -323,6 +332,15 @@ always @(posedge aclk) begin
         act_dg <= ONE;
     else if (sof_fire && dg_apply)
         act_dg <= pend_dg;
+end
+
+// the gain the ending frame's pixels got (1.0 when it passed raw), for its statistics (snapshot at the same SOF,
+// two clocks later)
+always @(posedge aclk) begin
+    if (rst)
+        dg_last <= ONE;
+    else if (sof_fire)
+        dg_last <= act_bypass ? ONE : act_dg;
 end
 
 always @(posedge aclk) begin
@@ -425,10 +443,10 @@ always @(posedge aclk) begin
         acc_sum <= 40'd0; acc_cnt <= 32'd0; acc_sat <= 32'd0;
         snap_sum <= 40'd0; snap_cnt <= 32'd0; snap_sat <= 32'd0;
         snap_w <= 16'd0; snap_h <= 16'd0; lw <= 16'd0; lh <= 16'd0;
-        frame_cnt <= 32'd0;
+        frame_cnt <= 32'd0; snap_dg <= ONE;
     end else if (s2_v) begin
         if (s2_sof) begin
-            snap_sum <= acc_sum; snap_cnt <= acc_cnt; snap_sat <= acc_sat;
+            snap_sum <= acc_sum; snap_cnt <= acc_cnt; snap_sat <= acc_sat; snap_dg <= dg_last;
             snap_w <= lw; snap_h <= lh;
             snap_pulse <= 1'b1;
             frame_cnt <= frame_cnt + 32'd1;
@@ -457,15 +475,15 @@ d9isp_seq_alu u_alu (
     .a(alu_a), .b(alu_b), .busy(alu_busy), .done(alu_done), .y(alu_y)
 );
 
-localparam F_IDLE  = 5'd0,  F_MEAN = 5'd1,  F_PRE  = 5'd2,  F_CHK  = 5'd3,  F_RESYNC = 5'd4,
-           F_NUM   = 5'd5,  F_DIV  = 5'd6,  F_SAT  = 5'd7,  F_DIFF = 5'd8,  F_STEP   = 5'd9,
-           F_ADD   = 5'd10, F_EMIN = 5'd11, F_EMAX = 5'd12, F_CLO  = 5'd13, F_CHI    = 5'd14,
-           F_DG    = 5'd15, F_LCL  = 5'd16, F_DG2  = 5'd17, F_GHI  = 5'd18, F_GLO    = 5'd19,
-           F_APPLY = 5'd20, F_LA   = 5'd21, F_GMIN = 5'd22, F_GMAX = 5'd23, F_AREQ   = 5'd24,
-           F_RQC   = 5'd25, F_ADIV = 5'd26, F_RES2 = 5'd27, F_REQ  = 5'd28, F_REQW   = 5'd29,
-           F_CHW   = 5'd30, F_DG3 = 5'd31;
+localparam F_IDLE  = 6'd0,  F_MEAN = 6'd1,  F_PRE  = 6'd2,  F_CHK  = 6'd3,  F_RESYNC = 6'd4,
+           F_NUM   = 6'd5,  F_DIV  = 6'd6,  F_SAT  = 6'd7,  F_DIFF = 6'd8,  F_STEP   = 6'd9,
+           F_ADD   = 6'd10, F_EMIN = 6'd11, F_EMAX = 6'd12, F_CLO  = 6'd13, F_CHI    = 6'd14,
+           F_DG    = 6'd15, F_LCL  = 6'd16, F_DG2  = 6'd17, F_GHI  = 6'd18, F_GLO    = 6'd19,
+           F_APPLY = 6'd20, F_LA   = 6'd21, F_GMIN = 6'd22, F_GMAX = 6'd23, F_AREQ   = 6'd24,
+           F_RQC   = 6'd25, F_ADIV = 6'd26, F_RES2 = 6'd27, F_REQ  = 6'd28, F_REQW   = 6'd29,
+           F_CHW   = 6'd30, F_DG3  = 6'd31, F_MO   = 6'd32, F_PRE2 = 6'd33;
 
-reg  [4:0]  fst;
+reg  [5:0]  fst;
 reg         issued;
 reg  [7:0]  per_cnt;
 reg         sensor_prev, auto_prev, again_prev;
@@ -478,10 +496,12 @@ reg  [23:0] g_tot;              // E / lines (Q.10)
 reg  [GW-1:0] a_req, a_q;       // analog gain wanted / the sensor's (APPLY)
 reg  signed [41:0] d40, s40;
 reg  [23:0] err_r;
-reg  [31:0] sat_lim;
+reg  [31:0] sat_lim, sat_lim2;   // upper / lower highlight thresholds: COUNT >> SAT_SHIFT, >> SAT_SHIFT + 1
+reg         dark;               // mean_o below TARGET
 reg  [15:0] lines_new;
 reg  [GW-1:0] dg_new, dg_tmp;
-reg         sat_over;
+reg         sat_over;           // over the upper threshold: back off to 7/8 E
+reg         sat_hold;           // over the lower threshold: no increase of E (R3)
 reg         rq_ne;              // this update's lines / analog gain differ from the last request
 reg         rq_new;             // this update posted a request
 reg  [7:0]  tmo_cnt;            // frame starts since the request was posted
@@ -541,6 +561,7 @@ wire [23:0] tgt_q4     = {10'd0, c_target, 4'd0};
 wire [23:0] tol_q4     = {4'd0, c_tol, 4'd0};
 wire [39:0] e_lines    = {10'd0, e_next[39:10]};            // floor(E) in lines
 wire        sat_hit    = (c_sat_sh != 4'd0) && (snap_sat > sat_lim);
+wire        sat_hit2   = (c_sat_sh != 4'd0) && (snap_sat > sat_lim2);
 
 // step = d >>> sh, at least one LSB towards the target
 function signed [41:0] step42;
@@ -568,9 +589,9 @@ always @(posedge aclk) begin
         num <= 48'd0; e_tgt <= 40'd0; e_next <= 40'd0; e_min <= 40'd0; e_max <= 40'd0; e_bo <= 40'd0;
         la <= 40'd0; g_min <= 32'd0; g_max <= 32'd0; g_tot <= 24'd0;
         a_req <= ONE; a_q <= ONE;
-        d40 <= 42'sd0; s40 <= 42'sd0; err_r <= 24'd0; sat_lim <= 32'd0;
-        lines_new <= 16'd0; dg_new <= ONE; dg_tmp <= ONE; sat_over <= 1'b0;
-        mean <= 24'd0; converged <= 1'b0;
+        d40 <= 42'sd0; s40 <= 42'sd0; err_r <= 24'd0; sat_lim <= 32'd0; sat_lim2 <= 32'd0; dark <= 1'b0;
+        lines_new <= 16'd0; dg_new <= ONE; dg_tmp <= ONE; sat_over <= 1'b0; sat_hold <= 1'b0;
+        mean <= 24'd0; mean_o <= 24'd0; converged <= 1'b0;
         exp_q <= {24'd0, ONE};
         lines_cur <= LINE_D; again_cur <= ONE;
         dg_next <= ONE; dg_wait <= 8'd0;
@@ -652,20 +673,43 @@ always @(posedge aclk) begin
             end else if (alu_done) begin
                 issued <= 1'b0;
                 mean <= (alu_y[47:24] != 0) ? 24'hFFFFFF : alu_y[23:0];
-                fst  <= F_PRE;
+                fst  <= F_MO;
+            end
+        end
+
+        F_MO: begin                                      // mean_o = mean x the frame's digital gain (R1)
+            if (!issued) begin
+                alu_start <= 1'b1; alu_op <= 1'b0; issued <= 1'b1;
+                alu_a <= {24'd0, mean};
+                alu_b <= {16'd0, snap_dg};
+            end else if (alu_done) begin
+                issued <= 1'b0;
+                mean_o <= (alu_y[47:34] != 0) ? 24'hFFFFFF : alu_y[33:10];
+                fst    <= F_PRE;
             end
         end
 
         F_PRE: begin
-            err_r   <= (mean > tgt_q4) ? (mean - tgt_q4) : (tgt_q4 - mean);
-            sat_lim <= snap_cnt >> c_sat_sh;
-            e_bo    <= exp_q - {3'd0, exp_q[39:3]};      // 7/8 E
-            fst     <= F_CHK;
+            // the dead band on the output's mean (R1, review 2026-12-17: on the raw mean a loop holding a digital
+            // gain other than 1.0 never converged and kept adjusting E by a fraction of a line every period)
+            err_r    <= (mean_o > tgt_q4) ? (mean_o - tgt_q4) : (tgt_q4 - mean_o);
+            dark     <= (mean_o < tgt_q4);
+            sat_lim  <= snap_cnt >> c_sat_sh;
+            sat_lim2 <= snap_cnt >> ({1'b0, c_sat_sh} + 5'd1);
+            e_bo     <= exp_q - {3'd0, exp_q[39:3]};     // 7/8 E
+            fst      <= F_PRE2;
+        end
+
+        F_PRE2: begin                                    // the flags registered before F_CHK uses them
+            sat_over  <= sat_hit;
+            sat_hold  <= sat_hit2;
+            // converged: in the dead band with highlights under the upper threshold, or darker than the target
+            // and held there by the lower one (R3)
+            converged <= ((err_r <= tol_q4) && !sat_hit) || (dark && sat_hit2 && !sat_hit);
+            fst       <= F_CHK;
         end
 
         F_CHK: begin
-            sat_over  <= sat_hit;
-            converged <= (err_r <= tol_q4);
             if (!c_en || c_bypass) begin
                 if (c_bypass)
                     bypass_prev <= 1'b1;                 // resync when BYPASS is cleared
@@ -690,7 +734,7 @@ always @(posedge aclk) begin
                 fst <= F_IDLE;
             end else begin
                 per_cnt <= 8'd0;
-                if (snap_cnt < c_min_cnt || (err_r <= tol_q4 && !sat_hit))
+                if (snap_cnt < c_min_cnt || converged)
                     fst <= F_IDLE;
                 else
                     fst <= F_LA;
@@ -746,8 +790,11 @@ always @(posedge aclk) begin
             end
         end
 
-        F_SAT: begin                                     // highlight protection
-            if (sat_over && e_tgt > e_bo) e_tgt <= e_bo;
+        F_SAT: begin                                     // highlight protection, two thresholds (R3)
+            if (sat_over && e_tgt > e_bo)
+                e_tgt <= e_bo;
+            else if (sat_hold && e_tgt > exp_q)
+                e_tgt <= exp_q;
             fst <= F_DIFF;
         end
 

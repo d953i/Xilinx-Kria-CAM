@@ -960,6 +960,168 @@ async def test_ae_answer_clamped(dut):
     assert abs(mean - 256) < 256 * 0.06
 
 
+AE_MEAN_OUT = 0x74
+ST_UPD, ST_CONV = 0x02, 0x10
+
+
+def fixed_sensor_gen(pattern, k, scene, hist):
+    """sensor_gen with a fixed scene pattern (no noise from frame to frame): the loop's state alone decides"""
+    def gen(f):
+        hist.append((k.lines, k.code))
+        lines, code = hist[-2] if len(hist) >= 2 else hist[-1]
+        return np.clip(np.round(pattern * scene["k"] * lines * k.again(code)), 0, PMAX).astype(np.int64)
+    return gen
+
+
+async def quiet_frames(dut, b, gen, n):
+    """clear STATUS.UPDATED, run n frames: (UPDATED set again, CONVERGED, MEAN, MEAN_OUT)"""
+    await wait_idle_request(dut)
+    await axil_write(dut, "ae", AE_STATUS, ST_UPD)
+    b.out.clear()
+    await run_frames(b, gen, n)
+    await wait_idle_request(dut)
+    st = await axil_read(dut, "ae", AE_STATUS)
+    return (bool(st & ST_UPD), bool(st & ST_CONV), await axil_read(dut, "ae", AE_MEAN) / 16,
+            await axil_read(dut, "ae", AE_MEAN_OUT) / 16)
+
+
+@cocotb.test()
+async def test_ae_converged_digital(dut):
+    """R1 (review 2026-12-17): the dead band is on the output's mean (MEAN_OUT, after the digital gain). A dark scene
+    the digital gain brings to TARGET is CONVERGED and the loop stops updating (on the raw mean it never converged
+    and nudged the gain every period)."""
+    b = await start(dut, gap=0.05, stall=0.05, blank=50)
+    rng = np.random.default_rng(15)
+    raw = np.clip(np.round(rng.uniform(0.3, 1.7, size=(H, W)) * 60), 0, PMAX).astype(np.int64)
+    await axil_write(dut, "awb", AWB_CTRL, 0b0110)                # AWB off
+    await axil_write(dut, "ae", AE_MINCNT, 16)
+    await axil_write(dut, "ae", AE_TARGET, (8 << 16) | 256)
+    await axil_write(dut, "ae", AE_LOOP, 1)                       # speed 1/2, every frame
+    await axil_write(dut, "ae", AE_CTRL, EN | AUTO)
+    await run_frames(b, lambda f: raw, 20)
+    dg0 = await axil_read(dut, "ae", AE_CUR_DG)
+    upd, conv, mean, mean_o = await quiet_frames(dut, b, lambda f: raw, 8)
+    dg = await axil_read(dut, "ae", AE_CUR_DG)
+    out = b.out[-1].mean()
+    dut._log.info(f"dgain {dg / ONE:.4f} (before {dg0 / ONE:.4f}), mean {mean:.2f}, MEAN_OUT {mean_o:.2f}, "
+                  f"output {out:.2f}, updated {upd}, converged {conv}")
+    assert abs(mean_o - out) < 1.0, (mean_o, out)
+    assert abs(mean_o - mean * dg / ONE) < 0.2
+    assert abs(out - 256) <= 8
+    assert conv, "not CONVERGED with the output in the dead band"
+    assert not upd and dg == dg0, "the loop kept updating inside the dead band"
+
+
+@cocotb.test()
+async def test_ae_converged_residual_gain(dut):
+    """R1, the board case (IAS1: mean 231.7, digital gain 1.10, CONVERGED 0, an update every period): the driver
+    answers fewer lines than the AE asks, a residual digital gain ~1.4 brings the output to TARGET. With a fixed
+    scene the loop must report CONVERGED and stop updating; no further sensor requests."""
+    b = await start(dut, gap=0.02, stall=0.02, blank=3000)
+    rng = np.random.default_rng(16)
+    pattern = rng.uniform(0.6, 1.4, size=(H, W))
+    k = Kernel(dut, lines=1000)
+    hist = []
+    scene = {"k": 0.12}                             # needs ~2130 lines x 1.0
+    await ae_loop_setup(dut)
+    await axil_write(dut, "ae", AE_TARGET, (8 << 16) | 256)
+    await k.sync(gain_limits=False)                 # LLIM 8..2000
+    k.lmax = 1500                                   # the sensor clamps to 1500
+
+    async def no_limits():
+        return None
+    k.limits = no_limits
+    k.start()
+    await axil_write(dut, "ae", AE_CTRL, EN | AUTO | DRV)
+    gen = fixed_sensor_gen(pattern, k, scene, hist)
+    await run_frames(b, gen, 45)
+    a0 = k.applies
+    upd, conv, mean, mean_o = await quiet_frames(dut, b, gen, 12)
+    dg = await axil_read(dut, "ae", AE_CUR_DG) / ONE
+    out = b.out[-1].mean()
+    dut._log.info(f"lines {k.lines}, dgain {dg:.3f}, mean {mean:.2f}, MEAN_OUT {mean_o:.2f}, output {out:.2f}, "
+                  f"updated {upd}, converged {conv}, requests {k.applies - a0}")
+    k.stop()
+    assert k.lines == 1500 and 1.3 < dg < 1.6
+    assert abs(out - 256) <= 8 and abs(mean_o - out) < 1.0
+    assert conv, "not CONVERGED with the output in the dead band"
+    assert not upd and k.applies == a0, "the loop kept updating inside the dead band"
+
+
+@cocotb.test()
+async def test_ae_highlight_hysteresis(dut):
+    """R3 (review 2026-12-17): a dark scene with a few graded highlights, where reaching TARGET would clip more than
+    COUNT >> SAT_SHIFT pixels. With one threshold the loop alternated between backing off 7/8 and brightening again
+    (a sensor request every update, brightness breathing). With the lower threshold (COUNT >> SAT_SHIFT + 1) it stops
+    between the two: no requests, CONVERGED, the saturated count between the thresholds."""
+    b = await start(dut, gap=0.02, stall=0.02, blank=3000)
+    pattern = np.random.default_rng(17).uniform(0.8, 1.2, size=(H, W))
+    hi = np.linspace(3.0, 6.0, 24)                  # 24 highlights from 3x to 6x the background
+    pattern.flat[np.random.default_rng(18).permutation(H * W)[:24]] = hi
+    k = Kernel(dut, lines=1000)
+    hist = []
+    scene = {"k": 0.153}                            # TARGET at ~1500 lines; highlights clip from 1000
+    await ae_loop_setup(dut)
+    await axil_write(dut, "ae", AE_SAT, (6 << 16) | 1000)    # upper 768 >> 6 = 12 pixels, lower 6
+    await k.sync(gain_limits=False)
+    k.start()
+    await axil_write(dut, "ae", AE_CTRL, EN | AUTO | DRV)
+    gen = fixed_sensor_gen(pattern, k, scene, hist)
+    await run_frames(b, gen, 60)
+    a0 = k.applies
+    upd, conv, mean, mean_o = await quiet_frames(dut, b, gen, 24)
+    sat = await axil_read(dut, "ae", AE_SATCNT)
+    dut._log.info(f"lines {k.lines}, saturated {sat}, MEAN_OUT {mean_o:.1f}, updated {upd}, converged {conv}, "
+                  f"requests in 24 frames {k.applies - a0} (of {k.applies})")
+    k.stop()
+    assert k.applies - a0 == 0, "exposure still alternating (no hysteresis)"
+    assert 6 < sat <= 12, sat
+    assert mean_o < 256 - 8 and conv and not upd
+
+
+@cocotb.test()
+async def test_status_w1c_race(dut):
+    """R11 (review 2026-12-17): STATUS write-1-to-clear of every bit, in back-to-back bus cycles on both blocks, while
+    frames run with AWB and the digital AE loop on. An event (frame, update; AE lapse) in the clock of the clear must
+    still set its bit (the clear used to win): checked in every such clock."""
+    from status_race import hammer, start_watch, v
+    b = await start(dut, gap=0.05, stall=0.05, blank=20)
+    await axil_write(dut, "awb", AWB_CTRL, 0b0111)                # enabled, auto
+    await axil_write(dut, "ae", AE_MINCNT, 16)
+    await axil_write(dut, "ae", AE_CTRL, EN | AUTO)                # digital gain only
+    stop = [False]
+    watches = []
+    for name, blk, bits in (("awb", dut.u_awb, ((0, "snap_pulse", "st_frame"), (1, "upd_pulse", "st_upd"))),
+                            ("ae", dut.u_ae, ((0, "snap_pulse", "st_frame"), (1, "upd_pulse", "st_upd"),
+                                              (3, "tmo_pulse", "st_tmo")))):
+        for bit, ev, st in bits:
+            watches.append((f"{name} {st}", start_watch(
+                dut.aclk, stop,
+                lambda blk=blk, bit=bit, ev=ev: v(blk.wr_en) and v(blk.wr_idx) == 1 and v(blk.wr_data) >> bit & 1
+                and v(getattr(blk, ev)),
+                lambda blk=blk, st=st: v(getattr(blk, st)),
+                f"{name}: {ev} in the clock of its STATUS clear lost")))
+    rng = random.Random(14)
+    nrng = np.random.default_rng(14)
+    turn = [0]
+
+    async def clear():
+        turn[0] ^= 1
+        if turn[0]:
+            await axil_write(dut, "awb", AWB_STATUS, 0x3)
+        else:
+            await axil_write(dut, "ae", AE_STATUS, 0xB)
+    quiet = [False]
+    ham = cocotb.start_soon(hammer(clear, quiet, dut.aclk, rng))
+    await run_frames(b, lambda f: rand_frame(nrng, 100, 700), 40)
+    quiet[0] = True
+    await ham
+    stop[0] = True
+    hits = {n: await t for n, t in watches}
+    dut._log.info(f"events in the clock of their STATUS clear: {hits}")
+    assert hits["awb st_frame"] > 0 and hits["ae st_frame"] > 0, "R11 not exercised"
+
+
 @cocotb.test()
 async def test_bypass_video(dut):
     """Both blocks come out of reset bypassed. BYPASS (0x78) of each block passes the stream

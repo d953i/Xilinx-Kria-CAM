@@ -170,8 +170,9 @@ always @(posedge aclk) begin
             case (wr_idx)
             6'd0:  begin c_en <= wr_data[0]; c_auto <= wr_data[1]; c_bayer <= wr_data[3:2]; c_irq_en <= wr_data[4]; end
             6'd1:  begin
-                       if (wr_data[0]) st_frame <= 1'b0;       // write 1 to clear
-                       if (wr_data[1]) st_upd   <= 1'b0;
+                       // write 1 to clear; an event of this clock still sets its bit (R11, review 2026-12-17)
+                       if (wr_data[0] && !snap_pulse) st_frame <= 1'b0;
+                       if (wr_data[1] && !upd_pulse)  st_upd   <= 1'b0;
                    end
             6'd2:  c_black <= wr_data[BPC-1:0];
             6'd3:  begin c_lo <= wr_data[BPC-1:0]; c_hi <= wr_data[16 +: BPC]; end
