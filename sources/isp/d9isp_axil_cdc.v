@@ -15,11 +15,15 @@
 // ack the same way and answers. The hold registers cross as quasi-static data: datapath-only maximum delay of the
 // shorter clock period (constraints/d9isp_top.tcl), far less than the two synchroniser stages they lead by.
 // Resets: each side's reset also resets the other side (through a synchroniser), so the toggles always restart
-// together; a transaction cut by a reset gets no answer (as with the AMD clock converter).
+// together. A transaction cut by a reset of the master side is answered SLVERR by the slave side (read data 0); one
+// cut by a reset of the slave side needs no answer (its master is in that reset too). Timeout (TO_W > 0): the master
+// side withdraws a request its slave has not answered in 2^TO_W master clocks (a block reset under the transaction by
+// its own reset, which does not reset this crossing) and answers SLVERR (review R22).
 
 module d9isp_axil_cdc #
 (
-    parameter AW = 20
+    parameter AW   = 20,
+    parameter TO_W = 17                 // master side timeout 2^TO_W m_clk clocks, 0 none
 )
 (
     input  wire          s_clk,
@@ -68,8 +72,11 @@ module d9isp_axil_cdc #
 (* ASYNC_REG = "TRUE" *) reg [1:0] s_rst_in_m = 2'b11;
 always @(posedge s_clk) m_rst_in_s <= {m_rst_in_s[0], ~m_aresetn};
 always @(posedge m_clk) s_rst_in_m <= {s_rst_in_m[0], ~s_aresetn};
-wire s_rst = ~s_aresetn | m_rst_in_s[1];
+wire s_rst = ~s_aresetn;               // the slave side's own reset
+wire s_xrst = m_rst_in_s[1];            // the master side's reset, seen on the slave side
 wire m_rst = ~m_aresetn | s_rst_in_m[1];
+localparam [1:0] SLVERR = 2'b10;
+localparam       TCW    = (TO_W > 0) ? TO_W + 1 : 1;
 
 // ------------------------------------------------------------------ slave side
 reg          h_wr;                  // hold registers, slave clock -> master side
@@ -101,6 +108,28 @@ always @(posedge s_clk) begin
         s_axi_bresp  <= 2'b00;
         s_axi_rresp  <= 2'b00;
         s_axi_rdata  <= 32'd0;
+    end else if (s_xrst) begin
+        // the master side in reset: the toggles restart at 0; a transaction in flight is answered SLVERR, one being
+        // answered finishes; nothing new is taken
+        req_t <= 1'b0;
+        if (sst == SS_WAIT) begin
+            if (h_wr) begin
+                s_axi_bresp  <= SLVERR;
+                s_axi_bvalid <= 1'b1;
+            end else begin
+                s_axi_rresp  <= SLVERR;
+                s_axi_rdata  <= 32'd0;
+                s_axi_rvalid <= 1'b1;
+            end
+            sst <= SS_RESP;
+        end else if (sst == SS_RESP) begin
+            if ((s_axi_bvalid && s_axi_bready) || (s_axi_rvalid && s_axi_rready)) begin
+                s_axi_bvalid <= 1'b0;
+                s_axi_rvalid <= 1'b0;
+                sst          <= SS_IDLE;
+            end
+        end else
+            sst <= SS_IDLE;
     end else begin
         case (sst)
         SS_IDLE:
@@ -153,6 +182,8 @@ assign m_axi_wstrb  = h_wstrb;
 
 localparam [1:0] MS_IDLE = 2'd0, MS_ADDR = 2'd1, MS_RESP = 2'd2;
 reg [1:0] mst;
+reg [TCW-1:0] m_to;                     // master clocks since the request; MSB: timed out
+wire          m_to_hit = (TO_W > 0) && m_to[TCW-1] && (mst != MS_IDLE);
 
 always @(posedge m_clk) begin
     req_s1 <= req_t;
@@ -167,7 +198,9 @@ always @(posedge m_clk) begin
         m_axi_rready  <= 1'b0;
         r_resp        <= 2'b00;
         r_rdata       <= 32'd0;
+        m_to          <= {TCW{1'b0}};
     end else begin
+        m_to <= (mst != MS_IDLE) ? m_to + 1'b1 : {TCW{1'b0}};
         case (mst)
         MS_IDLE:
             if (req_s2 != ack_t) begin
@@ -202,6 +235,18 @@ always @(posedge m_clk) begin
             end
         default: mst <= MS_IDLE;
         endcase
+        // no answer: withdraw the request, SLVERR (overrides the states above)
+        if (m_to_hit) begin
+            m_axi_awvalid <= 1'b0;
+            m_axi_wvalid  <= 1'b0;
+            m_axi_arvalid <= 1'b0;
+            m_axi_bready  <= 1'b0;
+            m_axi_rready  <= 1'b0;
+            r_resp        <= SLVERR;
+            r_rdata       <= 32'd0;
+            ack_t         <= ~ack_t;
+            mst           <= MS_IDLE;
+        end
     end
 end
 

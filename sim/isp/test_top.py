@@ -27,6 +27,7 @@ import numpy as np
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, ReadOnly, RisingEdge, Timer
+from cocotb.utils import get_sim_time
 
 import csi2_model as m
 from test_csi2rx import GatedClock
@@ -36,7 +37,9 @@ CFG = os.environ.get("ISP_TOP_CFG", "async")
 FULL = CFG != "min"
 BPC = 10
 PMAX = (1 << BPC) - 1
-OKAY, DECERR = 0, 3
+OKAY, SLVERR, DECERR = 0, 2, 3
+REG_TO_W = 16                                       # d9isp_top default: pixel block decoder 2^16 isp_clk clocks
+TO_LIMIT = 1 << (REG_TO_W + 3)                      # register port clocks an access may take in reg_timeout
 BCLK_PS = 7246
 if CFG == "async":
     AXI_PS, ISP_PS, MEM_PS = 5000, 2500, 3334
@@ -146,7 +149,7 @@ class Top:
         return getattr(self.dut, f"dl{l}_{sig}")
 
     # ---------------------------------------------------------------- register port
-    async def wr(self, addr, data):
+    async def wr(self, addr, data, limit=20000):
         """write; returns BRESP"""
         d = self.dut
         d.s_axi_awaddr.value = addr
@@ -156,7 +159,7 @@ class Top:
         d.s_axi_wvalid.value = 1
         d.s_axi_bready.value = 1
         aw = w = False
-        for _ in range(20000):
+        for _ in range(limit):
             await ReadOnly()
             aw = aw or bool(int(d.s_axi_awready.value))
             w = w or bool(int(d.s_axi_wready.value))
@@ -167,7 +170,7 @@ class Top:
                 break
         else:
             raise AssertionError(f"write {addr:#x}: no AWREADY / WREADY")
-        for _ in range(20000):
+        for _ in range(limit):
             await ReadOnly()
             if int(d.s_axi_bvalid.value):
                 resp = int(d.s_axi_bresp.value)
@@ -176,12 +179,12 @@ class Top:
             await RisingEdge(d.s_axi_aclk)
         raise AssertionError(f"write {addr:#x}: no BVALID")
 
-    async def rd(self, addr, resp=False):
+    async def rd(self, addr, resp=False, limit=20000):
         d = self.dut
         d.s_axi_araddr.value = addr
         d.s_axi_arvalid.value = 1
         d.s_axi_rready.value = 1
-        for _ in range(20000):
+        for _ in range(limit):
             await ReadOnly()
             hs = int(d.s_axi_arready.value)
             await RisingEdge(d.s_axi_aclk)
@@ -190,7 +193,7 @@ class Top:
         else:
             raise AssertionError(f"read {addr:#x}: no ARREADY")
         d.s_axi_arvalid.value = 0
-        for _ in range(20000):
+        for _ in range(limit):
             await ReadOnly()
             if int(d.s_axi_rvalid.value):
                 v, r = int(d.s_axi_rdata.value), int(d.s_axi_rresp.value)
@@ -458,6 +461,8 @@ async def regs(dut):
     assert bool(cfg >> 16 & 1) == FULL and bool(cfg >> 21 & 1) == FULL
     assert (cfg >> 24) & 7 == (7 if CFG == "async" else 0)
     v, r = await t.rd(INFO + 0x10, resp=True)
+    assert (v, r) == (0, OKAY), "register port timeouts set"
+    v, r = await t.rd(INFO + 0x14, resp=True)
     assert (v, r) == (0, OKAY), "the information block reads 0 above its registers"
 
     # read back through every block (sizes / settings registers)
@@ -545,3 +550,89 @@ async def frames(dut):
         ccr, isr = await t.rd(CSI + 0x00), await t.rd(CSI + 0x24)
         dut._log.info(f"receiver CCR {ccr:#x} ISR {isr:#x}")
         assert isr & 0x0000_3FFF == 0, f"receiver errors: ISR {isr:#x}"
+
+
+@cocotb.test()
+async def reg_timeout(dut):
+    """review R22: a block that does not answer gets SLVERR and the register port keeps working: the demosaic held in
+    reset (write, read), its reset-gpio pulsed at every clock of an access, the writer held in reset, and (async) the
+    ISP side reset under an access that waits in the crossing"""
+    t = Top(dut)
+    await t.start()
+    async def check_dmsc(v):
+        await t.wr_ok(DMSC + 0x10, v)
+        got, r = await t.rd(DMSC + 0x10, resp=True)
+        assert (got, r) == (v, OKAY), f"demosaic WIDTH after the reset: {got} resp {r}"
+
+    # 1. held in reset: no AWREADY / ARREADY from the block
+    dut.dmsc_resetn.value = 0
+    await ClockCycles(t.isp_clk, 8)
+    t0 = get_sim_time("ns")
+    r = await t.wr(DMSC + 0x10, 77, limit=TO_LIMIT)
+    dut._log.info(f"write to the demosaic in reset: BRESP {r} after {get_sim_time('ns') - t0:.0f} ns")
+    assert r == SLVERR, f"write to the demosaic in reset: BRESP {r}"
+    v, r = await t.rd(DMSC + 0x10, resp=True, limit=TO_LIMIT)
+    assert (v, r) == (0, SLVERR), f"read from the demosaic in reset: {v:#x} resp {r}"
+    await t.wr_ok(GAMMA + 0x10, 555)                    # the other blocks meanwhile
+    assert await t.rd(GAMMA + 0x10) == 555
+    dut.dmsc_resetn.value = 1
+    await ClockCycles(t.isp_clk, 8)
+    await check_dmsc(1234)
+
+    # 2. reset pulse (4 clocks) at every clock from the access to its answer (the request reaches the demosaic a few
+    # clocks in; its reset goes through a synchroniser)
+    async def pulse(off):
+        await ClockCycles(t.isp_clk, off + 1)
+        dut.dmsc_resetn.value = 0
+        await ClockCycles(t.isp_clk, 4)
+        dut.dmsc_resetn.value = 1
+
+    seen = {OKAY: 0, SLVERR: 0}
+    for off in range(24 if CFG == "async" else 12):
+        for write in (True, False):
+            await RisingEdge(dut.s_axi_aclk)
+            p = cocotb.start_soon(pulse(off))
+            if write:
+                r = await t.wr(DMSC + 0x18, 100 + off, limit=TO_LIMIT)
+            else:
+                _, r = await t.rd(DMSC + 0x18, resp=True, limit=TO_LIMIT)
+            assert r in seen, f"offset {off}: resp {r}"
+            seen[r] += 1
+            await p
+            await ClockCycles(t.isp_clk, 16)
+            await check_dmsc(300 + off)
+    dut._log.info(f"reset pulses: {seen[OKAY]} answered, {seen[SLVERR]} SLVERR")
+    assert seen[SLVERR] > 0, "no pulse cut an access"
+
+    # 3. the writer held in reset (sync, min: on the register port decoder; async: in its crossing)
+    if FULL:
+        dut.fb_resetn.value = 0
+        await ClockCycles(t.mem_clk, 8)
+        r = await t.wr(FB + 0x10, 99, limit=TO_LIMIT)
+        assert r == SLVERR, f"write to the writer in reset: BRESP {r}"
+        dut.fb_resetn.value = 1
+        await ClockCycles(t.mem_clk, 8)
+        await t.wr_ok(FB + 0x10, 640)
+        assert await t.rd(FB + 0x10) == 640
+    to = await t.rd(INFO + 0x10)
+    dut._log.info(f"register port timeouts {to:#x}")
+    assert to == (8 if FULL and CFG != "async" else 0), f"register port timeouts {to:#x}"
+
+    # 4. async: an access waiting in the crossing (the demosaic in reset) cut by the ISP side's reset: answered by the
+    # crossing at once, not after the pixel block decoder's timeout
+    if CFG == "async":
+        dut.dmsc_resetn.value = 0
+        await ClockCycles(t.isp_clk, 8)
+        rd = cocotb.start_soon(t.rd(DMSC + 0x10, resp=True, limit=TO_LIMIT))
+        await ClockCycles(dut.s_axi_aclk, 200)
+        dut.isp_aresetn.value = 0
+        t0 = get_sim_time("ns")
+        await ClockCycles(t.isp_clk, 16)
+        dut.isp_aresetn.value = 1
+        v, r = await rd
+        dt = get_sim_time("ns") - t0
+        dut._log.info(f"read cut by the ISP reset: resp {r} after {dt:.0f} ns")
+        assert (v, r) == (0, SLVERR) and dt < 2000, f"read cut by the ISP reset: {v:#x} resp {r} after {dt} ns"
+        dut.dmsc_resetn.value = 1
+        await ClockCycles(t.isp_clk, 8)
+        await check_dmsc(4321)

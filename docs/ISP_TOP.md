@@ -59,6 +59,17 @@ block of that domain. `dmsc_resetn`, `gamma_resetn`, `scaler_resetn` and `fb_res
 drivers of those four cores drive (`reset-gpios`). They are ANDed with the domain reset inside. Tie them to 1 when
 unused. `dphy_core_rst` (output, active high) goes to the D-PHY's `core_rst`.
 
+Register access timeout (review R22): a block that does not answer gets SLVERR instead of hanging the register port.
+This covers a block held in its reset (`*_resetn` low), or one reset under an access, which loses its answer. The pixel
+block decoder waits 2^REG_TO_W isp_clk clocks (default 16: 164 us at 400 MHz). The crossings wait 2^(REG_TO_W+1) clocks
+of their master side (the writer's crossing covers `fb_resetn`). The register port decoder waits 2^(REG_TO_W+2)
+s_axi_aclk clocks (the writer without a crossing, the receiver, the D-PHY). The inner timeouts answer first while
+s_axi_aclk is at most twice isp_clk and mem_clk. A crossing whose master side is reset under an access answers SLVERR at
+once. The request is withdrawn on a timeout; a block that answers after that has its late answer taken as the answer
+of its next access (a block answers within a few clocks or never). On the A53 a SLVERR read is a synchronous external
+abort (kernel oops) and a SLVERR write an SError: an error with a message instead of a frozen system. 0x2010 says which
+register port decoder port timed out. `REG_TO_W = 0` switches the timeouts off.
+
 ## Register map
 
 One 1 MB window (20-bit addresses); each block keeps its own map (docs/ISP_*.md):
@@ -84,6 +95,7 @@ Top information, read-only. The decode is 8 bits wide, so the four words repeat 
 | 0x2004 | version 0x00010000 (1.0) |
 | 0x2008 | configuration: [3:0] PPC, [11:8] OBPC, [14:12] LANES, [15] URAM, [16] receiver, [17] DPC, [18] LSC, [19] BNR, [20] sharpening, [21] writer, [22] XR30, [24] ISP_ASYNC, [25] MEM_ASYNC, [26] MEM_LITE_ASYNC |
 | 0x200C | MAX_COLS |
+| 0x2010 | register port timeouts, sticky until `s_axi_aresetn`: [0] receiver, [1] D-PHY, [3] writer (without MEM_LITE_ASYNC), [4] pixel blocks (only if their own decoder did not answer first) |
 
 ## Use in another design
 
@@ -113,6 +125,11 @@ Top information, read-only. The decode is 8 bits wide, so the four words repeat 
   the D-PHY pass-through, interleaved accesses.
 - **frames**: three 64x10 frames through the PPI (or `s_axis_raw`) into memory (or `m_axis_video`). They are
   compared bit-exact with the demosaic model, all other blocks in bypass.
+- **reg_timeout** (R22): with the demosaic held in reset, a write and a read each get SLVERR (after 2^16 clocks), and
+  the other blocks answer meanwhile. Then the demosaic's reset is pulsed at every clock of 12 or 24 accesses: each
+  is answered, OKAY or SLVERR, and the demosaic works afterwards. Next the writer held in reset gets SLVERR (0x2010
+  bit 3 in sync, from its crossing in async). Finally (async) a read waiting in the crossing is cut by `isp_aresetn`:
+  SLVERR within 38 ns. With the old decoder and crossing the first write hangs (no BVALID).
 
 All six combinations (async / sync / min at 2 and 4 ppc) pass.
 

@@ -14,6 +14,11 @@
 // ports; VALID / READY / responses are per port. Everything registered: a write takes AW and W together, issues
 // both to the port, waits for B and answers; reads likewise. A read waiting next to a write goes first if the
 // last transaction was a write (no starvation with one master that alternates).
+//
+// Timeout (TO_W > 0): a port that has not answered 2^TO_W clocks after the request (a block held in reset or reset
+// under the transaction by its reset-gpio: its answer is gone) gets the request withdrawn and the master SLVERR (read
+// data 0); timeout[i] is set and stays set until rstn. A port that answers after that has its late B / R taken as the
+// answer of its next transaction: a port is expected to answer within a few clocks or never (review R22).
 
 module d9isp_axil_dec #
 (
@@ -21,11 +26,13 @@ module d9isp_axil_dec #
     parameter            AW   = 20,
     parameter [N*AW-1:0] BASE = {N*AW{1'b0}},
     parameter [N*AW-1:0] MASK = {N*AW{1'b0}},
-    parameter            DEF  = N
+    parameter            DEF  = N,
+    parameter            TO_W = 16              // timeout 2^TO_W clocks, 0 none
 )
 (
     input  wire              clk,
     input  wire              rstn,
+    output reg  [N-1:0]      timeout,           // sticky: the port timed out
 
     input  wire [AW-1:0]     s_axi_awaddr,
     input  wire              s_axi_awvalid,
@@ -64,7 +71,8 @@ module d9isp_axil_dec #
     output reg  [N-1:0]      m_axi_rready
 );
 
-localparam [1:0] DECERR = 2'b11;
+localparam [1:0] DECERR = 2'b11, SLVERR = 2'b10;
+localparam       TCW     = (TO_W > 0) ? TO_W + 1 : 1;
 localparam       HAS_DEF = (DEF < N) ? 1 : 0;
 localparam       DEF_I   = (DEF < N) ? DEF : 0;     // (a valid index also without a default port)
 localparam [2:0] S_IDLE = 3'd0, S_W = 3'd1, S_B = 3'd2, S_BRESP = 3'd3, S_AR = 3'd4, S_R = 3'd5, S_RRESP = 3'd6;
@@ -96,6 +104,9 @@ wire [N-1:0]  dec_ar = decode(s_axi_araddr);
 wire [N-1:0]  aw_left = m_axi_awvalid & ~m_axi_awready;
 wire [N-1:0]  w_left  = m_axi_wvalid & ~m_axi_wready;
 wire [N-1:0]  ar_left = m_axi_arvalid & ~m_axi_arready;
+reg  [TCW-1:0] to_cnt;                          // clocks since the request; MSB: timed out
+wire          waiting = (st == S_W) || (st == S_B) || (st == S_AR) || (st == S_R);
+wire          to_hit  = (TO_W > 0) && to_cnt[TCW-1] && waiting;
 
 assign m_axi_awaddr = addr;
 assign m_axi_araddr = addr;
@@ -135,7 +146,10 @@ always @(posedge clk) begin
         s_axi_bresp   <= 2'b00;
         s_axi_rresp   <= 2'b00;
         s_axi_rdata   <= 32'd0;
+        timeout       <= {N{1'b0}};
+        to_cnt        <= {TCW{1'b0}};
     end else begin
+        to_cnt <= waiting ? to_cnt + 1'b1 : {TCW{1'b0}};
         case (st)
         S_IDLE:
             if (s_axi_awvalid && s_axi_wvalid && !(s_axi_arvalid && last_wr)) begin
@@ -212,6 +226,25 @@ always @(posedge clk) begin
             end
         default: st <= S_IDLE;
         endcase
+        // no answer: withdraw the request, SLVERR (overrides the states above)
+        if (to_hit) begin
+            m_axi_awvalid <= {N{1'b0}};
+            m_axi_wvalid  <= {N{1'b0}};
+            m_axi_bready  <= {N{1'b0}};
+            m_axi_arvalid <= {N{1'b0}};
+            m_axi_rready  <= {N{1'b0}};
+            timeout       <= timeout | sel;
+            if (st == S_W || st == S_B) begin
+                s_axi_bresp  <= SLVERR;
+                s_axi_bvalid <= 1'b1;
+                st           <= S_BRESP;
+            end else begin
+                s_axi_rdata  <= 32'd0;
+                s_axi_rresp  <= SLVERR;
+                s_axi_rvalid <= 1'b1;
+                st           <= S_RRESP;
+            end
+        end
     end
 end
 

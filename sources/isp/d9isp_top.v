@@ -63,6 +63,10 @@ module d9isp_top #
     parameter [143:0] CCM_M_DEFAULT = 144'h0400_0000_0000_0000_0400_0000_0000_0000_0400,  // 0 with this matrix
     parameter [35:0]  CCM_O_DEFAULT = 36'h000_000_000,                                    // and offsets (d9isp_ccm)
     parameter MEM_FIFO_AW          = 5,         // stream FIFO in front of the writer (MEM_ASYNC): 2^MEM_FIFO_AW beats
+    // register access timeout (a block that does not answer: SLVERR, review R22): 2^REG_TO_W isp_clk clocks in the
+    // pixel block decoder, 2^(REG_TO_W+1) in the crossings, 2^(REG_TO_W+2) s_axi_aclk clocks in the register port
+    // decoder (the inner ones answer first while s_axi_aclk is at most twice isp_clk and mem_clk); 0 none
+    parameter REG_TO_W             = 16,
     // derived
     parameter RTW                  = ((PPC * 10 + 7) / 8) * 8,          // raw TDATA
     parameter OTW                  = ((3 * PPC * OBPC + 7) / 8) * 8     // RGB / YUV TDATA after the gamma LUT
@@ -252,9 +256,12 @@ wire [31:0]      a_wdata;
 wire [3:0]       a_wstrb;
 wire [2*NA-1:0]  a_bresp, a_rresp;
 wire [32*NA-1:0] a_rdata;
+wire [NA-1:0]    a_timeout;
+localparam       TO_A = (REG_TO_W > 0) ? REG_TO_W + 2 : 0;
+localparam       TO_X = (REG_TO_W > 0) ? REG_TO_W + 1 : 0;
 
-d9isp_axil_dec #(.N(NA), .AW(20), .BASE(A_BASE), .MASK(A_MASK), .DEF(4)) u_dec_a (
-    .clk(s_axi_aclk), .rstn(s_axi_aresetn),
+d9isp_axil_dec #(.N(NA), .AW(20), .BASE(A_BASE), .MASK(A_MASK), .DEF(4), .TO_W(TO_A)) u_dec_a (
+    .clk(s_axi_aclk), .rstn(s_axi_aresetn), .timeout(a_timeout),
     .s_axi_awaddr(s_axi_awaddr), .s_axi_awvalid(s_axi_awvalid), .s_axi_awready(s_axi_awready),
     .s_axi_wdata(s_axi_wdata), .s_axi_wstrb(s_axi_wstrb), .s_axi_wvalid(s_axi_wvalid), .s_axi_wready(s_axi_wready),
     .s_axi_bresp(s_axi_bresp), .s_axi_bvalid(s_axi_bvalid), .s_axi_bready(s_axi_bready),
@@ -286,7 +293,8 @@ assign a_rresp[3:2]       = m_axi_dphy_rresp;
 assign a_rvalid[1]        = m_axi_dphy_rvalid;
 assign m_axi_dphy_rready  = a_rready[1];
 
-// port 2: information (read only): 0x00 ID "D9IS", 0x04 version, 0x08 configuration, 0x0C MAX_COLS
+// port 2: information (read only): 0x00 ID "D9IS", 0x04 version, 0x08 configuration, 0x0C MAX_COLS, 0x10 register
+// port timeouts (sticky until s_axi_aresetn: [0] receiver, [1] D-PHY, [3] writer, [4] pixel blocks)
 wire [5:0]  info_ridx;
 reg  [31:0] info_rd;
 always @(*) begin
@@ -299,6 +307,7 @@ always @(*) begin
                         1'b0, HAS_RGBX10[0], HAS_FRMBUF[0], HAS_SHARP[0], HAS_BNR[0], HAS_LSC[0], HAS_DPC[0],
                         HAS_CSI2RX[0], URAM[0], LANES[2:0], OBPC[3:0], 4'd0, PPC[3:0]};
     6'd3:    info_rd = MAX_COLS;
+    6'd4:    info_rd = {{(32-NA){1'b0}}, a_timeout};
     default: info_rd = 32'd0;
     endcase
 end
@@ -329,7 +338,7 @@ wire [1:0]  x_bresp, x_rresp;
 
 generate
 if (ISP_ASYNC) begin : g_isp_cdc
-    d9isp_axil_cdc #(.AW(20)) u_cdc (
+    d9isp_axil_cdc #(.AW(20), .TO_W(TO_X)) u_cdc (
         .s_clk(s_axi_aclk), .s_aresetn(s_axi_aresetn),
         .s_axi_awaddr(a_awaddr), .s_axi_awvalid(a_awvalid[4]), .s_axi_awready(a_awready[4]),
         .s_axi_wdata(a_wdata), .s_axi_wstrb(a_wstrb), .s_axi_wvalid(a_wvalid[4]), .s_axi_wready(a_wready[4]),
@@ -363,8 +372,8 @@ wire [3:0]       i_wstrb;
 wire [2*NI-1:0]  i_bresp, i_rresp;
 wire [32*NI-1:0] i_rdata;
 
-d9isp_axil_dec #(.N(NI), .AW(20), .BASE(I_BASE), .MASK(I_MASK), .DEF(NI)) u_dec_i (
-    .clk(isp_clk), .rstn(isp_aresetn),
+d9isp_axil_dec #(.N(NI), .AW(20), .BASE(I_BASE), .MASK(I_MASK), .DEF(NI), .TO_W(REG_TO_W)) u_dec_i (
+    .clk(isp_clk), .rstn(isp_aresetn), .timeout(),
     .s_axi_awaddr(x_awaddr), .s_axi_awvalid(x_awvalid), .s_axi_awready(x_awready),
     .s_axi_wdata(x_wdata), .s_axi_wstrb(x_wstrb), .s_axi_wvalid(x_wvalid), .s_axi_wready(x_wready),
     .s_axi_bresp(x_bresp), .s_axi_bvalid(x_bvalid), .s_axi_bready(x_bready),
@@ -656,7 +665,7 @@ if (HAS_FRMBUF) begin : g_fb
     wire [1:0]  w_bresp, w_rresp;
     if (MEM_LITE_ASYNC) begin : g_lite_cdc
         wire [19:0] w_awaddr20, w_araddr20;
-        d9isp_axil_cdc #(.AW(20)) u_lite (
+        d9isp_axil_cdc #(.AW(20), .TO_W(TO_X)) u_lite (
             .s_clk(s_axi_aclk), .s_aresetn(s_axi_aresetn),
             .s_axi_awaddr(a_awaddr), .s_axi_awvalid(a_awvalid[3]), .s_axi_awready(a_awready[3]),
             .s_axi_wdata(a_wdata), .s_axi_wstrb(a_wstrb), .s_axi_wvalid(a_wvalid[3]), .s_axi_wready(a_wready[3]),
