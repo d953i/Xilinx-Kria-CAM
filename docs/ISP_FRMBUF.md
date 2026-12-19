@@ -23,11 +23,14 @@ the KV260 2026-12-07 (`create_project.tcl` `FRMBUF own`, 14th argument of `build
   take the upper 8 bits of each component.
 - **Frames**: after ap_start the first SOF beat starts a frame and the registers are latched; beats before it are
   dropped. HEIGHT lines of WIDTH pixels: a longer line is cut (beats up to its TLAST dropped), a shorter one written
-  as far as it goes; an SOF inside the frame ends it (that beat is dropped; with auto-restart the frame after it is
-  written). ap_done and ISR[0] (interrupt with GIE and IER[0]) when the frame's last write response is in;
-  ap_start clears unless auto-restart. ap_ready / ISR[1] at the frame start.
+  as far as it goes; an SOF inside the frame ends it (a line it cuts is written up to there; that SOF beat and the
+  rest of its frame are dropped, with auto-restart the next frame is written). HEIGHT = 0 writes only the first
+  line (or its first beat). Before 2026-12-18 an SOF inside a line left the writer waiting for that line's end for
+  ever: no ap_done, every later frame dropped (R12 in `D9ISP_PLAN.md`). ap_done and ISR[0] (interrupt with GIE and
+  IER[0]) when the frame's last write response is in; ap_start clears unless auto-restart. ap_ready / ISR[1] at the frame start.
 - **Flush** (the driver's stop: halt, flush, wait for flush_done, reset): the stream is dropped, bursts already
-  issued finish, the FIFOs are emptied, flush_done is set (cleared with flush).
+  issued finish, the FIFOs are emptied, flush_done is set (cleared with flush). No burst is issued while the flush
+  is set, and one issued in the clock of the flush write finishes before the FIFOs are emptied (R13, 2026-12-18).
 - **Memory layouts** (driver format ids; DRM names give the byte order):
 
 | VIDEO_FORMAT | V4L2 | Bytes in memory |
@@ -84,6 +87,9 @@ between the line end and the stride and after the last line checked untouched.
 | auto_restart_frames | NV12 with auto-restart, three frames into two buffers (addresses changed between frames) |
 | stream_irregular | a frame before ap_start, junk before the SOF, lines longer and shorter than WIDTH, a frame cut short by an early SOF (3 lines written, nothing more), the next frame whole |
 | flush_mid_frame | halt and flush in the middle of a planar frame with AXI busy, then a whole frame |
+| isr_write_at_frame_events | ISR writes back to back while frames start and end: no event lost (R11) |
+| early_sof_mid_line | frames cut by an SOF at a random beat of a random line, 8 formats (NV12 odd / even lines): the cut line written up to the cut, ap_done, the next frame whole; HEIGHT = 0 (R12) |
+| flush_at_burst_issue | the flush written 0..15 clocks around the issue of the first burst on a quiet AXI side: no burst without data, the next frame whole (R13) |
 | throughput | 32-bit pixels, AXI always ready: 2048 beats in 2051 clocks (16 bytes per clock: 4.8 GB/s at 300 MHz) |
 
 | partial_last_beat | widths 1366 and 1365 (a partial last beat at PPC 4) in all 24- and 32-bit formats |

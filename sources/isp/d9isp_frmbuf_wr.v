@@ -32,7 +32,8 @@
 //   0x48 FID (reads 0)   0x50 FID_MODE (stored)   0x60 FID_OUT (reads 0)
 // A frame starts at the first SOF beat after ap_start (beats before are taken and dropped: the writer never stalls
 // the stream while idle); the registers are latched there. It ends after HEIGHT lines, or at an SOF that comes early
-// (that beat is dropped); lines longer than WIDTH are cut, shorter ones written as they are. ap_done (and ISR[0])
+// (that beat is dropped; a line it cuts is written up to there); lines longer than WIDTH are cut, shorter ones written
+// as they are. HEIGHT = 0 writes the first line (or its first beat) only. ap_done (and ISR[0])
 // once its last write response is in; ap_start then clears unless auto_restart. flush: the writer drops the stream,
 // lets the writes in flight finish, empties its FIFOs and sets flush_done (cleared with flush). Plane addresses and
 // STRIDE must be multiples of 16 (DT xlnx,dma-align = <16>).
@@ -271,6 +272,12 @@ assign fst_idle = (fst == F_IDLE) && !r_start;
 assign ev_start = sof_ok;
 wire        drained;
 assign ev_done  = (fst == F_DRAIN) && drained && !r_flush;
+// the frame ends inside a line (an early SOF, or HEIGHT reached at line 0 with HEIGHT = 0): that line gets an end of
+// line without data (a beat of zero units), so the planes write its partial word and finish it; without it the units
+// stayed in the gearbox, the planes never went idle and ev_done never came: every later frame was dropped (R12,
+// review 2026-12-17)
+wire        f_end   = (fst == F_RUN) && !r_flush && (early || (ly >= f_h && !l_skip));
+wire        close   = f_end && (lx != 16'd0) && !l_skip;
 
 // per-format layout (from the register value at the frame start)
 function [2:0] k0_of;  input [5:0] f;
@@ -313,7 +320,7 @@ always @(posedge clk) begin
         F_RUN: begin
             if (r_flush || early) begin
                 fst <= F_DRAIN;                             // flush, or the frame was cut short
-            end else if (ly == f_h && !l_skip) begin
+            end else if (ly >= f_h && !l_skip) begin        // (>=: HEIGHT = 0 ends after the first beat or line)
                 fst <= F_DRAIN;
             end else if (take && acc_run) begin
                 if (l_skip) begin                           // the line reached WIDTH: wait for its TLAST
@@ -347,13 +354,15 @@ reg [TDATA_W-1:0] s1_d;
 reg [5:0]        s1_fmt;
 reg [2:0]        s1_k0;
 reg              s1_p1, s1_p2, s1_l2, s1_420;
+reg              s1_z;                      // the line's closing beat: no units, end of line (R12)
 always @(posedge clk) begin
-    s1_v    <= !rst && b_in && !r_flush;
+    s1_v    <= !rst && (b_in || close) && !r_flush;
+    s1_z    <= close;
     s1_d    <= s_axis_video_TDATA;
-    s1_eol  <= b_last;
+    s1_eol  <= b_last || close;
     s1_even <= !b_line[0];
     s1_fmt  <= sof_ok ? r_fmt : f_fmt;
-    s1_k0   <= sof_ok ? k0_of(r_fmt) : f_k0;
+    s1_k0   <= close ? 3'd0 : sof_ok ? k0_of(r_fmt) : f_k0;
     s1_p1   <= sof_ok ? n_p1 : f_p1;
     s1_p2   <= sof_ok ? n_p2 : f_p2;
     s1_l2   <= sof_ok ? n_l2 : f_l2;
@@ -395,7 +404,9 @@ reg              s2_v, s2_eol, s2_v1, s2_v2;
 reg [32*PPC-1:0] s2_q0;
 reg [8*PPC-1:0]  s2_q1, s2_q2;
 reg [2:0]        s2_k0;
+reg              s2_z;
 always @(posedge clk) begin
+    s2_z   <= s1_z;
     s2_v   <= !rst && s1_v && !r_flush;
     s2_v1  <= !rst && s1_v && !r_flush && s1_p1 && (!s1_420 || s1_even);
     s2_v2  <= !rst && s1_v && !r_flush && s1_p2;
@@ -423,7 +434,7 @@ end
 generate
 for (p = 0; p < NP; p = p + 1) begin : g_pl
     wire        in_v  = (p == 0) ? s2_v : (p == 1) ? s2_v1 : s2_v2;
-    wire [2:0]  in_k  = (p == 0) ? s2_k0 : 3'd1;
+    wire [2:0]  in_k  = (p == 0) ? s2_k0 : s2_z ? 3'd0 : 3'd1;
     wire [32*PPC-1:0] in_d = (p == 0) ? s2_q0 : (p == 1) ? {{(24*PPC){1'b0}}, s2_q1} : {{(24*PPC){1'b0}}, s2_q2};
     d9isp_fb_plane #(.PPC(PPC), .FAW(FAW)) u_pl (
         .clk(clk), .rst(rst || (r_flush && flush_ok)), .flush(r_flush),
@@ -463,7 +474,10 @@ always @(*) begin
         if (((rr + i) % 3) < NP && bq_rdy[(rr + i) % 3]) begin pick = (rr + i) % 3; pick_v = 1'b1; end
 end
 wire [QAW:0] wq_n = wq_w - wq_r;             // (sized: the pointers wrap)
-wire issue = !awv && !aw_hold && pick_v && (ob < MAXB) && (wq_n < (1 << QAW));
+// not during a flush: a burst issued in the clock the flush resets the planes would have no data (its AW stayed in
+// the interconnect and every later burst took the next one's data; R13, review 2026-12-17). The bursts issued before
+// the flush still write their data.
+wire issue = !awv && !aw_hold && pick_v && (ob < MAXB) && (wq_n < (1 << QAW)) && !r_flush;
 generate
 for (p = 0; p < NP; p = p + 1) begin : g_bt
     assign bq_take[p] = issue && pick == p;
@@ -541,11 +555,13 @@ always @(posedge clk) begin
     aw_quiet  <= !rst && !awv && !aw_hold && (wq_w == wq_r) && !wact && (ob == 6'd0);
     // !b_in: the frame's last beat, taken this clock, is in s1 only next clock (without it ap_done could fire with
     // that beat still in the pipe when the line before it had drained, review 2026-12-17)
-    drained_r <= !rst && !awv && !aw_hold && (wq_w == wq_r) && !wact && (ob == 6'd0) && !b_in && !s1_v && !s2_v &&
-                 (&p_idle);
+    drained_r <= !rst && !awv && !aw_hold && (wq_w == wq_r) && !wact && (ob == 6'd0) && !b_in && !close && !s1_v &&
+                 !s2_v && (&p_idle);
 end
 assign drained  = drained_r;
-assign flush_ok = aw_quiet;
+// && !awv: aw_quiet is a clock old; a burst issued in the clock the flush was written (issue saw r_flush still 0) is
+// in awv now and must finish first (R13)
+assign flush_ok = aw_quiet && !awv;
 
 endmodule
 

@@ -291,7 +291,7 @@ class Bench:
                 except Exception:                    # noqa: BLE001
                     break
                 s += (f"; plane {p}: gf {int(pl.gf.value)} pend {int(pl.pend.value)} fw {int(pl.fw.value)} "
-                      f"fr {int(pl.fr.value)} o_v {int(pl.o_v.value)} lw {int(pl.lw.value)} lr {int(pl.lr.value)} "
+                      f"fr {int(pl.fr.value)} b_v {int(pl.b_v.value)} lw {int(pl.lw.value)} lr {int(pl.lr.value)} "
                       f"wi {int(pl.wi.value)} uw {int(pl.uw.value)} rdy {int(pl.bq_rdy.value)} idle {int(pl.idle.value)}")
             return s + f"; taken {self.taken}, bursts {self.bursts}"
         except Exception as e:                       # noqa: BLE001
@@ -353,6 +353,49 @@ async def regs(dut):
     await b.wr(CTRL, 0)
     await ClockCycles(dut.ap_clk, 3)
     assert not (await b.rd(CTRL)) & 0x40, "flush_done not cleared"
+
+
+@cocotb.test()
+async def isr_write_at_frame_events(dut):
+    """R11 (review 2026-12-17): ISR writes (toggling no bit) in back-to-back bus cycles while short frames start and
+    end (auto restart). A frame start / done in the clock of such a write must still set its ISR bit (the write used
+    to win: the IRQ handler's write-back lost READY): checked in every such clock and after every frame."""
+    from status_race import hammer, start_watch, v
+    b = Bench(dut, gap=0.05, aw_stall=0.1, w_stall=0.1, b_lat=(1, 8))
+    await b.start()
+    rng = np.random.default_rng(16)
+    prng = random.Random(16)
+    fmt, w, h = RGBX8, 16 * PPC, 2
+    stride, addrs = layout(fmt, w, h)
+    await b.program(fmt, w, h, stride, addrs, auto=True)
+    await b.wr(IER, 3)
+    stop = [False]
+    hits = [start_watch(dut.ap_clk, stop,
+                        lambda bit=bit, ev=ev: v(dut.wr_en) and v(dut.wr_idx) == 3 and v(getattr(dut, ev)) and
+                        v(dut.r_ier) >> bit & 1 and not v(dut.r_isr) >> bit & 1,
+                        lambda bit=bit: v(dut.r_isr) >> bit & 1, f"{ev} in the clock of an ISR write lost")
+            for bit, ev in ((0, "ev_done"), (1, "ev_start"))]
+    for f in range(32):
+        quiet = [False]
+        ham = cocotb.start_soon(hammer(lambda: b.wr(ISR, 0), quiet, dut.ap_clk, prng))
+        img = rand_img(fmt, h, w, rng)
+        await ClockCycles(dut.ap_clk, prng.randint(1, 9))   # the SOF at a random phase of the writes
+        await b.send(frame_beats(fmt, img))
+        for _ in range(4000):
+            await RisingEdge(dut.ap_clk)
+            if v(dut.r_isr) & 1:
+                break
+        await ClockCycles(dut.ap_clk, 10)
+        quiet[0] = True
+        await ham
+        assert await b.rd(ISR) == 3, f"frame {f}: ISR {await b.rd(ISR)}, want start and done"
+        b.check(fmt, img, stride, addrs, f"frame {f}")
+        await b.wr(ISR, 3)                                  # toggle-on-write clears both
+    await b.wr(CTRL, 0)
+    stop[0] = True
+    n = [await t for t in hits]
+    dut._log.info(f"ISR writes in the clock of: frame done {n[0]}, frame start {n[1]}")
+    assert n[0] > 0 and n[1] > 0, "a frame event never met an ISR write: R11 not exercised"
 
 
 @cocotb.test()
@@ -462,6 +505,120 @@ async def stream_irregular(dut):
     await b.wait_done(cor=False)
     b.check(fmt, img4, stride, addrs, "after the cut frame")
     await b.wr(CTRL, 0)
+
+
+def plane_px_bytes(fmt):
+    """bytes per pixel of each plane"""
+    return {NV16: [1, 1], NV12: [1, 1], YUV444P: [1, 1, 1]}.get(fmt, [bpp(fmt)])
+
+
+@cocotb.test()
+async def early_sof_mid_line(dut):
+    """R12 (review 2026-12-17): an SOF in the middle of a line ends the frame there. The cut line is written up to that
+    beat (its partial last word too), ap_done comes, and the next frame is written whole (the writer used to wait for
+    the cut line's end for ever: no ap_done, every later frame dropped). Random cut points, odd / even lines (NV12
+    chroma), several formats; then HEIGHT = 0 (ended at line 0 after one beat: the same hang)."""
+    b = Bench(dut, gap=0.05)
+    await b.start()
+    rng = np.random.default_rng(17)
+    prng = random.Random(17)
+    w, h = 40 * PPC, 6
+    nb = w // PPC
+    for i, fmt in enumerate((RGBX8, RGB8, NV12, YUV444P, YUYV8, RGBX10, NV12, RGB8)):
+        stride, addrs = layout(fmt, w, h)
+        b.clear()
+        await b.program(fmt, w, h, stride, addrs, auto=True)
+        cy, cb = prng.randint(1, h - 1), prng.randint(1, nb - 1)          # cut at line cy, after beat cb
+        img, img2, img3 = (rand_img(fmt, h, w, rng) for _ in range(3))
+        # img2's SOF cuts img: that beat and the rest of img2 are dropped (the writer waits for the next SOF)
+        await b.send(frame_beats(fmt, img)[:cy * nb + cb] + frame_beats(fmt, img2))
+        await b.wait_done(cor=False)
+        exp = planes_of(fmt, img)
+        for p, (e, a, k) in enumerate(zip(exp, addrs, plane_px_bytes(fmt))):
+            c420 = fmt == NV12 and p == 1                                  # chroma of the even lines only
+            full = (cy + 1) // 2 if c420 else cy                           # lines of this plane before the cut
+            part = not c420 or cy % 2 == 0                                 # the cut line has a line in this plane
+            for y in range(full + int(part)):
+                n = cb * PPC * k if y == full else e.shape[1]
+                got = bytes(b.mem[a + y * stride:a + y * stride + n])
+                assert got == e[y][:n].tobytes(), f"{i}: fmt {fmt} plane {p} line {y} (cut {cy}/{cb})"
+                assert all(v == FILL for v in b.mem[a + y * stride + n:a + (y + 1) * stride]), \
+                    f"{i}: fmt {fmt} plane {p} line {y}: written past the cut"
+            nxt = full + int(part)
+            assert all(v == FILL for v in b.mem[a + nxt * stride:a + (nxt + 1) * stride]), \
+                f"{i}: fmt {fmt} plane {p}: line {nxt} after the cut written"
+        b.clear()
+        await b.send(frame_beats(fmt, img3))
+        await b.wait_done(cor=False)
+        b.check(fmt, img3, stride, addrs, f"{i}: frame after the cut")
+        await b.wr(CTRL, 0)
+    # HEIGHT = 0: ends after the first beat; the next frame (HEIGHT 6) whole
+    fmt = RGBX8
+    stride, addrs = layout(fmt, w, h)
+    b.clear()
+    img, img2 = rand_img(fmt, h, w, rng), rand_img(fmt, h, w, rng)
+    await b.program(fmt, w, 0, stride, addrs)
+    await b.send(frame_beats(fmt, img))
+    await b.wait_done()
+    assert bytes(b.mem[addrs[0]:addrs[0] + PPC * 4]) == planes_of(fmt, img)[0][0][:PPC * 4].tobytes()
+    assert all(v == FILL for v in b.mem[addrs[0] + PPC * 4:addrs[0] + 2 * stride]), "HEIGHT 0: more than a beat"
+    b.clear()
+    await run(b, fmt, w, h, rng, "after HEIGHT 0")
+
+
+@cocotb.test()
+async def flush_at_burst_issue(dut):
+    """R13 (review 2026-12-17): flush written around the clock a burst is issued. A burst issued in the clock
+    of the flush write must finish before the flush resets the planes (it was reset under it: an AW without data, and
+    every later burst took the next one's data). The race needs a quiet AXI side, so the frame is fed up to one beat
+    short of its first burst, then that beat goes in with the flush write 0..15 clocks after it. Checked in every
+    clock where the two meet; after each flush no AW / W unmatched; every 8th time the next frame whole."""
+    from status_race import start_watch, v
+    b = Bench(dut, gap=0.0, aw_stall=0.0, w_stall=0.0, b_lat=(1, 2))
+    await b.start()
+    rng = np.random.default_rng(18)
+    stop = [False]
+    hits = start_watch(dut.ap_clk, stop,
+                       lambda: v(dut.issue) and v(dut.wr_en) and v(dut.wr_idx) == 0 and v(dut.wr_data) >> 5 & 1,
+                       lambda: not (v(dut.r_flush) and v(dut.flush_ok)),
+                       "planes reset by a flush under a burst issued in the clock of the flush write")
+    fmt, w, h = RGBX8, 64 * PPC, 4
+    stride, addrs = layout(fmt, w, h)
+    n1 = 16 * 16 // (4 * PPC)                               # beats of the first 16-word burst
+    for i in range(32):
+        img = rand_img(fmt, h, w, rng)
+        beats = frame_beats(fmt, img)
+        await b.program(fmt, w, h, stride, addrs)
+        await b.send(beats[:n1 - 1])
+        await ClockCycles(dut.ap_clk, 40)
+        assert not v(dut.awv) and v(dut.ob) == 0, f"{i}: a burst before the {n1}th beat"
+
+        async def flush_after(d):
+            await ClockCycles(dut.ap_clk, d)
+            await b.wr(CTRL, 0x20)
+        fl = cocotb.start_soon(flush_after(i % 16))
+        await b.send(beats[n1 - 1:n1])                      # completes the first burst
+        await fl
+        snd = cocotb.start_soon(b.send(beats[n1:]))         # (taken and dropped while flushing)
+        await snd
+        for _ in range(2000):
+            await ClockCycles(dut.ap_clk, 5)
+            if (await b.rd(CTRL)) & 0x40:
+                break
+        else:
+            raise AssertionError(f"{i}: flush_done not set; {b.state()}")
+        await b.wr(CTRL, 0x00)
+        await ClockCycles(dut.ap_clk, 50)
+        assert not b.aw and not b.wb, f"{i}: after the flush {len(b.aw)} AW, {len(b.wb)} W bursts unmatched"
+        await b.wr(ISR, await b.rd(ISR))                    # a frame may have ended before the flush
+        await b.rd(CTRL)                                    # (clears ap_done)
+        if i % 8 == 7:
+            b.clear()
+            await run(b, fmt, w, h, rng, f"{i}: after flush")
+    stop[0] = True
+    n = await hits
+    dut._log.info(f"flush writes in the clock of a burst issue: {n}")
+    assert n > 0, "R13 not exercised"
 
 
 @cocotb.test()
