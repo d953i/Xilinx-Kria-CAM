@@ -147,6 +147,22 @@ if {![info exists FRMBUF_CLK_MHZ]} { set FRMBUF_CLK_MHZ 333.333 }
 # runs by default); interrupt on the next free pl_ps_irq input. Linux: devicetree-kv260 triple-cam-*-vcu.dtsi.
 if {![info exists KV260_VCU]} { set KV260_VCU 0 }
 
+# Display compositor + RGBA -> NV12 converter for Android (user 2026-12-19: "add pl composer and nv12 converter to
+# Kria triple cam design same way it done in zcu104"), from the zcu104_vcu design: sources/display/pl_compositor.v
+# (KV260_PLC planes, 1..8, 0 = off; DRM "aosp,pl-compositor", feeds the DisplayPort live video input, Android's
+# hardware composer puts its layers on these planes instead of composing them on the GPU) and
+# sources/display/rgba2nv12.v ("aosp,rgba2nv12", screen frames for the VCU encoder). Needs KV260_VCU: both run on the
+# VCU's 333.333 MHz clock, read/write PS DDR through a 3:1 SmartConnect with the VCU MCU on HPC1 (now 128-bit), and sit
+# [2026-12-19, user: MCU and rgba2nv12 to the LPD port: compositor alone on HPC1 (128-bit), rgba2nv12 + VCU MCU through a
+# 2:1 SmartConnect on S_AXI_LPD (128-bit); the MCU's 32-bit HPC1 of KV260_VCU alone is unchanged]
+# on the zcu104_vcu register bus: HPM0_LPD at 333.333 MHz -> SmartConnect -> VCU (asynchronous clock converter to its
+# 100 MHz AXI-Lite), rgba2nv12 0x80100000, compositor 0x80110000 (64 KB each, as on the ZCU104). Interrupts: every
+# pl_ps_irq input is taken, so they replace the two gamma LUT interrupts (no Linux driver requests those: v_gamma_lut
+# and d9isp_gamma are configured by register only): compositor = IAS1's gamma line (pl_ps_irq0[3], SPI 92), rgba2nv12 =
+# the RPi's (pl_ps_irq1[4], SPI 108); the build log prints them ("PLC IRQ"). Constraints: constraints/kv260_plc.xdc.
+if {![info exists KV260_PLC]} { set KV260_PLC 0 }
+if {$KV260_PLC && !$KV260_VCU} { error "KV260_PLC needs KV260_VCU 1 (its clock, HPC1 port and register bus)" }
+
 # Frame buffer writers of the AR1335 pipelines (IAS-AR1335, DUAL-AR1335: v_frmbuf_wr_0, and v_frmbuf_wr_ias0 of
 # IAS0): amd = AMD v_frmbuf_wr; own = sources/isp/d9isp_frmbuf_wr.v (docs/ISP_FRMBUF.md) under their cell names and
 # addresses (same Linux driver and device tree), 128-bit AXI; needs ISP_PPC 2 or 4 (4K-UHD).
@@ -475,6 +491,13 @@ if {$::KV260_VCU} {
     add_files -fileset constrs_1 -norecurse $srcRoot/constraints/kv260_vcu.xdc
     set_property used_in_synthesis false [get_files */kv260_vcu.xdc]
     set_property used_in_implementation true [get_files */kv260_vcu.xdc]
+}
+if {$::KV260_PLC} {
+    add_files -norecurse [list $srcRoot/sources/display/pl_compositor.v $srcRoot/sources/display/rgba2nv12.v]
+    # pixel clock on a PS8 pin of the linked netlist, bus skew, VCU clock groups: implementation only
+    add_files -fileset constrs_1 -norecurse $srcRoot/constraints/kv260_plc.xdc
+    set_property used_in_synthesis false [get_files */kv260_plc.xdc]
+    set_property used_in_implementation true [get_files */kv260_plc.xdc]
 }
 
 update_ip_catalog
@@ -1547,6 +1570,14 @@ if {$::KV260_VCU} {
         CONFIG.PSU__USE__S_AXI_GP4 {1} CONFIG.PSU__SAXIGP4__DATA_WIDTH {128} \
         CONFIG.PSU__USE__S_AXI_GP5 {1} CONFIG.PSU__SAXIGP5__DATA_WIDTH {128} \
         CONFIG.PSU__USE__M_AXI_GP2 {1} CONFIG.PSU__MAXIGP2__DATA_WIDTH {32}] [get_bd_cells cpu]
+    # KV260_PLC: HPC1 at 128 bit, shared by the MCU with the compositor and rgba2nv12 (their 128-bit masters)
+    # Off 2026-12-19 (user: MCU and rgba2nv12 to the LPD port): HPC1 128 bit for the compositor alone, S_AXI_LPD
+    # (SAXIGP6) 128 bit for rgba2nv12 + the MCU (the 3:1 SmartConnect on HPC1 was 6.3k LUTs / 9.2k FFs at CLB 99.6%)
+    #if {$::KV260_PLC} { set_property CONFIG.PSU__SAXIGP1__DATA_WIDTH {128} [get_bd_cells cpu] }
+    if {$::KV260_PLC} {
+        set_property -dict [list CONFIG.PSU__SAXIGP1__DATA_WIDTH {128} \
+            CONFIG.PSU__USE__S_AXI_GP6 {1} CONFIG.PSU__SAXIGP6__DATA_WIDTH {128}] [get_bd_cells cpu]
+    }
 
     # clocks: 333.333 (AXI), 33.333 (PLL reference), 100 (AXI-Lite); fb_clk has them from its 1000 MHz VCO
     if {[llength [get_bd_cells -quiet fb_clk]] && abs($::FRMBUF_CLK_MHZ - 333.333) < 0.01} {
@@ -1598,10 +1629,16 @@ if {$::KV260_VCU} {
         }
         connect_bd_intf_net [get_bd_intf_pins vcu/$vp] [get_bd_intf_pins ${rs}_v/S_AXI]
         connect_bd_intf_net [get_bd_intf_pins ${rs}_v/M_AXI] [get_bd_intf_pins ${rs}_p/S_AXI]
-        connect_bd_intf_net [get_bd_intf_pins ${rs}_p/M_AXI] [get_bd_intf_pins cpu/$pp]
+        # (KV260_PLC: the MCU reaches HPC1 through the SmartConnect vcu_hpc1_ic, connected in the KV260_PLC block)
+        # (2026-12-19: KV260_PLC: the MCU reaches S_AXI_LPD through the SmartConnect vcu_lpd_ic, KV260_PLC block;
+        # HPC1 then carries the compositor, its clock stays connected here)
+        if {!($::KV260_PLC && $vp eq "M_AXI_MCU")} {
+            connect_bd_intf_net [get_bd_intf_pins ${rs}_p/M_AXI] [get_bd_intf_pins cpu/$pp]
+        }
         connect_bd_net $v_axi [get_bd_pins cpu/$pc]
     }
 
+    if {!$::KV260_PLC} {
     # registers: HPM0_LPD (100 MHz) -> AXI4-Lite -> the VCU's AXI-Lite port
     create_bd_cell -type ip -vlnv xilinx.com:ip:axi_protocol_converter:2.1 vcu_lite_pc
     set_property -dict [list CONFIG.SI_PROTOCOL {AXI4} CONFIG.MI_PROTOCOL {AXI4LITE} CONFIG.DATA_WIDTH {32} \
@@ -1612,10 +1649,122 @@ if {$::KV260_VCU} {
     connect_bd_net $v_lite [get_bd_pins vcu/s_axi_lite_aclk]
     connect_bd_intf_net [get_bd_intf_pins cpu/M_AXI_HPM0_LPD] [get_bd_intf_pins vcu_lite_pc/S_AXI]
     connect_bd_intf_net [get_bd_intf_pins vcu_lite_pc/M_AXI] [get_bd_intf_pins vcu/S_AXI_LITE]
+    } else {
+    # registers with KV260_PLC, the zcu104_vcu register bus: HPM0_LPD (333.333 MHz) -> register slice vcu_rs_lpd (next
+    # to the PS8) -> SmartConnect vcu_lite_ic (AXI4 -> AXI4-Lite, one clock) -> M00 asynchronous AXI clock converter
+    # vcu_cc -> the VCU's AXI-Lite port (100 MHz), M01 rgba2nv12, M02 compositor (KV260_PLC block below). The converter
+    # is the only register-bus crossing; its 100 MHz side has its own reset (vcu_lite_rst), so a VCU reset pulse
+    # (vcu_core_rst, EMIO 19) cannot reset it in the middle of an access.
+    create_bd_cell -type ip -vlnv xilinx.com:ip:axi_register_slice:2.1 vcu_rs_lpd_p
+    set_property -dict [list CONFIG.REG_AW {1} CONFIG.REG_AR {1} CONFIG.REG_W {1} CONFIG.REG_R {1} CONFIG.REG_B {1}] \
+        [get_bd_cells vcu_rs_lpd_p]
+    connect_bd_net $v_axi [get_bd_pins vcu_rs_lpd_p/aclk]
+    connect_bd_net [get_bd_pins vcu_rst/interconnect_aresetn] [get_bd_pins vcu_rs_lpd_p/aresetn]
+    create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:1.0 vcu_lite_ic
+    set_property -dict [list CONFIG.NUM_SI {1} CONFIG.NUM_MI {3} CONFIG.NUM_CLKS {1}] [get_bd_cells vcu_lite_ic]
+    connect_bd_net $v_axi [get_bd_pins vcu_lite_ic/aclk]
+    connect_bd_net [get_bd_pins vcu_rst/interconnect_aresetn] [get_bd_pins vcu_lite_ic/aresetn]
+    connect_bd_net $v_axi [get_bd_pins cpu/maxihpm0_lpd_aclk]
+    connect_bd_intf_net [get_bd_intf_pins cpu/M_AXI_HPM0_LPD] [get_bd_intf_pins vcu_rs_lpd_p/S_AXI]
+    connect_bd_intf_net [get_bd_intf_pins vcu_rs_lpd_p/M_AXI] [get_bd_intf_pins vcu_lite_ic/S00_AXI]
+    create_bd_cell -type ip -vlnv xilinx.com:ip:axi_clock_converter:2.1 vcu_cc
+    set_property -dict [list CONFIG.PROTOCOL {AXI4LITE} CONFIG.ACLK_ASYNC {1} CONFIG.DATA_WIDTH {32}] \
+        [get_bd_cells vcu_cc]
+    connect_bd_net $v_axi [get_bd_pins vcu_cc/s_axi_aclk]
+    connect_bd_net [get_bd_pins vcu_rst/interconnect_aresetn] [get_bd_pins vcu_cc/s_axi_aresetn]
+    connect_bd_net $v_lite [get_bd_pins vcu_cc/m_axi_aclk]
+    connect_bd_net [get_bd_pins vcu_lite_rst/interconnect_aresetn] [get_bd_pins vcu_cc/m_axi_aresetn]
+    connect_bd_intf_net [get_bd_intf_pins vcu_lite_ic/M00_AXI] [get_bd_intf_pins vcu_cc/S_AXI]
+    connect_bd_intf_net [get_bd_intf_pins vcu_cc/M_AXI] [get_bd_intf_pins vcu/S_AXI_LITE]
+    connect_bd_net $v_lite [get_bd_pins vcu/s_axi_lite_aclk]
+    }
 
     connect_irq2ps vcu vcu_host_interrupt 0
     puts stdout "VCU: AXI [string trimleft $v_axi /], reference [string trimleft $v_ref /], AXI-Lite\
         [string trimleft $v_lite /]; reset EMIO 19"
+    regenerate_bd_layout
+    save_bd_design
+}
+
+##### DISPLAY COMPOSITOR + RGBA2NV12 (KV260_PLC) ###############################
+#
+# As in the zcu104_vcu design (scripts/create_project.tcl "engines", constraints/zcu104_vcu.xdc): both engines on the
+# VCU AXI clock (333.333 MHz) and its reset, 128-bit AXI4 masters -> 3:1 SmartConnect vcu_hpc1_ic (with the VCU MCU) ->
+# HPC1 (non-coherent) [2026-12-19: compositor -> HPC1 alone, rgba2nv12 + MCU -> vcu_lpd_ic -> S_AXI_LPD]; registers on vcu_lite_ic M01 / M02 (VCU block above). Compositor pixel side on the PS
+# dp_video_ref_clk (Linux sets it from the display mode) -> DisplayPort live video input (PSU__USE__VIDEO).
+# Interrupts: on the pl_ps_irq inputs of the two gamma LUTs (unused by Linux, see KV260_PLC at the top); the gamma
+# interrupt outputs stay unconnected (d9isp_top_replace then finds no sink for gamma_irq and leaves it open).
+proc plc_take_irq {src} {
+    # the concat_irq2ps input <src> drives: disconnect it from <src>, return it
+    set p [get_bd_pins $src]
+    set n [get_bd_nets -quiet -of_objects $p]
+    if {![llength $n]} { error "KV260_PLC: $src drives no interrupt input" }
+    set sink {}
+    foreach q [get_bd_pins -of_objects $n] {
+        if {[string match concat_irq2ps* [get_property NAME [get_bd_cells -of_objects $q]]]} { lappend sink $q }
+    }
+    if {[llength $sink] != 1} { error "KV260_PLC: $src: no single concat_irq2ps input ($sink)" }
+    disconnect_bd_net $n $sink
+    return $sink
+}
+if {$::KV260_PLC} {
+    set_property CONFIG.PSU__USE__VIDEO {1} [get_bd_cells cpu]
+
+    create_bd_cell -type module -reference rgba2nv12 rgba2nv12
+    create_bd_cell -type module -reference pl_compositor plc
+    set_property CONFIG.NL $::KV260_PLC [get_bd_cells plc]
+    # Off 2026-12-19 (user: MCU and rgba2nv12 to the LPD port): 3:1 SmartConnect on HPC1
+    #create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:1.0 vcu_hpc1_ic
+    #set_property -dict [list CONFIG.NUM_SI {3} CONFIG.NUM_MI {1} CONFIG.NUM_CLKS {1}] [get_bd_cells vcu_hpc1_ic]
+    #foreach c {rgba2nv12/aclk plc/aclk vcu_hpc1_ic/aclk} { connect_bd_net $v_axi [get_bd_pins $c] }
+    #connect_bd_net [get_bd_pins vcu_rst/peripheral_aresetn] [get_bd_pins rgba2nv12/aresetn]
+    #connect_bd_net [get_bd_pins vcu_rst/peripheral_aresetn] [get_bd_pins plc/aresetn]
+    #connect_bd_net [get_bd_pins vcu_rst/interconnect_aresetn] [get_bd_pins vcu_hpc1_ic/aresetn]
+    #connect_bd_intf_net [get_bd_intf_pins plc/m_axi] [get_bd_intf_pins vcu_hpc1_ic/S00_AXI]
+    #connect_bd_intf_net [get_bd_intf_pins rgba2nv12/m_axi] [get_bd_intf_pins vcu_hpc1_ic/S01_AXI]
+    #connect_bd_intf_net [get_bd_intf_pins vcu_rs_mcu_p/M_AXI] [get_bd_intf_pins vcu_hpc1_ic/S02_AXI]
+    #connect_bd_intf_net [get_bd_intf_pins vcu_hpc1_ic/M00_AXI] [get_bd_intf_pins cpu/S_AXI_HPC1_FPD]
+    # 2026-12-19: compositor -> register slice vcu_rs_plc_p (next to the PS8: kv260_vcu.xdc pb_ps_side takes
+    # *_i/vcu_rs_*_p) -> HPC1 alone; rgba2nv12 + the MCU (vcu_rs_mcu_p) -> 2:1 SmartConnect vcu_lpd_ic -> S_AXI_LPD
+    foreach c {rgba2nv12/aclk plc/aclk} { connect_bd_net $v_axi [get_bd_pins $c] }
+    connect_bd_net [get_bd_pins vcu_rst/peripheral_aresetn] [get_bd_pins rgba2nv12/aresetn]
+    connect_bd_net [get_bd_pins vcu_rst/peripheral_aresetn] [get_bd_pins plc/aresetn]
+    create_bd_cell -type ip -vlnv xilinx.com:ip:axi_register_slice:2.1 vcu_rs_plc_p
+    set_property -dict [list CONFIG.REG_AW {1} CONFIG.REG_AR {1} CONFIG.REG_W {1} CONFIG.REG_R {1} CONFIG.REG_B {1}] \
+        [get_bd_cells vcu_rs_plc_p]
+    connect_bd_net $v_axi [get_bd_pins vcu_rs_plc_p/aclk]
+    connect_bd_net [get_bd_pins vcu_rst/interconnect_aresetn] [get_bd_pins vcu_rs_plc_p/aresetn]
+    connect_bd_intf_net [get_bd_intf_pins plc/m_axi] [get_bd_intf_pins vcu_rs_plc_p/S_AXI]
+    connect_bd_intf_net [get_bd_intf_pins vcu_rs_plc_p/M_AXI] [get_bd_intf_pins cpu/S_AXI_HPC1_FPD]
+    create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:1.0 vcu_lpd_ic
+    set_property -dict [list CONFIG.NUM_SI {2} CONFIG.NUM_MI {1} CONFIG.NUM_CLKS {1}] [get_bd_cells vcu_lpd_ic]
+    connect_bd_net $v_axi [get_bd_pins vcu_lpd_ic/aclk]
+    connect_bd_net [get_bd_pins vcu_rst/interconnect_aresetn] [get_bd_pins vcu_lpd_ic/aresetn]
+    connect_bd_intf_net [get_bd_intf_pins rgba2nv12/m_axi] [get_bd_intf_pins vcu_lpd_ic/S00_AXI]
+    connect_bd_intf_net [get_bd_intf_pins vcu_rs_mcu_p/M_AXI] [get_bd_intf_pins vcu_lpd_ic/S01_AXI]
+    connect_bd_intf_net [get_bd_intf_pins vcu_lpd_ic/M00_AXI] [get_bd_intf_pins cpu/S_AXI_LPD]
+    connect_bd_net $v_axi [get_bd_pins cpu/saxi_lpd_aclk]
+    connect_bd_intf_net [get_bd_intf_pins vcu_lite_ic/M01_AXI] [get_bd_intf_pins rgba2nv12/s_axi]
+    connect_bd_intf_net [get_bd_intf_pins vcu_lite_ic/M02_AXI] [get_bd_intf_pins plc/s_axi]
+
+    # compositor pixel side: PS video reference clock in, DisplayPort live video out (the DPSUB only transmits)
+    connect_bd_net [get_bd_pins cpu/dp_video_ref_clk] [get_bd_pins plc/pclk]
+    connect_bd_net [get_bd_pins cpu/dp_video_ref_clk] [get_bd_pins cpu/dp_video_in_clk]
+    connect_bd_net [get_bd_pins plc/vid_pixel] [get_bd_pins cpu/dp_live_video_in_pixel1]
+    connect_bd_net [get_bd_pins plc/vid_hsync] [get_bd_pins cpu/dp_live_video_in_hsync]
+    connect_bd_net [get_bd_pins plc/vid_vsync] [get_bd_pins cpu/dp_live_video_in_vsync]
+    connect_bd_net [get_bd_pins plc/vid_de]    [get_bd_pins cpu/dp_live_video_in_de]
+
+    foreach {src eng} {v_gamma_lut_0/interrupt plc/irq  v_gamma_lut_rpi/interrupt rgba2nv12/irq} {
+        set sink [plc_take_irq $src]
+        connect_bd_net [get_bd_pins $eng] $sink
+        set ci [get_bd_cells -of_objects $sink]
+        set bit [string range [get_property NAME $sink] 2 end]
+        set spi [expr {([string index [get_property NAME $ci] end] eq "0" ? 89 : 104) + $bit}]
+        puts stdout "PLC IRQ: $eng -> pl_ps_irq[string index [get_property NAME $ci] end]\[$bit\] (GIC SPI $spi), was $src"
+    }
+    #puts stdout "PLC: compositor $::KV260_PLC planes 0x80110000, rgba2nv12 0x80100000, both on [string trimleft $v_axi /], HPC1 128-bit"
+    puts stdout "PLC: compositor $::KV260_PLC planes 0x80110000 -> HPC1, rgba2nv12 0x80100000 + VCU MCU -> S_AXI_LPD, all on [string trimleft $v_axi /], 128-bit"
     regenerate_bd_layout
     save_bd_design
 }
@@ -2334,6 +2483,14 @@ if {$::KV260_VCU} {
     # VCU_SLCR +0x40000, logicore settings +0x41000; its masters see the whole PS address map (assign_bd_address)
     assign_bd_address -offset 0x80000000 -range 1M -target_address_space [get_bd_addr_spaces cpu/Data] \
         [get_bd_addr_segs vcu/S_AXI_LITE/Reg] -force
+}
+if {$::KV260_PLC} {
+    # same addresses as zcu104_vcu; their masters (compositor HPC1, rgba2nv12 S_AXI_LPD) see the PS address map
+    # (assign_bd_address)
+    assign_bd_address -offset 0x80100000 -range 64K -target_address_space [get_bd_addr_spaces cpu/Data] \
+        [get_bd_addr_segs rgba2nv12/s_axi/reg0] -force
+    assign_bd_address -offset 0x80110000 -range 64K -target_address_space [get_bd_addr_spaces cpu/Data] \
+        [get_bd_addr_segs plc/s_axi/reg0] -force
 }
 
 assign_bd_address
