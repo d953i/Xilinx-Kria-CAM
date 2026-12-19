@@ -24,14 +24,16 @@ out  = clamp(BLACK + floor(((p - BLACK) * g + 2048) / 4096), 0, 1023)       g: u
 The black level stays where it is: below it the difference is negative and is scaled too, so the noise around black stays
 symmetric for `d9isp_awb`, which subtracts the same level. Set BLACK to the AWB's black level (AR1335 42, IMX519 64).
 The grid must cover the frame: nodes up to i = ceil(H / 2^LY) and j = ceil(W / 2^LX), at most 31. For 4208 x 3120
-(AR1335) 2^LX = 256, 2^LY = 128 gives 18 x 26 nodes; for 4656 x 3496 (IMX519) 256 x 128 gives 20 x 29.
+(AR1335) 2^LX = 256, 2^LY = 128 gives 18 x 26 nodes; for 4656 x 3496 (IMX519) 256 x 128 gives 20 x 29. If CELL is too
+small for the frame, rows and columns past node 31 take the gains of node 31: the last cell is stretched instead of
+wrapping to node 0 (before review R6 a seam). STATUS GRID is set then.
 
 ## Registers
 
 | Offset | Name | Bits | |
 |---|---|---|---|
 | 0x00 | CELL | [3:0] LX, [11:8] LY | cell 2^LX x 2^LY pixels; LX 4 + log2(PPC) .. 10, LY 3 .. 10 (written values are clamped). Reset 8 / 8 |
-| 0x04 | STATUS | [0] FRAME | a frame has started; write 1 to clear |
+| 0x04 | STATUS | [0] FRAME, [1] GRID | FRAME: a frame has started. GRID: a pixel lay past node 31 (CELL too small for the frame, not counted in bypass). Write 1 to clear; an event in the clock of the write stays set |
 | 0x08 | BLACK | [9:0] | black level (reset: parameter BLACK_DEFAULT, 0) |
 | 0x0C | SIZE | [15:0] width, [31:16] rows | of the current frame so far: after a frame its size |
 | 0x10 | FRAMES | [31:0] | frames started |
@@ -82,7 +84,9 @@ Simulation (`sim/isp/test_lsc.py`, Verilator, PPC 1 / 2 / 4, 5 tests each): ever
 of the arithmetic above: register defaults and limits, a radial correction on three cell sizes and black levels, random
 and extreme gains (0 .. 0xFFFF, clamping at 0 and full scale), back-to-back lines at the smallest cell without gaps or
 back-pressure (17 clocks per line start), bypass and settings changes between frames, odd frame sizes. 2026-12-15:
-5 of 5 at each PPC.
+5 of 5 at each PPC. `grid_too_small` (R6, 2026-12-18): 34 cells across and 33 cells down with all 32 x 32 nodes
+random give the node-31 gains past the grid and set GRID. A frame the grid just covers leaves GRID clear, and so does
+a bypassed frame. With the old index logic 374 pixels differ (wrap to node 0). 6 of 6 at each PPC.
 
 Block design check (`TRIPLE-CAM`): isp_lsc_0 at 2 ppc / 400 MHz between isp_dpc_0 and isp_awb_0, isp_lsc_rpi at 200 MHz
 between isp_dpc_rpi and isp_awb_rpi, 0xB0090000 / 0xB0190000 (32 KB each).

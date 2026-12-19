@@ -318,6 +318,29 @@ async def modes(dut):
 
 
 @cocotb.test()
+async def counters_past_24_bits(dut):
+    """review R9: the frame counters do not wrap at 2^24 (5120 x 3277 pixels): the accumulators start the frame just
+    below 2^24 (set between frames, white box), HOT_CNT / COLD_CNT read the sum."""
+    b = Bench(dut)
+    await b.start()
+    await b.configure(Cfg())
+    raw = picture(12, PPC * 24, "random")                      # many "defects" of both kinds
+    _, hot, cold = model(raw, b.cfg)
+    assert hot > 4 and cold > 4, (hot, cold)
+    base = (1 << 24) - 3
+    await ClockCycles(dut.aclk, 4)
+    dut.acc_hot.value = base
+    dut.acc_cold.value = base
+    await b.send_frame(raw)
+    await b.check(raw, "past 2^24", counters=False)
+    await ClockCycles(dut.aclk, 8)
+    c = (await axil_read(dut, HOT_CNT), await axil_read(dut, COLD_CNT))
+    assert c == (base + hot, base + cold), f"counters {[hex(v) for v in c]}, want {hex(base + hot)}, {hex(base + cold)}"
+    await b.send_frame(raw)                                     # and from 0 again with the next frame
+    await b.check(raw, "next frame")
+
+
+@cocotb.test()
 async def thresholds(dut):
     """Threshold corners: 0, full scale, and distances of exactly the threshold and one more."""
     b = Bench(dut)

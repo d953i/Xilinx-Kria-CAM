@@ -118,7 +118,7 @@ reg  [7:0]     c_sc [0:15];                    // SCALE,  0x30..0x3C
 reg  [19:0]    c_flush;
 reg            c_bypass;
 reg            st_frame, st_late;
-reg  [23:0]    cnt_chg;                        // of the last complete frame
+reg  [31:0]    cnt_chg;                        // of the last complete frame (32 bits: no wrap, review R9)
 reg  [31:0]    frame_cnt;
 reg  [15:0]    size_w, size_h;
 reg            act_bypass;
@@ -165,7 +165,7 @@ always @(*) begin
            rd_data = {c_wt[rd_q + 4'd3], c_wt[rd_q + 4'd2], c_wt[rd_q + 4'd1], c_wt[rd_q]};
     6'd12, 6'd13, 6'd14, 6'd15:
            rd_data = {c_sc[rd_q + 4'd3], c_sc[rd_q + 4'd2], c_sc[rd_q + 4'd1], c_sc[rd_q]};
-    6'd16: rd_data = {8'd0, cnt_chg};
+    6'd16: rd_data = cnt_chg;
     6'd18: rd_data = frame_cnt;
     6'd19: rd_data = {size_h, size_w};
     6'd30: rd_data = {23'd0, act_bypass, 7'd0, c_bypass};
@@ -336,7 +336,7 @@ endgenerate
 // ------------------------------------------------------------------ counters
 // changed pixels of the beat, then of the frame; copied with the frame's last beat
 reg  [2:0]  n_chg;                             // with stage 13
-reg  [23:0] acc_chg;
+reg  [31:0] acc_chg;
 reg  [15:0] cx, cy;
 reg  [2:0]  pch;
 integer m;
@@ -344,17 +344,17 @@ always @(*) begin
     pch = 3'd0;
     for (m = 0; m < PPC; m = m + 1) pch = pch + {2'd0, chg[m]};
 end
-wire [23:0] sum_chg = acc_chg + {21'd0, n_chg};
+wire [31:0] sum_chg = acc_chg + {29'd0, n_chg};
 localparam [15:0] PPC16 = PPC;
 always @(posedge aclk) begin
     n_chg <= pch;
     if (rst) begin
-        acc_chg <= 24'd0; cnt_chg <= 24'd0;
+        acc_chg <= 32'd0; cnt_chg <= 32'd0;
         cx <= 16'd0; cy <= 16'd0; size_w <= 16'd0; size_h <= 16'd0; frame_cnt <= 32'd0; snap <= 1'b0;
     end else begin
         snap <= go_p[ST] && eof_p[ST];
         if (go_p[ST]) begin
-            acc_chg <= eof_p[ST] ? 24'd0 : sum_chg;
+            acc_chg <= eof_p[ST] ? 32'd0 : sum_chg;
             cx      <= eol_p[ST] ? 16'd0 : cx + PPC16;
             if (eol_p[ST]) cy <= eof_p[ST] ? 16'd0 : cy + 16'd1;
             if (eof_p[ST]) begin

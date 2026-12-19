@@ -55,7 +55,7 @@ range; following the AE's gain is a possible later step.
 | 0x10 | FLUSH | [19:0] clocks | 32768 | idle time that ends a frame; 0: only the next frame. Above d9isp_dpc's FLUSH, see Frame end |
 | 0x20..0x2C | WEIGHT | 4 entries per word, entry 4j + k in byte k of word j | 228 219 194 159 120 84 54 32 18 9 4 2 1 0 0 0 | 228 x exp(-(idx / 5)²) |
 | 0x30..0x3C | SCALE | as WEIGHT, one entry per 1/16 of the code range | 16 each | 16: the index is the distance / 4 |
-| 0x40 | CHANGED | [23:0] | 0 | pixels of the last complete frame that the filter changes (counted in BYPASS too) |
+| 0x40 | CHANGED | [31:0] | 0 | pixels of the last complete frame that the filter changes (counted in BYPASS too; 32 bits, no wrap on any frame size, 24 bits before review R9) |
 | 0x48 | FRAME_CNT | [31:0] | 0 | complete frames since reset |
 | 0x4C | SIZE | [15:0] width, [31:16] height | 0 | of the last complete frame |
 | 0x78 | BYPASS | [0] BYPASS, [8] ACTIVE (RO) | 0x101 | 1: pixels leave unmodified (same latency); CHANGED keeps counting |

@@ -72,8 +72,8 @@ settings CTRL, HOT_THR, COLD_THR and BYPASS take effect together at the next fra
 | 0x08 | HOT_THR | [9:0] ABS, [23:16] REL | 0x00200020 | 32 codes + 1/8 of the limit |
 | 0x0C | COLD_THR | [9:0] ABS, [23:16] REL | 0x00200020 | |
 | 0x10 | FLUSH | [19:0] clocks | 16384 | idle time that ends a frame; 0: only the next frame |
-| 0x40 | HOT_CNT | [23:0] | 0 | hot pixels of the last complete frame |
-| 0x44 | COLD_CNT | [23:0] | 0 | cold pixels of the last complete frame |
+| 0x40 | HOT_CNT | [31:0] | 0 | hot pixels of the last complete frame (32 bits, no wrap on any frame size; 24 bits before review R9) |
+| 0x44 | COLD_CNT | [31:0] | 0 | cold pixels of the last complete frame (32 bits) |
 | 0x48 | FRAME_CNT | [31:0] | 0 | complete frames since reset |
 | 0x4C | SIZE | [15:0] width, [31:16] height | 0 | of the last complete frame |
 | 0x78 | BYPASS | [0] BYPASS, [8] ACTIVE (RO) | 0x101 | 1: pixels leave unmodified (same latency); detection and counters keep running |

@@ -114,7 +114,7 @@ reg  [BPC-1:0] c_habs, c_cabs;
 reg  [7:0]     c_hrel, c_crel;
 reg  [19:0]    c_flush;
 reg            st_frame, st_late;
-reg  [23:0]    cnt_hot, cnt_cold;              // of the last complete frame
+reg  [31:0]    cnt_hot, cnt_cold;              // of the last complete frame (32 bits: no wrap, review R9)
 reg  [31:0]    frame_cnt;
 reg  [15:0]    size_w, size_h;
 reg            act_bypass;
@@ -155,8 +155,8 @@ always @(*) begin
     6'd2:  rd_data = {8'd0, c_hrel, {(16-BPC){1'b0}}, c_habs};
     6'd3:  rd_data = {8'd0, c_crel, {(16-BPC){1'b0}}, c_cabs};
     6'd4:  rd_data = {12'd0, c_flush};
-    6'd16: rd_data = {8'd0, cnt_hot};
-    6'd17: rd_data = {8'd0, cnt_cold};
+    6'd16: rd_data = cnt_hot;
+    6'd17: rd_data = cnt_cold;
     6'd18: rd_data = frame_cnt;
     6'd19: rd_data = {size_h, size_w};
     6'd30: rd_data = {23'd0, act_bypass, 7'd0, c_bypass};
@@ -364,7 +364,7 @@ endgenerate
 // ------------------------------------------------------------------ counters
 // defects of the beat, then of the frame; copied with the frame's last beat
 reg  [2:0]  n_hot, n_cold;                     // with stage 13
-reg  [23:0] acc_hot, acc_cold;
+reg  [31:0] acc_hot, acc_cold;
 reg  [15:0] cx, cy;
 reg  [2:0]  ph, pc;
 integer m;
@@ -375,20 +375,20 @@ always @(*) begin
         pc = pc + {2'd0, def_c[m]};
     end
 end
-wire [23:0] sum_hot  = acc_hot  + {21'd0, n_hot};
-wire [23:0] sum_cold = acc_cold + {21'd0, n_cold};
+wire [31:0] sum_hot  = acc_hot  + {29'd0, n_hot};
+wire [31:0] sum_cold = acc_cold + {29'd0, n_cold};
 localparam [15:0] PPC16 = PPC;
 always @(posedge aclk) begin
     n_hot  <= ph;
     n_cold <= pc;
     if (rst) begin
-        acc_hot <= 24'd0; acc_cold <= 24'd0; cnt_hot <= 24'd0; cnt_cold <= 24'd0;
+        acc_hot <= 32'd0; acc_cold <= 32'd0; cnt_hot <= 32'd0; cnt_cold <= 32'd0;
         cx <= 16'd0; cy <= 16'd0; size_w <= 16'd0; size_h <= 16'd0; frame_cnt <= 32'd0; snap <= 1'b0;
     end else begin
         snap <= go_p[ST] && eof_p[ST];
         if (go_p[ST]) begin
-            acc_hot  <= eof_p[ST] ? 24'd0 : sum_hot;
-            acc_cold <= eof_p[ST] ? 24'd0 : sum_cold;
+            acc_hot  <= eof_p[ST] ? 32'd0 : sum_hot;
+            acc_cold <= eof_p[ST] ? 32'd0 : sum_cold;
             cx       <= eol_p[ST] ? 16'd0 : cx + PPC16;
             if (eol_p[ST]) cy <= eof_p[ST] ? 16'd0 : cy + 16'd1;
             if (eof_p[ST]) begin

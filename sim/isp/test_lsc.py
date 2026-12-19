@@ -41,15 +41,15 @@ def model(raw, grids, lx, ly, black, bypass=0):
     h, w = raw.shape
     y, x = np.mgrid[0:h, 0:w]
     pos = (y & 1) * 2 + (x & 1)
-    i, j = (y >> ly) & 31, (x >> lx) & 31
+    i, j = np.minimum(y >> ly, 31), np.minimum(x >> lx, 31)     # past node 31: node 31 (review R6)
     fy = (y << (10 - ly)) & 1023
     fx = (x << (10 - lx)) & 1023
     g = grids.astype(np.int64)
 
     def vcol(jj):
-        g0, g1 = g[pos, i, jj], g[pos, (i + 1) & 31, jj]
+        g0, g1 = g[pos, i, jj], g[pos, np.minimum(i + 1, 31), jj]
         return (g0 + (((g1 - g0) * fy + 512) >> 10)) & 0xFFFF
-    v0, v1 = vcol(j), vcol((j + 1) & 31)
+    v0, v1 = vcol(j), vcol(np.minimum(j + 1, 31))
     gain = (v0 + (((v1 - v0) * fx + 512) >> 10)) & 0xFFFF
     out = black + (((raw.astype(np.int64) - black) * gain + 2048) >> 12)
     return np.clip(out, 0, PMAX)
@@ -302,6 +302,29 @@ async def full_rate(dut):
     await b.check(raw1, "full rate 1")
     await b.check(raw2, "full rate 2")
     assert (t - beats) / (2 * h) < 24
+
+
+@cocotb.test()
+async def grid_too_small(dut):
+    """review R6: CELL too small for the frame (more than 32 node columns / rows): past node 31 the gains of node 31
+    (no wrap to node 0), STATUS GRID set (write 1 to clear); a frame the grid covers leaves it clear."""
+    b = Bench(dut)
+    await b.start()
+    for n, (lx, ly, h, w) in enumerate([(LX_MIN, LY_MIN, 6, 34 << LX_MIN),               # 34 cells across
+                                        (LX_MIN, LY_MIN, (33 << LY_MIN) + 5, 2 << LX_MIN)]):  # 33+ cells down
+        await b.configure(lx, ly, 16)
+        await b.load(shading_grids(h, w, lx, ly, "random"))      # all 32 x 32 nodes random: a wrap shows
+        await run_frame(b, h, w, f"grid {n}")
+        st = await axil_read(dut, STATUS)
+        assert st == 3, f"grid {n}: STATUS {st:#x}, GRID not set"
+        await axil_write(dut, STATUS, 2)
+        assert await axil_read(dut, STATUS) == 1, "GRID not cleared"
+    for h, w in ((31 << LY_MIN, 2 << LX_MIN), (6, 31 << LX_MIN)):   # exactly covered: nodes 0 .. 31
+        await run_frame(b, h, w, f"covered {h}x{w}")
+        assert await axil_read(dut, STATUS) == 1, f"GRID set by a {w}x{h} frame the grid covers"
+    await b.configure(LX_MIN, LY_MIN, 16, bypass=1)
+    await run_frame(b, 6, 34 << LX_MIN, "bypassed")
+    assert await axil_read(dut, STATUS) == 1, "GRID set while bypassed"
 
 
 @cocotb.test()

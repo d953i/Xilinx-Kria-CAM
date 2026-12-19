@@ -17,7 +17,9 @@
 //   horizontal  g    = V[j]    + round((V[j+1]   - V[j])     * fx / 1024)      fx likewise from x and LX
 //   pixel       out  = clamp(BLACK + round((p - BLACK) * g / 4096), 0, max)   g: unsigned 4.12, 1.0 = 4096
 // The black level is kept where it is (its noise stays symmetric for d9isp_awb, which subtracts it); set BLACK to
-// the AWB's black level. The grids must cover the frame: nodes up to i = ceil(H / 2^LY), j = ceil(W / 2^LX).
+// the AWB's black level. The grids must cover the frame: nodes up to i = ceil(H / 2^LY), j = ceil(W / 2^LX). Rows
+// and columns past node 31 (CELL too small for the frame) take the gains of node 31 (the last cell stretched, no wrap
+// to node 0) and set STATUS bit 1 (GRID, write 1 to clear) (review R6).
 // The Bayer phase does not matter: a grid belongs to a pixel position, the calibration fills it by position.
 //
 // Gains: write-only table at byte offset 0x4000 + P * 0x1000 + (i * 32 + j) * 4, bits 15:0 (block RAM, 1.0 after
@@ -127,6 +129,8 @@ reg  [3:0]     act_lx, act_ly;
 reg  [BPC-1:0] act_black;
 reg            act_bypass;
 reg            st_frame;
+reg            st_grid;                         // a pixel outside the grid (sticky, write 1 to clear)
+reg            grid_out;                        // pulse: a row or cell past node 31
 reg  [15:0]    size_w, size_h;
 reg  [31:0]    frame_cnt;
 wire           frame_start;                    // an SOF beat taken into the pipeline
@@ -147,17 +151,22 @@ always @(posedge aclk) begin
         c_black  <= BLACK_D;
         c_bypass <= (BYPASS_DEFAULT != 0);
         st_frame <= 1'b0;
+        st_grid  <= 1'b0;
     end else begin
         if (wr_en && !wr_idx[12]) begin
             case (wr_idx[5:0])
             6'd0:  begin c_lx <= clamp_l(wr_data[3:0], LX_MIN); c_ly <= clamp_l(wr_data[11:8], LY_MIN); end
-            6'd1:  if (wr_data[0]) st_frame <= 1'b0;               // write 1 to clear
+            6'd1:  begin                                            // write 1 to clear
+                if (wr_data[0]) st_frame <= 1'b0;
+                if (wr_data[1]) st_grid  <= 1'b0;
+            end
             6'd2:  c_black <= wr_data[BPC-1:0];
             6'd30: c_bypass <= wr_data[0];
             default: ;
             endcase
         end
-        if (frame_start) st_frame <= 1'b1;
+        if (frame_start) st_frame <= 1'b1;                          // (an event wins over its clear)
+        if (grid_out)    st_grid  <= 1'b1;
     end
 end
 
@@ -166,7 +175,7 @@ always @(*) begin
     if (!rd_idx[12]) begin
         case (rd_idx[5:0])
         6'd0:  rd_data = {20'd0, c_ly, 4'd0, c_lx};
-        6'd1:  rd_data = {31'd0, st_frame};
+        6'd1:  rd_data = {30'd0, st_grid, st_frame};
         6'd2:  rd_data[BPC-1:0] = c_black;
         6'd3:  rd_data = {size_h, size_w};
         6'd4:  rd_data = frame_cnt;
@@ -247,7 +256,7 @@ always @(posedge aclk) begin
         fa_col <= f_col;
         f_addr <= {fi, f_col};
     end else if (fa_v) begin
-        f_addr <= {fi + 5'd1, fa_col};
+        f_addr <= {(fi == 5'd31) ? 5'd31 : fi + 5'd1, fa_col};         // past the last node row: node 31
     end
     // tags
     tv <= rst ? 9'd0 : {tv[7:0], f_req};
@@ -288,11 +297,15 @@ assign take = h_valid && room && rdy && (!h_sof || prep_sof);
 assign frame_start = take && h_sof;
 
 wire [3:0]  ly_n = h_sof ? c_ly : act_ly;       // settings of the row being prepared
+wire        byp_n = h_sof ? c_bypass : act_bypass;
+wire [15:0] fi_n = by >> ly_n;                  // node row; past 31: saturated, GRID
+wire [5:0]  ncol = {1'b0, ccol} + 6'd3;          // node column fetched at a new cell; past 31: saturated
 wire [15:0] nx   = bx + PPC;
 wire [15:0] mx   = (16'd1 << act_lx) - 16'd1;
 
 always @(posedge aclk) begin
-    f_req <= 1'b0;
+    f_req    <= 1'b0;
+    grid_out <= 1'b0;
     if (rst) begin
         rdy <= 1'b0; prep_sof <= 1'b0; prepping <= 1'b0; pstep <= 3'd0;
         xpos <= 16'd0; ypos <= 16'd0; x_bnd <= 1'b0; ccol <= 5'd0;
@@ -308,7 +321,8 @@ always @(posedge aclk) begin
             if (h_sof) begin
                 act_lx <= c_lx; act_ly <= c_ly; act_black <= c_black; act_bypass <= c_bypass;
             end
-            fi   <= by >> ly_n;
+            fi   <= (fi_n > 16'd31) ? 5'd31 : fi_n[4:0];
+            grid_out <= (fi_n >= 16'd31) && !byp_n;     // the row needs node row 32 or later
             fy   <= (by << (FF - ly_n)) & ((1 << FF) - 1);
             rpar <= by[0];
             ccol <= 5'd0;
@@ -349,9 +363,10 @@ always @(posedge aclk) begin
             end
             if (bnd) begin                               // new cell: shift, fetch the column after the next
                 le <= re; lo <= ro; re <= ne; ro <= no;
-                ccol   <= ccol + 5'd1;
+                ccol   <= (ccol == 5'd31) ? 5'd31 : ccol + 5'd1;
+                grid_out <= (ccol >= 5'd30) && !act_bypass;  // cell 31 or later: needs node column 32
                 f_req  <= 1'b1;
-                f_col  <= ccol + 5'd3;
+                f_col  <= (ncol > 6'd31) ? 5'd31 : ncol[4:0];
                 f_dst  <= 2'd2;
                 f_last <= 1'b0;
             end

@@ -318,6 +318,27 @@ async def smoothing(dut):
 
 
 @cocotb.test()
+async def counter_past_24_bits(dut):
+    """review R9: CHANGED does not wrap at 2^24 (5120 x 3277 pixels): the accumulator starts the frame just below 2^24
+    (set between frames, white box), CHANGED reads the sum."""
+    b = Bench(dut)
+    await b.start()
+    raw = picture(12, PPC * 24, "noise")
+    _, changed = model(raw, b.cfg)
+    assert changed > 4
+    base = (1 << 24) - 3
+    await ClockCycles(dut.aclk, 4)
+    dut.acc_chg.value = base
+    await b.send_frame(raw)
+    await b.check(raw, "past 2^24", counters=False)
+    await ClockCycles(dut.aclk, 8)
+    c = await axil_read(dut, CHANGED)
+    assert c == base + changed, f"CHANGED {c:#x}, want {base + changed:#x}"
+    await b.send_frame(raw)                                     # and from 0 again with the next frame
+    await b.check(raw, "next frame")
+
+
+@cocotb.test()
 async def tables(dut):
     """Table corners on every kind of picture: full weights, SCALE 0 (all index 0) and 255, steps, bypass."""
     b = Bench(dut)
