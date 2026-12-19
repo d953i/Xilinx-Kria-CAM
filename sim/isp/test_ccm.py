@@ -325,6 +325,33 @@ async def test_bypass_default(dut):
 
 
 @cocotb.test()
+async def test_status_w1c_race(dut):
+    """R11 (review 2026-12-17): STATUS write-1-to-clear in back-to-back bus cycles while frames start. A frame start
+    in the clock of the clear must still set STATUS[0] (the clear used to win): checked in every such clock."""
+    from status_race import hammer, start_watch, v
+    b = await start(dut, gap=0.05, stall=0.05, blank=6)
+    blk = dut.u_ccm
+    stop = [False]
+    hits = start_watch(dut.aclk, stop,
+                       lambda: v(blk.wr_en) and v(blk.wr_idx) == 1 and v(blk.wr_data) & 1 and v(blk.fire) and
+                       v(blk.in_sof),
+                       lambda: v(blk.st_frame), "frame start in the clock of the STATUS clear lost")
+    rng = random.Random(15)
+    nrng = np.random.default_rng(15)
+    quiet = [False]
+    ham = cocotb.start_soon(hammer(lambda: axil_write(dut, STATUS, 1), quiet, dut.aclk, rng))
+    frames = [rand_img(nrng) for _ in range(48)]
+    await run(b, frames)
+    quiet[0] = True
+    await ham
+    stop[0] = True
+    n = await hits
+    dut._log.info(f"{n} frame starts in the clock of a STATUS clear")
+    assert n > 0, "no frame start met a STATUS clear: R11 not exercised"
+    assert await axil_read(dut, FRAMES) == 48
+
+
+@cocotb.test()
 async def test_identity(dut):
     """BYPASS off, identity matrix: pixels unchanged, padding bits zeroed."""
     b = await start(dut, rand_pad=True)

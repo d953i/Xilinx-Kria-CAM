@@ -313,6 +313,42 @@ async def regs(dut):
 
 
 @cocotb.test()
+async def isr_write_at_frame_end(dut):
+    """R11 (review 2026-12-17): ISR writes (toggling no bit) in back-to-back bus cycles while frames end. A frame end
+    in the clock of such a write must still set ISR[0] (the write used to win): checked in every such clock and
+    after every frame."""
+    from status_race import hammer, start_watch, v
+    b = Bench(dut, gap=0.1, stall=0.1)
+    await b.start()
+    w, h = 32, 4
+    await b.configure(w, h, 0)
+    await axil_write(dut, GIE, 1)
+    await axil_write(dut, IER, 1)
+    stop = [False]
+    hits = start_watch(dut.ap_clk, stop,
+                       lambda: v(dut.wr_en) and v(dut.wr_idx) == 3 and v(dut.frame_end) and v(dut.ier) & 1
+                       and not v(dut.isr) & 1,
+                       lambda: v(dut.isr) & 1, "frame end in the clock of an ISR write lost")
+    rng = random.Random(5)
+    for f in range(32):
+        quiet = [False]
+        ham = cocotb.start_soon(hammer(lambda: axil_write(dut, ISR, 0), quiet, dut.ap_clk, rng))
+        raw = rand_img(h, w)
+        await b.send_frame(raw)
+        await b.wait_beats(h * w // PPC)
+        await ClockCycles(dut.ap_clk, 10)
+        quiet[0] = True
+        await ham
+        compare(b.take_frame(h, w), model(raw, 0), f"frame {f}")
+        assert await axil_read(dut, ISR) == 1, f"frame {f}: ISR[0] not set"
+        await axil_write(dut, ISR, 1)
+    stop[0] = True
+    n = await hits
+    dut._log.info(f"{n} frame ends in the clock of an ISR write")
+    assert n > 0, "no frame end met an ISR write: R11 not exercised"
+
+
+@cocotb.test()
 async def bayer_phases(dut):
     """All four CFA phases, random and structured images, gaps and back-pressure."""
     b = Bench(dut)

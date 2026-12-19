@@ -181,7 +181,8 @@ always @(posedge aclk) begin
         end
         if (wr_en) begin
             if (wr_idx == 6'd0) c_en <= wr_data[0];
-            if (wr_idx == 6'd1 && wr_data[0]) st_frame <= 1'b0;          // write 1 to clear
+            // write 1 to clear; a frame start of this clock still sets it (R11, review 2026-12-17)
+            if (wr_idx == 6'd1 && wr_data[0] && !(fire && in_sof)) st_frame <= 1'b0;
             if (wr_idx == 6'd2 && wr_data[0]) begin                       // COMMIT (wins over the SOF above)
                 for (i = 0; i < 9; i = i + 1) pd_m[i] <= sh_m[i];
                 for (i = 0; i < 3; i = i + 1) pd_o[i] <= sh_o[i];

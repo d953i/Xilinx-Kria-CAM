@@ -152,7 +152,8 @@ always @(posedge ap_clk) begin
             4'd0:  begin if (wr_data[0]) ap_start <= 1'b1; auto_restart <= wr_data[7]; end
             4'd1:  gie      <= wr_data[0];
             4'd2:  ier      <= wr_data[1:0];
-            4'd3:  isr      <= isr ^ wr_data[1:0];
+            // toggle on write; a frame end of this clock still sets its bit (R11, review 2026-12-17)
+            4'd3:  isr      <= (isr ^ wr_data[1:0]) | {1'b0, frame_end && ier[0]};
             4'd4:  c_width  <= wr_data[15:0];
             4'd6:  c_height <= wr_data[15:0];
             4'd10: c_bayer  <= wr_data[1:0];

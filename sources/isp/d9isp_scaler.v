@@ -204,7 +204,8 @@ always @(posedge clk) begin
             14'd0:  begin if (wr_data[0]) h_start <= 1'b1; h_auto <= wr_data[7]; end
             14'd1:  h_gie    <= wr_data[0];
             14'd2:  h_ier    <= wr_data[1:0];
-            14'd3:  h_isr    <= h_isr ^ wr_data[1:0];
+            // toggle on write; a frame end of this clock still sets its bit (R11, review 2026-12-17)
+            14'd3:  h_isr    <= (h_isr ^ wr_data[1:0]) | {1'b0, frame_end && h_ier[0]};
             14'd4:  h_height <= wr_data[15:0];
             14'd6:  h_win    <= wr_data[15:0];
             14'd8:  h_wout   <= wr_data[15:0];
@@ -223,7 +224,7 @@ always @(posedge clk) begin
             14'd0:  begin if (wr_data[0]) v_start <= 1'b1; v_auto <= wr_data[7]; end
             14'd1:  v_gie   <= wr_data[0];
             14'd2:  v_ier   <= wr_data[1:0];
-            14'd3:  v_isr   <= v_isr ^ wr_data[1:0];
+            14'd3:  v_isr   <= (v_isr ^ wr_data[1:0]) | {1'b0, frame_end && v_ier[0]};
             14'd4:  v_hin   <= wr_data[15:0];
             14'd6:  v_width <= wr_data[15:0];
             14'd8:  v_hout  <= wr_data[15:0];

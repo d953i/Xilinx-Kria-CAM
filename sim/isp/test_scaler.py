@@ -344,6 +344,48 @@ async def regs(dut):
 
 
 @cocotb.test()
+async def isr_write_at_frame_end(dut):
+    """R11 (review 2026-12-17): writes to the H and V ISR (toggling no bit) in back-to-back bus cycles while frames
+    end. A frame end in the clock of such a write must still set ISR[0] (the write used to win): checked in every
+    such clock and after every frame, for both register blocks."""
+    from status_race import hammer, start_watch, v
+    b = Bench(dut, gap=0.1, stall=0.1)
+    await b.start()
+    lz = lanczos_table()
+    await configure(dut, 32, 8, 24, 6, lz, lz)
+    for base in (H_BASE, V_BASE):
+        await axil_write(dut, base + GIE, 1)
+        await axil_write(dut, base + IER, 1)
+    stop = [False]
+    hits = [start_watch(dut.aclk_axis, stop,
+                        lambda blk=blk, ier=ier, isr=isr: v(dut.wr_en) and v(dut.wr_blk) == blk and
+                        v(dut.wr_off) == 3 and v(dut.frame_end) and v(ier) & 1 and not v(isr) & 1,
+                        lambda isr=isr: v(isr) & 1, f"{name}: frame end in the clock of an ISR write lost")
+            for name, blk, ier, isr in (("H", 0, dut.h_ier, dut.h_isr), ("V", 2, dut.v_ier, dut.v_isr))]
+    rng = random.Random(7)
+    nrng = np.random.default_rng(7)
+    turn = [0]
+
+    async def write_isr():
+        turn[0] ^= 1
+        await axil_write(dut, (H_BASE, V_BASE)[turn[0]] + ISR, 0)
+    for f in range(32):
+        quiet = [False]
+        ham = cocotb.start_soon(hammer(write_isr, quiet, dut.aclk_axis, rng))
+        await run_frame(b, rand_img(8, 32, nrng), 24, 6, lz, lz, tag=f"frame {f}")
+        await ClockCycles(dut.aclk_axis, 10)
+        quiet[0] = True
+        await ham
+        for name, base in (("H", H_BASE), ("V", V_BASE)):
+            assert await axil_read(dut, base + ISR) == 1, f"frame {f}: {name} ISR[0] not set"
+            await axil_write(dut, base + ISR, 1)
+    stop[0] = True
+    n = [await t for t in hits]
+    dut._log.info(f"frame ends in the clock of an ISR write: H {n[0]}, V {n[1]}")
+    assert n[0] > 0 and n[1] > 0, "a frame end never met an ISR write: R11 not exercised"
+
+
+@cocotb.test()
 async def downscale(dut):
     """Down in both directions at several ratios, Lanczos and random tables."""
     b = Bench(dut)

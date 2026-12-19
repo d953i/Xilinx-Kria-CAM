@@ -180,7 +180,8 @@ always @(posedge ap_clk) begin
                 9'd0: begin if (wr_data[0]) ap_start <= 1'b1; auto_restart <= wr_data[7]; end
                 9'd1: gie      <= wr_data[0];
                 9'd2: ier      <= wr_data[1:0];
-                9'd3: isr      <= isr ^ wr_data[1:0];
+                // toggle on write; a frame end of this clock still sets its bit (R11, review 2026-12-17)
+                9'd3: isr      <= (isr ^ wr_data[1:0]) | {1'b0, frame_end && ier[0]};
                 9'd4: c_width  <= wr_data[15:0];
                 9'd6: c_height <= wr_data[15:0];
                 9'd8: c_format <= wr_data[15:0];
