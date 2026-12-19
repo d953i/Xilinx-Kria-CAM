@@ -27,6 +27,8 @@ constraint file (`constraints/d9isp_top.tcl`), or a Vivado IP (`scripts/package_
 | AE_LINES_MAX_DEFAULT, AE_LINES_DEFAULT, AE_AGAIN_MAX_DEFAULT | 3149, 3118, 0x1F00 | AE limits out of reset (the d9isp-ae driver sets the sensor's) |
 | DPC_FLUSH_DEFAULT, BNR_FLUSH_DEFAULT, SHARP_FLUSH_DEFAULT | 16384, 32768, 98304 | idle clocks that end a frame (FLUSH registers, docs/ISP_DPC.md etc.) |
 | MEM_FIFO_AW | 5 | stream FIFO in front of the writer with MEM_ASYNC: 2^MEM_FIFO_AW beats |
+| HAS_SUB_OUT | 1 | scaler YUV 4:2:2 / 4:2:0 out (`d9isp_scaler` `OUT422`): the writer's NV12 / NV16 / YUYV / UYVY reachable; INFO [23] (2026-12-19, docs/ANDROID_FORMATS_PLAN.md) |
+| MEM_ADDR_W | 49 | writer address bits used, 33..64 (ZynqMP HP / HPC ports: 49); the rest of the 64-bit `m_axi_mm_video` address is 0 (2026-12-19, see ISP_FRMBUF.md) |
 | RTW, OTW | derived | raw and RGB TDATA widths; set them along with PPC / OBPC in a block design (it does not re-derive them) |
 
 `HAS_CSI2RX 0` takes the raw stream from `s_axis_raw_*` (RAW10, pixel k in bits [10k+9:10k], TUSER start of frame,
@@ -93,7 +95,7 @@ Top information, read-only. The decode is 8 bits wide, so the four words repeat 
 |---|---|
 | 0x2000 | ID 0x44394953 ("D9IS") |
 | 0x2004 | version 0x00010000 (1.0) |
-| 0x2008 | configuration: [3:0] PPC, [11:8] OBPC, [14:12] LANES, [15] URAM, [16] receiver, [17] DPC, [18] LSC, [19] BNR, [20] sharpening, [21] writer, [22] XR30, [24] ISP_ASYNC, [25] MEM_ASYNC, [26] MEM_LITE_ASYNC |
+| 0x2008 | configuration: [3:0] PPC, [11:8] OBPC, [14:12] LANES, [15] URAM, [16] receiver, [17] DPC, [18] LSC, [19] BNR, [20] sharpening, [21] writer, [22] XR30, [23] 4:2:2 / 4:2:0 out (HAS_SUB_OUT), [24] ISP_ASYNC, [25] MEM_ASYNC, [26] MEM_LITE_ASYNC |
 | 0x200C | MAX_COLS |
 | 0x2010 | register port timeouts, sticky until `s_axi_aresetn`: [0] receiver, [1] D-PHY, [3] writer (without MEM_LITE_ASYNC), [4] pixel blocks (only if their own decoder did not answer first) |
 

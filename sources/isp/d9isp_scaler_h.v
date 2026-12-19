@@ -32,6 +32,11 @@
 // captures of the VPSS scaler, docs/ISP_SCALER.md):
 //   Y = (306 R + 601 G + 117 B) >> 10,  U = 2^(BPC-1) + (504 (B - Y)) >> 10,  V = 2^(BPC-1) + (898 (R - Y)) >> 10
 // (shifts round down, results clamped); out: component 0 Y, 1 U, 2 V. Otherwise the components pass unchanged.
+// cfg_mat (2026-12-19) picks the coefficients, latched at the frame start (change it between streams: the last
+// beats of a frame still in the conversion take the new set):
+//   0 the above (AMD VPSS: analog U / V scale, V clips for saturated reds), the reset default
+//   1 BT.601 full range (JFIF, Android camera NV12 / YCbCr_420_888):  306 601 117, U 578, V 730
+//   2 BT.709 full range:                                               218 732  74, U 552, V 650
 // With CSC = 2 the conversion built is YUV -> RGB instead (cfg_csc: COLORMODE YUV in, COLORMODEOUT RGB; the IAS0
 // pipeline, YUV 4:2:2 in), fitted to hardware captures of that pipeline's VPSS (docs/ISP_SCALER.md):
 //   R = Y + (1733 v) >> 10,  G = Y - (404 u + 595 v) >> 10,  B = Y + (2081 u) >> 10,  u = U - 2^(BPC-1), v = V - 2^(BPC-1)
@@ -51,6 +56,7 @@ module d9isp_scaler_h #
     input  wire [15:0]          cfg_wout,   // latched at the frame's first line
     input  wire [31:0]          cfg_rate,   // PIXELRATE
     input  wire                 cfg_csc,
+    input  wire [1:0]           cfg_mat,    // RGB -> YUV coefficient set (CSC 1; see above)
 input  wire                 cfg_bypass, // identity row instead of the table (latched with the frame's first line)
 
     input  wire                 cw_en,      // coefficient word: taps 2*cw_pair (low half) and 2*cw_pair + 1
@@ -134,6 +140,7 @@ reg          cfg_new;                       // the configuration was latched for
 reg  [15:0]  l_wout;
 reg  [31:0]  l_rate;
 reg          l_csc, l_byp;
+reg  [1:0]   l_mat;
 
 // per frame: divisions and start values
 reg  [DW-1:0] dq3, dqp;                     // quotients of 65536 and PPC * 65536 by rate
@@ -198,7 +205,7 @@ wire [RW-1:0]  vbeat  = {PPC{w_last}};
 always @(posedge clk) begin
     if (rst) begin
         hst <= H_IDLE; hcnt <= 6'd0; cfg_new <= 1'b0;
-        l_wout <= 16'd0; l_rate <= 32'd0; l_csc <= 1'b0; l_byp <= 1'b0;
+        l_wout <= 16'd0; l_rate <= 32'd0; l_csc <= 1'b0; l_byp <= 1'b0; l_mat <= 2'd0;
         remb <= 16'd0; rg <= {(PPC+1){1'b0}}; jn <= 17'sd0; vcnt <= 2'd0;
         eol_seen <= 1'b0; l_sof <= 1'b0; l_lastl <= 1'b0;
     end else begin
@@ -206,6 +213,7 @@ always @(posedge clk) begin
         H_IDLE: begin
             if (i_valid && i_sof && !cfg_new) begin
                 l_wout <= cfg_wout; l_rate <= cfg_rate; l_csc <= cfg_csc && (CSC != 0); l_byp <= cfg_bypass;
+                l_mat <= cfg_mat;
                 dq3 <= {DW{1'b0}}; dqp <= {DW{1'b0}}; dr3 <= 26'd0; drp <= 26'd0;
                 hcnt <= 6'd0; hst <= H_CFG;
             end else if (l_start) begin           // beat 0 in: beat M0's start values, or none yet
@@ -406,6 +414,16 @@ for (k = 0; k < PPC; k = k + 1) begin : g_csc
     end
     assign cy[k] = ff_csc ? od[4] : dl[CL-1];
   end else begin : g_ry
+    // coefficient set of the frame (l_mat), registered per lane: constants for the DSP B inputs
+    reg  [9:0]             k_r, k_g, k_b;
+    reg  [11:0]            k_u, k_v;
+    always @(posedge clk) begin
+        case (l_mat)
+        2'd1:    begin k_r <= 10'd306; k_g <= 10'd601; k_b <= 10'd117; k_u <= 12'd578; k_v <= 12'd730; end
+        2'd2:    begin k_r <= 10'd218; k_g <= 10'd732; k_b <= 10'd74;  k_u <= 12'd552; k_v <= 12'd650; end
+        default: begin k_r <= 10'd306; k_g <= 10'd601; k_b <= 10'd117; k_u <= 12'd504; k_v <= 12'd898; end
+        endcase
+    end
     reg  [BPC-1:0]         r1, g1, b1;
     reg  [BPC+9:0]         mr, mg, mb, pr, pg, pb, qr, qg, qb, s5, qb5;
     reg  [BPC+10:0]        s6;
@@ -419,7 +437,8 @@ for (k = 0; k < PPC; k = k + 1) begin : g_csc
     wire signed [BPC+12:0] vs = (qv >>> 10) + $signed({3'b000, HALF});
     always @(posedge clk) begin
         r1 <= fy[k][2*BPC +: BPC];  g1 <= fy[k][0*BPC +: BPC];  b1 <= fy[k][1*BPC +: BPC];
-        mr <= r1 * 10'd306;         mg <= g1 * 10'd601;         mb <= b1 * 10'd117;
+        // Off 2026-12-19 (cfg_mat): mr <= r1 * 10'd306;  mg <= g1 * 10'd601;  mb <= b1 * 10'd117;
+        mr <= r1 * k_r;             mg <= g1 * k_g;             mb <= b1 * k_b;
         pr <= mr;                   pg <= mg;                   pb <= mb;
         qr <= pr;                   qg <= pg;                   qb <= pb;
         s5 <= qr + qg;              qb5 <= qb;
@@ -431,8 +450,9 @@ for (k = 0; k < PPC; k = k + 1) begin : g_csc
         rd7 <= $signed({2'b00, rb[4][BPC +: BPC]});
         adu <= bd7 - ya7;
         adv <= rd7 - ya7;
-        mu  <= adu * $signed(12'sd504);
-        mv  <= adv * $signed(12'sd898);
+        // Off 2026-12-19 (cfg_mat): mu <= adu * $signed(12'sd504);  mv <= adv * $signed(12'sd898);
+        mu  <= adu * $signed({1'b0, k_u[10:0]});
+        mv  <= adv * $signed({1'b0, k_v[10:0]});
         pu  <= mu;   pv <= mv;
         qu  <= pu;   qv <= pv;
         yd[0] <= s6[BPC+9:10];

@@ -383,7 +383,8 @@ class Top:
             await ClockCycles(self.isp_clk, w // PPC)
 
     # ---------------------------------------------------------------- pipeline set-up (the drivers' order)
-    async def setup(self, w, h, bayer, addr, stride):
+    async def setup(self, w, h, bayer, addr, stride, fmt=None, addr2=0, cmo=0):
+        """fmt / addr2 / cmo (2026-12-19): writer VIDEO_FORMAT (default XR30), plane 1 address, scaler COLORMODEOUT"""
         # FLUSH (idle clocks that end a frame: the 5x5 windows send their last two rows then) short for the short test
         # lines: the defaults (98304 for the sharpening) are 0.5 ms at 200 MHz
         if FULL:
@@ -393,16 +394,18 @@ class Top:
             await self.wr_ok(FB + 0x10, w)
             await self.wr_ok(FB + 0x18, h)
             await self.wr_ok(FB + 0x20, stride)
-            await self.wr_ok(FB + 0x28, RGBX10)
+            await self.wr_ok(FB + 0x28, RGBX10 if fmt is None else fmt)
             await self.wr_ok(FB + 0x30, addr)
             await self.wr_ok(FB + 0x34, 0)
+            await self.wr_ok(FB + 0x3C, addr2)
             await self.wr_ok(FB + 0x08, 1)
             await self.wr_ok(FB + 0x04, 1)
             await self.wr_ok(FB + 0x00, 0x81)
         await self.wr_ok(SC_V + BYPASS, 1)
         for reg, v in ((0x10, h), (0x18, w), (0x20, h), (0x28, 65536), (0x30, 0)):
             await self.wr_ok(SC_V + reg, v)
-        for reg, v in ((0x10, h), (0x18, w), (0x20, w), (0x30, 65536), (0x28, 0), (0x38, 0)):
+        # Off 2026-12-19 (cmo): for reg, v in ((0x10, h), (0x18, w), (0x20, w), (0x30, 65536), (0x28, 0), (0x38, 0)):
+        for reg, v in ((0x10, h), (0x18, w), (0x20, w), (0x30, 65536), (0x28, 0), (0x38, cmo)):
             await self.wr_ok(SC_H + reg, v)
         await self.wr_ok(SC_H, 0x81)
         await self.wr_ok(SC_V, 0x81)
@@ -459,6 +462,7 @@ async def regs(dut):
     dut._log.info(f"{CFG}: configuration {cfg:#010x}, MAX_COLS {await t.rd(INFO + 0xC)}")
     assert cfg & 0xF == PPC and (cfg >> 8) & 0xF == 10
     assert bool(cfg >> 16 & 1) == FULL and bool(cfg >> 21 & 1) == FULL
+    assert cfg >> 23 & 1, "HAS_SUB_OUT (4:2:2 / 4:2:0 out) not reported"
     assert (cfg >> 24) & 7 == (7 if CFG == "async" else 0)
     v, r = await t.rd(INFO + 0x10, resp=True)
     assert (v, r) == (0, OKAY), "register port timeouts set"
@@ -550,6 +554,66 @@ async def frames(dut):
         ccr, isr = await t.rd(CSI + 0x00), await t.rd(CSI + 0x24)
         dut._log.info(f"receiver CCR {ccr:#x} ISR {isr:#x}")
         assert isr & 0x0000_3FFF == 0, f"receiver errors: ISR {isr:#x}"
+
+
+def nv12_model(rgb, h):
+    """(2026-12-19) demosaic RGB [h][w][3] (R, G, B) -> scaler 1:1 YUV, CSC_MATRIX 1 (BT.601 full range) -> 4:2:0
+    -> writer NV12 (the upper 8 bits): Y plane [h][w], UV plane [(h+1)//2][w] (U on even, V on odd bytes)"""
+    import test_scaler as ts
+    import test_scaler422 as t4
+    yuv = ts.csc(np.stack([rgb[..., 1], rgb[..., 2], rgb[..., 0]], axis=-1), 1)     # G, B, R; BT.601 full range
+    Y, U, V = yuv[..., 0], yuv[..., 1], yuv[..., 2]
+    w = Y.shape[1]
+    c = np.empty((h, w), dtype=np.int64)
+    c[:, 0::2] = t4.down(U)
+    c[:, 1::2] = t4.down(V)
+    rows = 2 * np.arange((h + 1) // 2)
+    g = lambda k: c[np.clip(k, 0, h - 1)]
+    uv = (g(rows - 1) + 2 * g(rows) + g(rows + 1) + 2) >> 2
+    return Y >> (BPC - 8), uv >> (BPC - 8)
+
+
+@cocotb.test()
+async def nv12_frames(dut):
+    """(HAS_SUB_OUT, 2026-12-19) RAW10 frames to NV12 in memory: the scaler converts to YUV and subsamples to 4:2:0
+    (COLORMODEOUT 3), the writer writes NV12 (VIDEO_FORMAT 19); Y and UV planes compared byte by byte, padding and
+    the bytes after each plane untouched. Only the configurations with the writer."""
+    if not FULL:
+        return
+    t = Top(dut)
+    await t.start()
+    w, h, bayer = 64, 10, 1
+    stride = w + 32
+    addr, addr2 = 0x1000, 0x1000 + stride * h + 256
+    await t.setup(w, h, bayer, addr, stride, fmt=19, addr2=addr2, cmo=3)
+    await t.wr_ok(SC_H + 0x40, 1)                       # CSC_MATRIX BT.601 full range, as the driver sets it
+    rng = np.random.default_rng(19)
+    for k in range(2):
+        raw = rng.integers(0, 1 << 10, size=(h, w)).astype(np.int64)
+        if k == 1:
+            raw[:, :] = np.clip(raw // 4 + np.arange(w)[None, :] * 12, 0, PMAX)
+        wy, wuv = nv12_model(demosaic(raw, bayer), h)
+        t.mem[:] = bytearray([FILL]) * MEM
+        await t.send_ppi(raw)
+        for _ in range(4000):
+            await Timer(100, unit="ns")
+            if int(dut.fb_irq.value):
+                break
+        else:
+            raise AssertionError(f"NV12 frame {k}: no frame buffer interrupt, {t.bursts} bursts")
+        isr = await t.rd(FB + 0x0C)
+        await t.wr_ok(FB + 0x0C, isr & 1)
+        for name, base, want in (("Y", addr, wy), ("UV", addr2, wuv)):
+            for y in range(want.shape[0]):
+                got = np.frombuffer(t.mem, dtype=np.uint8, count=w, offset=base + y * stride).astype(np.int64)
+                if not np.array_equal(got, want[y]):
+                    x = int(np.argmax(got != want[y]))
+                    raise AssertionError(f"NV12 frame {k} {name} line {y} byte {x}: got {got[x]} want {want[y, x]}")
+                assert all(b == FILL for b in t.mem[base + y * stride + w:base + (y + 1) * stride]), \
+                    f"NV12 frame {k} {name} line {y}: padding written"
+            end = base + want.shape[0] * stride
+            assert all(b == FILL for b in t.mem[end:end + 64]), f"NV12 frame {k} {name}: written past the plane"
+        dut._log.info(f"{CFG} NV12 frame {k}: {w}x{h} bit-exact")
 
 
 @cocotb.test()

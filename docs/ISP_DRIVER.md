@@ -18,12 +18,18 @@ Each pipeline is its own media device:
 sensor (ar1335 4-0036 / imx519 5-001a)  ->  b0400000.d9isp  ->  b0400000.d9isp video_cap  (/dev/videoN)
                                             pad 0 sink: SRGGB10/SGRBG10/SGBRG10/SBGGR10_1X10, width <= MAX_COLS
                                             pad 1 source: RBG888_1X24, RBG101010_1X30, VUY8_1X24, VUY10_1X30,
-                                                          any size up to 8192x4320 (the scaler)
+                                                          UYVY8_1X16, UYVY10_1X20, VYYUYY8_1X24, VYYUYY10_4X20
+                                                          (INFO [23], HAS_SUB_OUT), any size up to 8192x4320
 ```
 
-The sink format is the sensor's; the source format sets the scaler output and colour space (RGB or YUV 4:4:4). The
-video node takes RGB24, BGR24, BGRX32, XBGR32, XBGR30 (10-bit build only), VUY24, XVUY32 matching the source code;
-stride aligned to 16 bytes. Streaming starts the blocks in AMD's order (scaler, gamma, demosaic, receiver), then the
+The sink format is the sensor's; the source format sets the scaler output and colour space (RGB, YUV 4:4:4 or,
+with HAS_SUB_OUT, YUV 4:2:2 / 4:2:0). The video node takes NV12, NV16, YUYV, UYVY (HAS_SUB_OUT; listed first, so
+camera HALs pick NV12), RGB24, BGR24, BGRX32, XBGR32, XBGR30 (10-bit build only), VUY24, XVUY32 matching the source
+code; stride aligned to 16 bytes; NV12 / NV16 one buffer, the UV plane right after the Y plane (same stride, the
+writer's second address); 4:2:x sizes even. YUV is full range, BT.601 (`V4L2_YCBCR_ENC_601`) unless the format asks
+for `V4L2_YCBCR_ENC_709`: the driver sets the scaler's CSC_MATRIX (ISP_SCALER.md) at every stream on (2026-12-19;
+before, YUV used AMD's analog U / V scale, and bitstreams without CSC_MATRIX still do). The default format stays
+RGB24. Streaming starts the blocks in AMD's order (scaler, gamma, demosaic, receiver), then the
 sensor. The driver programs the writer itself (vb2 dma-contig, ping-pong on its ready/done interrupts); when no
 buffer is queued the next frame overwrites the last one, which is counted as dropped, so the sensor never stalls.
 

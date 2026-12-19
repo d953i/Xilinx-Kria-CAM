@@ -49,6 +49,7 @@ module d9isp_top #
     parameter HAS_SHARP            = 1,
     parameter HAS_FRMBUF           = 1,
     parameter HAS_RGBX10           = 1,         // writer: XR30 (10-bit RGB) memory format
+    parameter HAS_SUB_OUT          = 1,         // scaler: YUV 4:2:2 / 4:2:0 out (NV12 / NV16 / YUYV / UYVY), even PPC
     parameter ISP_ASYNC            = 0,
     parameter MEM_ASYNC            = 0,
     parameter MEM_LITE_ASYNC       = 0,
@@ -63,6 +64,7 @@ module d9isp_top #
     parameter [143:0] CCM_M_DEFAULT = 144'h0400_0000_0000_0000_0400_0000_0000_0000_0400,  // 0 with this matrix
     parameter [35:0]  CCM_O_DEFAULT = 36'h000_000_000,                                    // and offsets (d9isp_ccm)
     parameter MEM_FIFO_AW          = 5,         // stream FIFO in front of the writer (MEM_ASYNC): 2^MEM_FIFO_AW beats
+    parameter MEM_ADDR_W           = 49,        // writer address bits used, 33..64 (ZynqMP HP / HPC: 49; the rest 0)
     // register access timeout (a block that does not answer: SLVERR, review R22): 2^REG_TO_W isp_clk clocks in the
     // pixel block decoder, 2^(REG_TO_W+1) in the crossings, 2^(REG_TO_W+2) s_axi_aclk clocks in the register port
     // decoder (the inner ones answer first while s_axi_aclk is at most twice isp_clk and mem_clk); 0 none
@@ -302,9 +304,10 @@ always @(*) begin
     6'd0:    info_rd = 32'h44394953;
     6'd1:    info_rd = 32'h00010000;
     // [3:0] PPC, [11:8] OBPC, [14:12] LANES, [15] URAM, [16] receiver, [17] DPC, [18] LSC, [19] BNR,
-    // [20] sharpening, [21] writer, [22] XR30, [24] ISP_ASYNC, [25] MEM_ASYNC, [26] MEM_LITE_ASYNC
+    // [20] sharpening, [21] writer, [22] XR30, [23] 4:2:2 / 4:2:0 out (2026-12-19), [24] ISP_ASYNC, [25] MEM_ASYNC,
+    // [26] MEM_LITE_ASYNC
     6'd2:    info_rd = {5'd0, MEM_LITE_ASYNC[0], MEM_ASYNC[0], ISP_ASYNC[0],
-                        1'b0, HAS_RGBX10[0], HAS_FRMBUF[0], HAS_SHARP[0], HAS_BNR[0], HAS_LSC[0], HAS_DPC[0],
+                        HAS_SUB_OUT[0], HAS_RGBX10[0], HAS_FRMBUF[0], HAS_SHARP[0], HAS_BNR[0], HAS_LSC[0], HAS_DPC[0],
                         HAS_CSI2RX[0], URAM[0], LANES[2:0], OBPC[3:0], 4'd0, PPC[3:0]};
     6'd3:    info_rd = MAX_COLS;
     6'd4:    info_rd = {{(32-NA){1'b0}}, a_timeout};
@@ -626,8 +629,10 @@ end else begin : g_no_sharp
 end
 endgenerate
 
-d9isp_scaler #(.PPC(PPC), .BPC(OBPC), .MAX_COLS(MAX_COLS), .URAM(URAM), .CSC(1), .TDATA_W(OTW),
-               .S_TDATA_W(OTW)) u_scaler (
+// Off 2026-12-19 (HAS_SUB_OUT): d9isp_scaler #(.PPC(PPC), .BPC(OBPC), .MAX_COLS(MAX_COLS), .URAM(URAM), .CSC(1),
+//     .TDATA_W(OTW), .S_TDATA_W(OTW)) u_scaler (
+d9isp_scaler #(.PPC(PPC), .BPC(OBPC), .MAX_COLS(MAX_COLS), .URAM(URAM), .CSC(1), .OUT422(HAS_SUB_OUT),
+               .TDATA_W(OTW), .S_TDATA_W(OTW)) u_scaler (
     .aclk_axis(isp_clk), .aclk_ctrl(isp_clk), .aresetn_ctrl(scaler_resetn & isp_aresetn),
     .s_axis_tdata(h_d), .s_axis_tkeep(h_k), .s_axis_tstrb(h_s), .s_axis_tuser(h_u), .s_axis_tid(h_i),
     .s_axis_tdest(h_t), .s_axis_tlast(h_l), .s_axis_tvalid(h_v), .s_axis_tready(h_r),
@@ -692,7 +697,7 @@ if (HAS_FRMBUF) begin : g_fb
         assign a_rvalid[3] = w_rvalid;      assign w_rready = a_rready[3];
     end
 
-    d9isp_frmbuf_wr #(.PPC(PPC), .BPC(OBPC), .TDATA_W(OTW), .HAS_RGBX10(HAS_RGBX10)) u_fb (
+    d9isp_frmbuf_wr #(.PPC(PPC), .BPC(OBPC), .TDATA_W(OTW), .HAS_RGBX10(HAS_RGBX10), .ADDR_W(MEM_ADDR_W)) u_fb (
         .ap_clk(mem_clk), .ap_rst_n(fb_resetn & mem_aresetn), .interrupt(fb_irq),
         .s_axi_CTRL_AWADDR(w_awaddr), .s_axi_CTRL_AWVALID(w_awvalid), .s_axi_CTRL_AWREADY(w_awready),
         .s_axi_CTRL_WDATA(w_wdata), .s_axi_CTRL_WSTRB(w_wstrb), .s_axi_CTRL_WVALID(w_wvalid),

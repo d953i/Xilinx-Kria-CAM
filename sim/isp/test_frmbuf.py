@@ -27,6 +27,7 @@ from cocotb.triggers import ClockCycles, ReadOnly, RisingEdge
 PPC = int(os.environ.get("ISP_PPC", "4"))
 BPC = int(os.environ.get("ISP_BPC", "10"))
 TDW = ((3 * PPC * BPC + 7) // 8) * 8
+ADDR_W = int(os.environ.get("ISP_ADDR_W", "49"))     # the writer's address bits (parameter ADDR_W)
 CTRL, GIE, IER, ISR, WIDTH, HEIGHT, STRIDE, FMT = 0x00, 0x04, 0x08, 0x0C, 0x10, 0x18, 0x20, 0x28
 ADDR0, ADDR1, ADDR2 = 0x30, 0x3C, 0x54
 RGB8, BGR8, RGBX8, BGRX8, RGBX10, YUV8, YUVX8, YUYV8, UYVY8, NV16, NV12, YUV444P = 20, 29, 10, 27, 15, 21, 11, 12, \
@@ -99,6 +100,7 @@ class Bench:
         self.dut = dut
         self.gap, self.aw_stall, self.w_stall, self.b_lat = gap, aw_stall, w_stall, b_lat
         self.mem = bytearray([FILL]) * MEM
+        self.off = 0                    # bus address of mem[0] (high_address)
         self.aw = []
         self.bq = []
         self.bursts = 0
@@ -182,7 +184,9 @@ class Bench:
                 assert n <= 16, f"burst of {n} beats"
                 assert a % 16 == 0, f"AWADDR {a:#x} not 16-byte aligned"
                 assert a // 4096 == (a + 16 * n - 1) // 4096, f"burst {a:#x} + {n} crosses 4 KB"
-                self.aw.append((a, n))
+                assert a >> ADDR_W == 0, f"AWADDR {a:#x}: bits from {ADDR_W} on not 0"
+                assert a >= self.off, f"AWADDR {a:#x} below the memory at {self.off:#x}"
+                self.aw.append((a - self.off, n))
             await RisingEdge(d.ap_clk)
 
     async def slave_w(self):
@@ -353,6 +357,36 @@ async def regs(dut):
     await b.wr(CTRL, 0)
     await ClockCycles(dut.ap_clk, 3)
     assert not (await b.rd(CTRL)) & 0x40, "flush_done not cleared"
+
+
+@cocotb.test()
+async def high_address(dut):
+    """ADDR_W (2026-12-19): plane addresses near the top of the ADDR_W-bit space, the planes crossing a 4 GB
+    boundary (the carry from the low into the high word); address registers read back with bits [3:0] and bits from
+    ADDR_W on as 0; AWADDR stays below 2^ADDR_W (checked by the AW slave)"""
+    b = Bench(dut)
+    await b.start()
+    top = (1 << ADDR_W) - 1
+    for reg in (ADDR0, ADDR1, ADDR2):
+        await b.wr(reg, 0x1234567F)
+        await b.wr(reg + 4, 0xFFFFFFFF)
+        assert await b.rd(reg) == 0x12345670, f"register {reg:#x}: bits [3:0] not 0"
+        assert await b.rd(reg + 4) == top >> 32, f"register {reg + 4:#x}: bits from {ADDR_W} on not 0"
+    # mem[0x10000] at bus address 2^ADDR_W - 2^33 + 0xFFFF0000: plane 0 starts 64 KB below a 4 GB boundary, planes
+    # 1 and 2 above it
+    rng = np.random.default_rng(49)
+    b.off = (1 << ADDR_W) - (1 << 33) + 0xFFFF0000 - 0x10000
+    for fmt, w, h in ((YUV444P, 96 * PPC, 200), (NV12, 64 * PPC, 120), (RGBX10, 40 * PPC, 60)):
+        stride, addrs = layout(fmt, w, h)
+        img = rand_img(fmt, h, w, rng)
+        bus = [a + b.off for a in addrs]
+        await b.program(fmt, w, h, stride, bus)
+        for reg, a in zip((ADDR0, ADDR1, ADDR2), bus):
+            assert await b.rd(reg) | (await b.rd(reg + 4)) << 32 == a, f"register {reg:#x}"
+        await b.send(frame_beats(fmt, img))
+        await b.wait_done()
+        b.check(fmt, img, stride, addrs, f"high {fmt}")
+        b.clear()
 
 
 @cocotb.test()

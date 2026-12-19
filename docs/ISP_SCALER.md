@@ -79,6 +79,20 @@ upscale table is {0, 0, 4096, 0, 0, 0}, so this is the scaler's input) and at 19
 
   exact for all 29139 distinct colours of the fade / bar patterns (U / V are compared at 8 bits: the frame buffer
   keeps their upper 8 bits, so equivalent forms such as 126 / 256 cannot be told apart).
+  This is not standard YCbCr: a BT.601 decoder shows blue about 13 % weak and red 23 % strong, and V clips for
+  saturated reds. Since 2026-12-19 `CSC_MATRIX` (H 0x40, own register) selects the set; the above is set 0 (the
+  reset value, AMD's), and the driver uses the standard full-range ones (same form, same rounding):
+
+  | CSC_MATRIX | Y (R, G, B) | U | V |
+  |---|---|---|---|
+  | 0 AMD VPSS | 306, 601, 117 | 504 | 898 |
+  | 1 BT.601 full range (JFIF; Android's camera NV12 / YCbCr_420_888) | 306, 601, 117 | 578 | 730 |
+  | 2 BT.709 full range | 218, 732, 74 | 552 | 650 |
+
+- **RGB in, 4:2:2 / 4:2:0 out** (`OUT422`, 2026-12-19; `d9isp_top` `HAS_SUB_OUT`, the IAS1 and RPi pipelines): the
+  4:4:4 -> 4:2:2 / 4:2:0 stage of the IAS0 path below (`d9isp_scaler_fmt`) after the RGB -> YUV conversion, for
+  COLORMODEOUT 2 and 3 (the writer's YUYV / UYVY / NV16 / NV12). Not measured against an AMD core (AMD's IAS1 VPSS had
+  4:2:2 / 4:2:0 off): the arithmetic is the IAS0 core's as measured below. `sim/isp/test_scaler_out422.py`.
 - The driver's 6-tap tables (Lanczos-2 for upscale and 1:1; SR1.2 / SR2 / SR3 / SR4 by the ratio for downscale) are
   data written through the registers; the core is table-agnostic.
 
@@ -216,7 +230,8 @@ schedule for the HLS core; d9isp_scaler derives it from PIXELRATE and ignores th
 | 0x00020 | H WIDTHOUT | output width |
 | 0x00028 | H COLORMODE | stored only |
 | 0x00030 | H PIXELRATE | WIDTHIN x 65536 / WIDTHOUT |
-| 0x00038 | H COLORMODEOUT | 1 (YUV 4:4:4) with V COLORMODE 0 (RGB): colour conversion on |
+| 0x00038 | H COLORMODEOUT | 1 (YUV 4:4:4) with V COLORMODE 0 (RGB): colour conversion on; with `OUT422` also 2 (4:2:2) and 3 (4:2:0), converted and subsampled |
+| 0x00040 | H CSC_MATRIX | own addition (2026-12-19): RGB -> YUV coefficients, 0 AMD VPSS (out of reset, `CSC_MATRIX_DEFAULT`), 1 BT.601 full range, 2 BT.709 full range; 3 is taken as 0. Taken at each frame start; reset by `aresetn_ctrl` (the driver writes it at every stream on) |
 | 0x00800 | H coefficients | 64 phases x 3 words, word 3 x phase + j = {tap 2j+1, tap 2j}, signed 16 bits, write only |
 | 0x04000 | H phase table | accepted and ignored |
 | 0x10000 | GPIO DATA | [0] video in (frames may start), [1] IP AXIS (0 holds the stream part in reset); read back |
@@ -293,6 +308,23 @@ by a subtract-and-select per beat.
 |---|---|---|
 | per clock, positions relative to the window (line end out of the loop) | -0.077 ns | +0.059 ns |
 | per beat schedule (this version) | +0.016 ns: 9092 LUT (93 LUTRAM), 12473 FF, 8 URAM, 164 DSP | +0.120 ns: 5382 LUT (55 LUTRAM), 6661 FF, 8 URAM, 82 DSP |
+
+OUT422 and CSC_MATRIX (2026-12-19): `test_scaler_out422` (`ISP_OUT422=1`) 7 of 7 at PPC 4 / 10 bits and PPC 2 / 8 bits
+(all modes, all three matrices with saturated colours, camera sizes 4208 -> 1920 / 1440, 1920 -> 3840, 4:2:0 line
+handling and mode changes, output stalls, throughput); `test_scaler` 16 of 16 with and without OUT422;
+`test_scaler422` 6 of 6. `d9isp_scaler_fmt` got one more line-buffer read stage for 400 MHz (PL 4: lines need at least 5
+beats; the tests' 16-pixel 4:2:0 case is now 24, the driver's minimum is 64). Out of context at 400 MHz with the 0.2 ns
+extra uncertainty (`M:\kria_isp_check\o422\ooc.tcl`, PPC 4, BPC 10, MAX_COLS 5120, URAM, no -retiming):
+
+| Build | WNS | LUT | FF | URAM | DSP |
+|---|---|---|---|---|---|
+| OUT422 0 (IAS1 before) | +0.103 ns | 9471 | 14494 | 8 | 164 |
+| OUT422 1, read stage as before | -0.041 ns (URAM out -> fabric) | 10007 | 15361 | 10 | 164 |
+| OUT422 1 + CSC_MATRIX | -0.011 ns (same path) | 9969 | 15347 | 10 | 164 |
+| OUT422 1 + CSC_MATRIX + read stage (this version) | 0.000 ns (same path, 0 logic levels) | 9988 | 15307 | 10 | 164 |
+
+Synthesis takes two of the read registers into the URAM; phys_opt then moves one into the fabric, so the URAM's
+clock-to-out (1.7 ns) is the worst path; the full design build is the final check. The matrix select costs no DSP.
 
 With the per-beat schedule the worst paths at 4 ppc are the fanout of the per-clock "take the next beat" decision
 (beat done, input valid, FIFO room) to the beat counter, the lane positions and the input FIFO; at 2 ppc the URAM

@@ -190,8 +190,9 @@ always @(*) begin
     end
 end
 
-// pipeline A -> P1 -> P2 -> P3 (= R, aligned with the line buffer read issued at A)
-localparam PL = 3;
+// pipeline A -> P1 -> P2 -> P3 -> P4 (= R, aligned with the line buffer read issued at A)
+// Off 2026-12-19 (400 MHz, OUT422 in the IAS1 pipeline: one more read stage): localparam PL = 3;
+localparam PL = 4;
 reg  [PL-1:0]  pv_v, pv_fl;
 reg  [1:0]     pm   [0:PL-1];
 reg  [RW3-1:0] p3d  [0:PL-1];               // the 4:4:4 / RGB beat (pass)
@@ -241,10 +242,13 @@ end
 
 // ------------------------------------------------------------------------------------------------ line buffer
 // LB[x] = {Y of line n-1, chroma of line n-1, chroma of line n-2}; read at A (address register, RAM, output
-// register: data at R), written at R with line n. A beat is read again one line later, so lines must have more
-// than 2 beats.
+// register, fabric register: data at R), written at R with line n. A beat is read again one line later, so lines
+// need at least 5 beats (4 fail in sim since 2026-12-19; the driver's 64-pixel minimum is 16 beats at PPC 4).
+// 2026-12-19: the fabric register rq1 -> rq added for 400 MHz (IAS1 with OUT422): placed and routed, phys_opt moved
+// the URAM output register into the fabric and left URAM clock-to-out (1.7 ns) + route in one cycle (-0.04 ns).
 reg  [AW-1:0]   ra;
-reg  [3*BW-1:0] rq0, rq;
+// Off 2026-12-19: reg  [3*BW-1:0] rq0, rq;
+reg  [3*BW-1:0] rq0, rq1, rq;
 reg             we;
 reg  [AW-1:0]   wa;
 reg  [3*BW-1:0] wd;
@@ -265,7 +269,9 @@ end
 endgenerate
 always @(posedge clk) begin
     ra <= a_fl ? fx[AW-1:0] : x_a[AW-1:0];
-    rq <= rq0;
+    // Off 2026-12-19: rq <= rq0;
+    rq1 <= rq0;
+    rq  <= rq1;
 end
 
 // ------------------------------------------------------------------------------------------------ stage R

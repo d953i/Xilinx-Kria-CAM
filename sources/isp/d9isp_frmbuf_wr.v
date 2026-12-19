@@ -40,6 +40,9 @@
 //
 // AXI4 master: 128-bit data, 64-bit address, INCR bursts of up to 16 beats that do not cross 4 KB, up to MAXB bursts
 // in flight, write only (AR / R tied off). One clock (ap_clk) for everything, built for 300 MHz.
+// Addresses (2026-12-19): ADDR_W bits are used (ZynqMP HP / HPC ports: 49), kept in 16-byte units (bits
+// [ADDR_W-1:4]); the plane address registers read back with bits [3:0] and bits from ADDR_W on as 0, and AWADDR has
+// them 0. The 64-bit registers and carry chains cost ~0.4k flip-flops per writer and sat on its slowest paths.
 
 module d9isp_frmbuf_wr #
 (
@@ -50,7 +53,8 @@ module d9isp_frmbuf_wr #
     parameter HAS_SEMI   = 1,               // NV16 / NV12
     parameter HAS_PLANAR = 1,               // YUV 4:4:4 planar
     parameter FAW        = 9,               // plane FIFO depth 2^FAW words of 16 bytes
-    parameter MAXB       = 16               // bursts in flight
+    parameter MAXB       = 16,              // bursts in flight
+    parameter ADDR_W     = 49               // address bits used, 33..64 (the rest of the 64-bit AWADDR is 0)
 )
 (
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 ap_clk CLK" *)
@@ -165,7 +169,15 @@ reg         r_start, r_done, r_ready, r_flush, r_fdone, r_auto, r_gie;
 reg  [1:0]  r_ier, r_isr;
 reg  [15:0] r_width, r_height, r_stride;
 reg  [5:0]  r_fmt;
-reg  [63:0] r_a0, r_a1, r_a2;
+// Off 2026-12-19 (ADDR_W): reg  [63:0] r_a0, r_a1, r_a2;
+reg  [ADDR_W-1:4] r_a0, r_a1, r_a2;            // plane addresses in 16-byte units
+wire [63:0] r_a0x = {r_a0, 4'd0};               // as bytes, zero extended to 64 bits
+wire [63:0] r_a1x = {r_a1, 4'd0};
+wire [63:0] r_a2x = {r_a2, 4'd0};
+// a write of the low / high word
+wire [63:0] r_a0l = {r_a0x[63:32], wr_data}, r_a0h = {wr_data, r_a0x[31:0]};
+wire [63:0] r_a1l = {r_a1x[63:32], wr_data}, r_a1h = {wr_data, r_a1x[31:0]};
+wire [63:0] r_a2l = {r_a2x[63:32], wr_data}, r_a2h = {wr_data, r_a2x[31:0]};
 reg  [1:0]  r_fidm;
 wire        fst_idle;                       // no frame in progress
 wire        ev_start, ev_done;              // a frame started (registers latched) / finished
@@ -179,7 +191,8 @@ always @(posedge clk) begin
     if (rst) begin
         r_start <= 1'b0; r_done <= 1'b0; r_ready <= 1'b0; r_flush <= 1'b0; r_fdone <= 1'b0; r_auto <= 1'b0;
         r_gie <= 1'b0; r_ier <= 2'd0; r_isr <= 2'd0; r_width <= 16'd0; r_height <= 16'd0; r_stride <= 16'd0;
-        r_fmt <= 6'd0; r_a0 <= 64'd0; r_a1 <= 64'd0; r_a2 <= 64'd0; r_fidm <= 2'd0;
+        r_fmt <= 6'd0; r_a0 <= {(ADDR_W-4){1'b0}}; r_a1 <= {(ADDR_W-4){1'b0}}; r_a2 <= {(ADDR_W-4){1'b0}};
+        r_fidm <= 2'd0;
     end else begin
         if (rd_ctrl2) begin r_done <= 1'b0; r_ready <= 1'b0; end
         if (ev_start) begin
@@ -205,13 +218,14 @@ always @(posedge clk) begin
             5'd6:  r_height <= wr_data[15:0];
             5'd8:  r_stride <= wr_data[15:0];
             5'd10: r_fmt    <= wr_data[5:0];
-            5'd12: r_a0[31:0]  <= wr_data;
-            5'd13: r_a0[63:32] <= wr_data;
-            5'd15: r_a1[31:0]  <= wr_data;
-            5'd16: r_a1[63:32] <= wr_data;
+            // Off 2026-12-19 (ADDR_W): r_aN[31:0] <= wr_data; r_aN[63:32] <= wr_data;
+            5'd12: r_a0     <= r_a0l[ADDR_W-1:4];
+            5'd13: r_a0     <= r_a0h[ADDR_W-1:4];
+            5'd15: r_a1     <= r_a1l[ADDR_W-1:4];
+            5'd16: r_a1     <= r_a1h[ADDR_W-1:4];
             5'd20: r_fidm   <= wr_data[1:0];
-            5'd21: r_a2[31:0]  <= wr_data;
-            5'd22: r_a2[63:32] <= wr_data;
+            5'd21: r_a2     <= r_a2l[ADDR_W-1:4];
+            5'd22: r_a2     <= r_a2h[ADDR_W-1:4];
             default: ;
             endcase
         end
@@ -227,13 +241,13 @@ always @(*) begin
     5'd6:  rd_mux = {16'd0, r_height};
     5'd8:  rd_mux = {16'd0, r_stride};
     5'd10: rd_mux = {26'd0, r_fmt};
-    5'd12: rd_mux = r_a0[31:0];
-    5'd13: rd_mux = r_a0[63:32];
-    5'd15: rd_mux = r_a1[31:0];
-    5'd16: rd_mux = r_a1[63:32];
+    5'd12: rd_mux = r_a0x[31:0];
+    5'd13: rd_mux = r_a0x[63:32];
+    5'd15: rd_mux = r_a1x[31:0];
+    5'd16: rd_mux = r_a1x[63:32];
     5'd20: rd_mux = {30'd0, r_fidm};
-    5'd21: rd_mux = r_a2[31:0];
-    5'd22: rd_mux = r_a2[63:32];
+    5'd21: rd_mux = r_a2x[31:0];
+    5'd22: rd_mux = r_a2x[63:32];
     default: rd_mux = 32'd0;
     endcase
 end
@@ -419,13 +433,13 @@ end
 // gearbox -> FIFO {strobes, word} + line-length FIFO -> burst scheduler
 wire [NP-1:0]   g_busy_p, room_p, p_idle;
 wire [NP-1:0]   bq_rdy;                     // a burst can be issued
-wire [63:0]     bq_addr [0:NP-1];
+wire [ADDR_W-1:4] bq_addr [0:NP-1];          // 16-byte units (was [63:0] before 2026-12-19)
 wire [4:0]      bq_len  [0:NP-1];
 wire [NP-1:0]   bq_take;
 wire [NP-1:0]   wf_v;
 wire [143:0]    wf_d [0:NP-1];
 wire [NP-1:0]   wf_pop;
-reg  [63:0]     f_a [0:2];
+reg  [ADDR_W-1:4] f_a [0:2];                 // 16-byte units (was [63:0] before 2026-12-19)
 reg             f_ld;                       // plane state loaded at the frame start
 always @(posedge clk) begin
     f_ld <= sof_ok;
@@ -436,7 +450,7 @@ for (p = 0; p < NP; p = p + 1) begin : g_pl
     wire        in_v  = (p == 0) ? s2_v : (p == 1) ? s2_v1 : s2_v2;
     wire [2:0]  in_k  = (p == 0) ? s2_k0 : s2_z ? 3'd0 : 3'd1;
     wire [32*PPC-1:0] in_d = (p == 0) ? s2_q0 : (p == 1) ? {{(24*PPC){1'b0}}, s2_q1} : {{(24*PPC){1'b0}}, s2_q2};
-    d9isp_fb_plane #(.PPC(PPC), .FAW(FAW)) u_pl (
+    d9isp_fb_plane #(.PPC(PPC), .FAW(FAW), .ADDR_W(ADDR_W)) u_pl (
         .clk(clk), .rst(rst || (r_flush && flush_ok)), .flush(r_flush),
         .ld(f_ld), .ld_addr(f_a[p]), .ld_lb((p == 0) ? f_lb0 : f_lb1), .stride(f_stride),
         .in_v(in_v), .in_k(in_k), .in_d(in_d), .in_eol(s2_eol),
@@ -452,7 +466,8 @@ assign room   = &room_p;
 // AW: round robin over the planes with a burst ready; W: bursts in AW order from a queue of (plane, length).
 localparam QAW = 5;
 reg          awv;
-reg  [63:0]  awa;
+reg  [ADDR_W-1:4] awa;                         // 16-byte units (was [63:0] before 2026-12-19)
+wire [63:0]  awa_x = {awa, 4'd0};              // AWADDR, zero extended
 reg  [3:0]   awl;
 reg  [1:0]   rr;                            // next plane to look at
 reg  [5:0]   ob;                            // bursts in flight (AW sent, B not yet)
@@ -521,7 +536,7 @@ endgenerate
 wire [143:0] wd_sel = (wpl == 2'd0 || NP == 1) ? wf_d[0] : (wpl == 2'd1 || NP == 2) ? wf_d[(NP > 1) ? 1 : 0] : wf_d[NP-1];
 wire         wv_sel = (wpl == 2'd0 || NP == 1) ? wf_v[0] : (wpl == 2'd1 || NP == 2) ? wf_v[(NP > 1) ? 1 : 0] : wf_v[NP-1];
 
-assign m_axi_mm_video_AWADDR   = awa;
+assign m_axi_mm_video_AWADDR   = awa_x;
 assign m_axi_mm_video_AWLEN    = {4'd0, awl};
 assign m_axi_mm_video_AWSIZE   = 3'd4;      // 16 bytes
 assign m_axi_mm_video_AWBURST  = 2'b01;     // INCR
@@ -573,15 +588,16 @@ endmodule
 // bursts. Line addresses advance by the stride.
 module d9isp_fb_plane #
 (
-    parameter PPC = 4,
-    parameter FAW = 9
+    parameter PPC    = 4,
+    parameter FAW    = 9,
+    parameter ADDR_W = 49                   // address bits; addresses here in 16-byte units, bits [ADDR_W-1:4]
 )
 (
     input  wire              clk,
     input  wire              rst,
     input  wire              flush,
     input  wire              ld,            // frame start: address, bytes per line
-    input  wire [63:0]       ld_addr,
+    input  wire [ADDR_W-1:4] ld_addr,
     input  wire [17:0]       ld_lb,
     input  wire [15:0]       stride,
     input  wire              in_v,
@@ -592,7 +608,7 @@ module d9isp_fb_plane #
     output wire              room,
     output wire              idle,
     output reg               bq_rdy,
-    output reg  [63:0]       bq_addr,
+    output reg  [ADDR_W-1:4] bq_addr,
     output reg  [4:0]        bq_len,
     input  wire              bq_take,
     output wire              wf_v,
@@ -727,23 +743,37 @@ always @(posedge clk) room_r <= !rst && (fcnt < FD - 8) && (lcnt < 5'd12);
 assign room = room_r;
 
 // ---------------------------------------------------------------------------- burst scheduler
-reg  [63:0]  la;                            // line address
+// Addresses in 16-byte units, ADDR_W - 4 bits (2026-12-19; were 64-bit byte addresses: la, la_inc, a_now, bq_addr)
+localparam WA = ADDR_W - 4;
+reg  [ADDR_W-1:4] la;                       // line address
 // next line's address, registered (la <= la + stride directly put the take decision in front of a 64-bit carry
 // chain, the writer's slowest path, 2026-12-17). Valid one clock after la changes: a take follows a change of la
 // two clocks later at the earliest (offer registered, take_d), an empty line waits for it (la_new).
-reg  [63:0]  la_inc;
+reg  [ADDR_W-1:4] la_inc;
 reg          la_new;                        // la changed last clock: la_inc not yet valid
 reg  [12:0]  wi;                            // words of the line offered
 reg  [FAW+1:0] uw;                          // words in the FIFO not yet offered
-wire [63:0]  a_now  = la + {wi, 4'b0000};
+// Off 2026-12-19 (ADDR_W): wire [63:0] a_now = la + {wi, 4'b0000}; to4k from a_now[11:4]
+wire [ADDR_W-1:4] a_now = la + {{(WA-13){1'b0}}, wi};
 wire [8:0]   to4k   = 9'd256 - {1'b0, a_now[11:4]};
 wire [8:0]   cap    = (to4k < 9'd16) ? to4k : 9'd16;
 wire [12:0]  rem    = lh - wi;
 reg          take_d;
-wire         la_step = (bq_take && lh_v && wi + bq_len == lh) ||               // the line is done
+// the offered burst ends the line (2026-12-19): registered with the offer, = (lh_v && wi + bq_len == lh) at the take
+// (an offer is renewed after every change of wi / lh_v: take, take_d, l_v), which put a 13-bit add + compare in front
+// of the 64-bit la enable (KV260 kv260_plc build: -0.053 ns at 333 MHz)
+reg          bq_last;
+// Off 2026-12-19: wire la_step = (bq_take && lh_v && wi + bq_len == lh) || ...
+wire         la_step = (bq_take && lh_v && bq_last) ||                          // the line is done
                        (lh_v && lh == 13'd0 && !bq_take && !la_new);            // an empty line
+`ifndef SYNTHESIS
+always @(posedge clk)
+    if (!rst && bq_take && (bq_last != (lh_v && wi + bq_len == lh)))
+        $error("d9isp_frmbuf_wr: bq_last %0d, line end %0d", bq_last, lh_v && wi + bq_len == lh);
+`endif
 always @(posedge clk) begin
-    la_inc <= la + {48'd0, stride};
+    // Off 2026-12-19 (ADDR_W): la_inc <= la + {48'd0, stride};
+    la_inc <= la + {{(WA-12){1'b0}}, stride[15:4]};    // the stride is a multiple of 16 bytes
     la_new <= rst || ld || la_step;
 end
 always @(posedge clk) begin
@@ -760,14 +790,17 @@ always @(posedge clk) begin
         end else if (lh_v) begin                            // the line is complete
             bq_addr <= a_now;
             bq_len  <= (rem < cap) ? rem[4:0] : cap[4:0];
+            bq_last <= ({4'd0, cap} >= rem);                // bq_len = rem: this burst ends the line
             bq_rdy  <= (rem != 13'd0);
         end else begin
             bq_addr <= a_now;
             bq_len  <= cap[4:0];
+            bq_last <= 1'b0;
             bq_rdy  <= (uw >= cap);
         end
         if (bq_take) begin
-            if (lh_v && wi + bq_len == lh) begin            // the line is done
+            // Off 2026-12-19: if (lh_v && wi + bq_len == lh) begin
+            if (lh_v && bq_last) begin                      // the line is done
                 lr <= lr + 1'b1; la <= la_inc; wi <= 13'd0;
             end else begin
                 wi <= wi + bq_len;

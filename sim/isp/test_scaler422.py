@@ -237,7 +237,7 @@ async def yuv420_lines(dut):
     b = await new_bench(dut)
     rng = np.random.default_rng(4)
     lz = lanczos_table()
-    for (wi, hi), (wo, ho) in (((24, 9), (24, 7)), ((24, 6), (20, 8)), ((16, 4), (16, 1)), ((40, 3), (36, 2))):
+    for (wi, hi), (wo, ho) in (((24, 9), (24, 7)), ((24, 6), (20, 8)), ((24, 4), (24, 1)), ((40, 3), (36, 2))):
         await configure(dut, wi, hi, wo, ho, YUV420, lz, lz)
         await run_frame(b, rand_yuv(hi, wi, rng), wo, ho, lz, lz, YUV420, f"{wi}x{hi}->{wo}x{ho}")
     # back to back without waiting: three 4:2:0 frames, then a change of mode between frames

@@ -53,6 +53,12 @@ the KV260 2026-12-07 (`create_project.tcl` `FRMBUF own`, 14th argument of `build
   design produces. Plane addresses and STRIDE must be multiples of 16 bytes (`xlnx,dma-align = <16>` in the device
   tree, as now).
 
+  Address width (2026-12-19): parameter `ADDR_W` (default 49, the ZynqMP HP / HPC port width; `d9isp_top`
+  `MEM_ADDR_W`) is the number of address bits used; AWADDR stays 64 bits with the bits from `ADDR_W` on 0. Inside,
+  addresses are kept in 16-byte units (bits [ADDR_W-1:4]). The plane address registers keep the same bits: bits
+  [3:0] and bits from `ADDR_W` on read back 0 (v_frmbuf_wr kept all 64). Before, every address register, the line
+  address adders and the AW address were 64 bits wide.
+
 ## Design
 
 - **Frame control**: idle / waiting for SOF / running / draining; line and beat counters; one clock without a beat
@@ -91,6 +97,7 @@ between the line end and the stride and after the last line checked untouched.
 | early_sof_mid_line | frames cut by an SOF at a random beat of a random line, 8 formats (NV12 odd / even lines): the cut line written up to the cut, ap_done, the next frame whole; HEIGHT = 0 (R12) |
 | flush_at_burst_issue | the flush written 0..15 clocks around the issue of the first burst on a quiet AXI side: no burst without data, the next frame whole (R13) |
 | throughput | 32-bit pixels, AXI always ready: 2048 beats in 2051 clocks (16 bytes per clock: 4.8 GB/s at 300 MHz) |
+| high_address | (ADDR_W, 2026-12-19) plane addresses near the top of the ADDR_W-bit space with the planes crossing a 4 GB boundary (carry into the high word), YUV 4:4:4 planar, NV12, XR30; address registers read back with bits [3:0] and from ADDR_W on as 0; no AWADDR bit from ADDR_W on |
 
 | partial_last_beat | widths 1366 and 1365 (a partial last beat at PPC 4) in all 24- and 32-bit formats |
 
@@ -117,6 +124,19 @@ eighths (IAS1) of the block RAM; together about 15.7k LUT, 26.7k FF and 16 RAMB3
 Out-of-context numbers against routed in-design ones; the AMD writers' FIFOs are 513 x 256 bits per plane, ours
 512 x 144. The IAS1 worst path is the 64-bit line address update (line address + STRIDE, 13 levels); narrower
 addresses (the KV260's DDR ends below 2^36) would give it room.
+
+Address width (2026-12-19, `M:\kria_isp_check\fb_aw\ooc.tcl`: out of context, placed and routed at 3.000 ns / 333 MHz,
+PPC 4, BPC 10, without -retiming; the old line is the committed RTL before ADDR_W):
+
+| Version | CLB LUTs | Registers | CARRY8 | WNS | worst path into la / la_inc / bq_addr / awa |
+|---|---|---|---|---|---|
+| 64-bit addresses (before) | 3,523 | 3,155 | 186 | +0.274 | +0.393 / +0.818 / +0.664 / +0.638 |
+| ADDR_W 49 (default) | 3,319 | 2,850 | 171 | +0.114 | +0.275 / +0.350 / +0.789 / +0.688 |
+| ADDR_W 40 | 3,277 | 2,706 | 165 | +0.107 | +0.240 / +0.924 / +0.318 / +0.949 |
+
+So 305 registers and 204 LUTs less per writer at 49 bits (449 / 246 at 40), but no timing gain: the address paths
+are set by the take decision in front of the line address enable (5-6 levels), not by the adder width, and the WNS
+of these runs moves with placement (the worst path is elsewhere in each: formatter, gearbox, burst counter).
 
 The HPC0 interconnect (`fb_interconnect`, both writers, the IAS0 clock crossing and AMD's 256 -> 128 width
 conversion) takes another 2,570 LUT (686 LUTRAM) and 4,213 FF; with a 128-bit IAS1 writer its width converter

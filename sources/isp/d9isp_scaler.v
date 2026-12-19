@@ -28,6 +28,11 @@
 // gives the output format: RGB / 4:4:4 as they are, 4:2:2 (COLORMODEOUT 2) and 4:2:0 (3) as {C, Y} pixels
 // (4:2:0: chroma on the even lines, 0 on the odd ones; the output runs one line behind the input), all as AMD's
 // VPSS with 4:2:2 in (docs/ISP_SCALER.md).
+// OUT422 = 1 (2026-12-19, CSC 1, RGB in: NV12 / NV16 / YUYV / UYVY for the IAS1 and RPi pipelines): d9isp_scaler_fmt
+// after the RGB -> YUV conversion too; COLORMODEOUT 1 / 2 / 3 = YUV 4:4:4 / 4:2:2 / 4:2:0 out, all converted.
+// CSC_MATRIX (0x00040, own register, 2026-12-19, CSC 1): the RGB -> YUV coefficients, 0 AMD VPSS (analog U / V
+// scale, CSC_MATRIX_DEFAULT), 1 BT.601 full range (JFIF), 2 BT.709 full range (3 reads back 0); taken at the
+// frame start, reset by aresetn_ctrl (the driver writes it at every stream start).
 //
 // Register window (AXI-Lite, 256 KB), as the driver uses it:
 //   0x00000 H scaler: AP_CTRL 0x00, GIE 0x04, IER 0x08, ISR 0x0C, HEIGHT 0x10, WIDTHIN 0x18, WIDTHOUT 0x20,
@@ -61,9 +66,11 @@ module d9isp_scaler #
     parameter URAM     = 1,                 // line ring in UltraRAM (else block RAM)
     parameter CSC      = 1,                 // colour conversion: 0 none, 1 RGB -> YUV 4:4:4, 2 YUV -> RGB
     parameter IN422    = 0,                 // input YUV 4:2:2 (output RGB / 4:4:4 / 4:2:2 / 4:2:0); PPC 2 or 4
+    parameter OUT422   = 0,                 // RGB in (CSC 1): also YUV 4:2:2 / 4:2:0 out (d9isp_scaler_fmt); PPC 2 or 4
     parameter MAX_OUT  = 8192,              // longest 4:2:0 output line (IN422: line buffer)
     parameter WAIT_LINES = 2,               // see d9isp_scaler_v: SOF after a frame cut short, else frame dropped
     parameter BYPASS_DEFAULT = 0,           // 1: filters bypassed out of reset (see BYPASS)
+    parameter CSC_MATRIX_DEFAULT = 0,       // CSC_MATRIX (0x00040) out of reset: 0 AMD VPSS, 1 BT.601, 2 BT.709 full
     parameter TDATA_W  = ((3 * PPC * BPC + 7) / 8) * 8,
     parameter S_TDATA_W = TDATA_W,          // input TDATA width (>= the input pixel bits, see the header)
     parameter S_TDEST_W = 1                 // input TDEST width (ignored)
@@ -124,6 +131,12 @@ wire clk = aclk_axis;
 generate if (S_TDATA_W < RWI) begin : g_stop
     d9isp_scaler_S_TDATA_W_narrower_than_the_input_pixels u_stop ();
 end endgenerate
+generate if ((IN422 || OUT422) && (PPC % 2 != 0)) begin : g_stop_ppc
+    d9isp_scaler_4_2_x_needs_an_even_PPC u_stop ();
+end endgenerate
+generate if (OUT422 && CSC != 1) begin : g_stop_csc
+    d9isp_scaler_OUT422_needs_CSC_1 u_stop ();
+end endgenerate
 
 // aresetn_ctrl comes from a PS GPIO: synchronised here
 (* ASYNC_REG = "TRUE" *) reg [1:0] rst_s = 2'b11;
@@ -161,6 +174,7 @@ reg         h_start, h_done, h_auto, h_gie, v_start, v_done, v_auto, v_gie;
 reg  [1:0]  h_ier, h_isr, v_ier, v_isr;
 reg  [15:0] h_height, h_win, h_wout, v_hin, v_width, v_hout;
 reg  [7:0]  h_cm, h_cmo, v_cm;
+reg  [1:0]  h_mat;                          // CSC_MATRIX (0x00040, own register, 2026-12-19)
 reg  [31:0] h_rate, v_rate;
 reg  [31:0] gpio_d, gpio_t;
 reg         frame_on;
@@ -183,6 +197,7 @@ always @(posedge clk) begin
         h_start <= 1'b0; h_done <= 1'b0; h_auto <= 1'b0; h_gie <= 1'b0; h_ier <= 2'd0; h_isr <= 2'd0;
         v_start <= 1'b0; v_done <= 1'b0; v_auto <= 1'b0; v_gie <= 1'b0; v_ier <= 2'd0; v_isr <= 2'd0;
         h_height <= 16'd0; h_win <= 16'd0; h_wout <= 16'd0; h_cm <= 8'd0; h_cmo <= 8'd0; h_rate <= 32'd0;
+        h_mat <= CSC_MATRIX_DEFAULT[1:0];
         v_hin <= 16'd0; v_width <= 16'd0; v_hout <= 16'd0; v_cm <= 8'd0; v_rate <= 32'd0;
         gpio_d <= 32'd0; gpio_t <= 32'd0; frame_on <= 1'b0; v_dropped <= 32'd0;
         act_bypass <= c_bypass;
@@ -212,6 +227,7 @@ always @(posedge clk) begin
             14'd10: h_cm     <= wr_data[7:0];
             14'd12: h_rate   <= wr_data;
             14'd14: h_cmo    <= wr_data[7:0];
+            14'd16: h_mat    <= (wr_data[1:0] == 2'd3) ? 2'd0 : wr_data[1:0];
             default: ;
             endcase
         end
@@ -252,6 +268,7 @@ always @(*) begin
         14'd10: rd_mux = {24'd0, h_cm};
         14'd12: rd_mux = h_rate;
         14'd14: rd_mux = {24'd0, h_cmo};
+        14'd16: rd_mux = {30'd0, h_mat};
         default: ;
         endcase
     2'd1: rd_mux = (rd_off == 14'd0) ? gpio_d : (rd_off == 14'd1) ? gpio_t : 32'd0;
@@ -335,20 +352,24 @@ endgenerate
 
 wire [TDATA_W-1:0] h_tdata;
 wire          h_tuser, h_tlast, h_eof, h_tvalid, h_tready;
-wire          cfg_csc = (CSC == 2) ? (v_cm != 8'd0 && h_cmo == 8'd0) : (v_cm == 8'd0 && h_cmo == 8'd1);
+// Off 2026-12-19 (OUT422): wire cfg_csc = (CSC == 2) ? (v_cm != 8'd0 && h_cmo == 8'd0) : (v_cm == 8'd0 && h_cmo == 8'd1);
+// CSC 1 with OUT422: RGB -> YUV for every YUV output (4:4:4 1, 4:2:2 2, 4:2:0 3), the fmt stage then subsamples
+wire          csc1_yuv = OUT422 ? (h_cmo == 8'd1 || h_cmo == 8'd2 || h_cmo == 8'd3) : (h_cmo == 8'd1);
+wire          cfg_csc = (CSC == 2) ? (v_cm != 8'd0 && h_cmo == 8'd0) : (v_cm == 8'd0 && csc1_yuv);
 d9isp_scaler_h #(.PPC(PPC), .BPC(BPC), .CSC(CSC), .TDATA_W(TDATA_W)) u_h (
     .clk(clk), .rst(dp_rst),
-    .cfg_wout(h_wout), .cfg_rate(h_rate), .cfg_csc(cfg_csc), .cfg_bypass(act_bypass),
+    .cfg_wout(h_wout), .cfg_rate(h_rate), .cfg_csc(cfg_csc), .cfg_mat(h_mat), .cfg_bypass(act_bypass),
     .cw_en(cw_h2), .cw_phase(cw_ph), .cw_pair(cw_pr), .cw_data(cw_d2),
     .i_data(u_data), .i_sof(u_sof), .i_last(u_last), .i_eol(u_eol), .i_valid(u_valid), .i_take(u_take),
     .m_tdata(h_tdata), .m_tuser(h_tuser), .m_tlast(h_tlast), .m_eof(h_eof),
     .m_tvalid(h_tvalid), .m_tready(h_tready)
 );
 
-// 4:2:2 in: the output format (4:2:2 / 4:2:0 out)
+// 4:2:2 in, or RGB in with OUT422: the output format (4:2:2 / 4:2:0 out)
 wire m_eof;
 generate
-if (IN422) begin : g_fmt
+// Off 2026-12-19 (OUT422): if (IN422) begin : g_fmt
+if (IN422 || OUT422) begin : g_fmt
     d9isp_scaler_fmt #(.PPC(PPC), .BPC(BPC), .MAX_OUT(MAX_OUT), .URAM(URAM), .TDATA_W(TDATA_W)) u_fmt (
         .clk(clk), .rst(dp_rst),
         .cfg_mode((h_cmo == 8'd2) ? 2'd1 : (h_cmo == 8'd3) ? 2'd2 : 2'd0),

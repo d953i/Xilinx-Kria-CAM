@@ -29,6 +29,9 @@
     ISP_TOP=d9isp_scaler ISP_IN422=1 python run_sim.py
                                                # the IAS0 scaler, YUV 4:2:2 in (test_scaler422.py): ISP_PPC=2/4;
                                                # ISP_S_TDATA_W=32 ISP_S_TDEST_W=10: its input bus in the design
+    ISP_TOP=d9isp_scaler ISP_OUT422=1 python run_sim.py
+                                               # RGB in, 4:2:2 / 4:2:0 out too (OUT422, the IAS1 / RPi scalers with
+                                               # d9isp_top HAS_SUB_OUT; test_scaler_out422.py): ISP_PPC=2/4
     ISP_TOP=d9isp_frmbuf_wr python run_sim.py  # frame buffer writer (test_frmbuf.py): ISP_PPC=4 ISP_BPC=10 (IAS1),
                                                # 2 / 8 (IAS0)
     ISP_TOP=d9isp_top python run_sim.py        # the whole pipeline behind one register port (test_top.py):
@@ -100,6 +103,9 @@ def main():
     elif top != "tb_d9isp":
         params["BPC"] = bpc
         tag = f"{top}_ppc{ppc}_bpc{bpc}"
+        if top == "d9isp_frmbuf_wr" and os.environ.get("ISP_ADDR_W"):    # writer address bits (default 49)
+            params["ADDR_W"] = int(os.environ["ISP_ADDR_W"])
+            tag += f"_aw{params['ADDR_W']}"
     if top == "tb_d9isp_ccm" and os.environ.get("ISP_CCM_CAL", "0") == "1":
         # a calibrated set with offsets, processing on (create_project.tcl passes the IAS1 matrix the same way)
         params.update({"BYPASS_DEFAULT": 0, "M_DEFAULT": "144'h0B78F9FAFE8EFE73070BFE820024F97A0A63",
@@ -109,6 +115,10 @@ def main():
     if in422:
         params.update({"IN422": 1, "CSC": 2})
         tag += "_422"
+    out422 = top == "d9isp_scaler" and not in422 and os.environ.get("ISP_OUT422", "0") == "1"
+    if out422:                                  # RGB in, 4:2:2 / 4:2:0 out as well (the IAS1 / RPi scalers)
+        params["OUT422"] = 1
+        tag += "_o422"
     if top == "d9isp_scaler" and os.environ.get("ISP_S_TDATA_W"):       # input bus as in the block design
         params.update({"S_TDATA_W": int(os.environ["ISP_S_TDATA_W"]),
                        "S_TDEST_W": int(os.environ.get("ISP_S_TDEST_W", "1"))})
@@ -130,7 +140,10 @@ def main():
     )
     runner.test(
         hdl_toplevel=top,
+        # Off 2026-12-19 (ISP_OUT422): test_module=os.environ.get("ISP_TEST_MODULE", "test_scaler422" if in422 else
+        #                            TESTS.get(top, "test_top" if top == "tb_d9isp_top_1clk" else "test_isp")),
         test_module=os.environ.get("ISP_TEST_MODULE", "test_scaler422" if in422 else
+                                   "test_scaler_out422" if out422 else
                                    TESTS.get(top, "test_top" if top == "tb_d9isp_top_1clk" else "test_isp")),
         test_dir=HERE,
         build_dir=build_dir,

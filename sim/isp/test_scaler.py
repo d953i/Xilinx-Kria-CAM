@@ -75,18 +75,26 @@ def scale_1d(a, n_out, axis, coef):
     return np.moveaxis(np.clip((out + 2048) >> 12, 0, PMAX), 0, axis)
 
 
-def csc(img):
+# CSC_MATRIX (H 0x40, 2026-12-19): Y coefficients (R, G, B) and the U, V scales, / 1024
+MATRICES = {0: (306, 601, 117, 504, 898),     # AMD VPSS (analog U / V scale), out of reset
+            1: (306, 601, 117, 578, 730),     # BT.601 full range (JFIF)
+            2: (218, 732, 74, 552, 650)}      # BT.709 full range
+H_CSC_MATRIX = 0x40
+
+
+def csc(img, mat=0):
+    kr, kg, kb, ku, kv = MATRICES[mat]
     g, b, r = img[..., 0], img[..., 1], img[..., 2]
-    y = (306 * r + 601 * g + 117 * b) >> 10
+    y = (kr * r + kg * g + kb * b) >> 10
     half = 1 << (BPC - 1)
-    u = np.clip(half + ((504 * (b - y)) >> 10), 0, PMAX)
-    v = np.clip(half + ((898 * (r - y)) >> 10), 0, PMAX)
+    u = np.clip(half + ((ku * (b - y)) >> 10), 0, PMAX)
+    v = np.clip(half + ((kv * (r - y)) >> 10), 0, PMAX)
     return np.stack([y, u, v], axis=-1)
 
 
-def model(img, w_out, h_out, cv, ch, yuv=False):
+def model(img, w_out, h_out, cv, ch, yuv=False, mat=0):
     out = scale_1d(scale_1d(img, h_out, 0, cv), w_out, 1, ch)
-    return csc(out) if yuv else out
+    return csc(out, mat) if yuv else out
 
 
 # ------------------------------------------------------------------------------------------------ bench
