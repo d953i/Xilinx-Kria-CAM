@@ -218,7 +218,7 @@ d9isp_csi2_lanes #(.LANES(LANES)) u_lanes (
 
 wire        ls_valid, p_valid, p_last, p_abort, fs_valid;
 wire [15:0] ls_wc;
-wire [1:0]  ls_vc, fs_vc;
+wire [1:0]  ls_vc, fs_vc, fe_vc;
 wire [31:0] p_data;
 wire [2:0]  p_n;
 wire        ev_fe, ev_lpkt, ev_ecc1, ev_ecc2, ev_crc, ev_wcc, ev_dataid, ev_gsp, ev_slbf;
@@ -233,7 +233,7 @@ d9isp_csi2_pkt u_pkt (
     .ls_valid(ls_valid), .ls_wc(ls_wc), .ls_vc(ls_vc),
     .p_valid(p_valid), .p_data(p_data), .p_n(p_n), .p_last(p_last), .p_abort(p_abort),
     .fs_valid(fs_valid), .fs_vc(fs_vc),
-    .ev_fe(ev_fe), .ev_lpkt(ev_lpkt), .ev_ecc1(ev_ecc1), .ev_ecc2(ev_ecc2), .ev_crc(ev_crc), .ev_wcc(ev_wcc),
+    .ev_fe(ev_fe), .fe_vc(fe_vc), .ev_lpkt(ev_lpkt), .ev_ecc1(ev_ecc1), .ev_ecc2(ev_ecc2), .ev_crc(ev_crc), .ev_wcc(ev_wcc),
     .ev_dataid(ev_dataid), .ev_flvl(ev_flvl), .ev_fsync(ev_fsync), .ev_gsp(ev_gsp), .gsp_word(gsp_word),
     .vc_lines(vc_lines), .vc_bytes(vc_bytes), .vc_dt(vc_dt)
 );
@@ -243,10 +243,10 @@ wire [FW-1:0] f_data;
 wire [AW:0]   wfree;
 
 d9isp_csi2_unpack #(.DT(DT), .AW(AW)) u_unpack (
-    .clk(rxbyteclkhs), .rst(brst),
+    .clk(rxbyteclkhs), .rst(brst), .en(b_en),
     .ls_valid(ls_valid), .ls_wc(ls_wc), .ls_vc(ls_vc),
     .p_valid(p_valid), .p_data(p_data), .p_n(p_n), .p_last(p_last), .p_abort(p_abort),
-    .fs_valid(fs_valid), .fs_vc(fs_vc),
+    .fs_valid(fs_valid), .fs_vc(fs_vc), .fe_valid(ev_fe), .fe_vc(fe_vc),
     .wfree(wfree), .f_wr(f_wr), .f_data(f_data), .ev_slbf(ev_slbf)
 );
 

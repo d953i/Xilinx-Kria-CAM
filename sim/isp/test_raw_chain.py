@@ -23,7 +23,8 @@ after its own flush. With the same FLUSH in both, the BNR ends the frame first a
 build, 2026-12-15: 3118 rows); a BNR FLUSH above the DPC's plus a line period keeps every frame whole, also when the
 vertical blanking is shorter than both flushes (then the next SOF ends the frame).
 
-Environment: ISP_AW (12; 11 shows the fault: the test then expects the lock-in), ISP_CHAIN (ias1, rpi).
+Environment: ISP_AW (12; 11 shows the fault at ISP_PPC 2: the test then expects the lock-in; at 4 ppc the cores'
+buffers absorb the two held rows and the frames recover, as with 2^12), ISP_CHAIN (ias1, rpi).
 """
 import os
 
@@ -35,6 +36,7 @@ import csi2_model as m
 from test_csi2rx import CCR, IER, ISR, ISR_SLBF, Bench, axil_read, axil_write
 
 AW = int(os.environ.get("ISP_AW", "12"))
+PPC = int(os.environ.get("ISP_PPC", "2"))
 CHAIN = os.environ.get("ISP_CHAIN", "ias1")
 H = 14
 if CHAIN == "rpi":
@@ -167,7 +169,7 @@ async def recovers_after_a_stall(dut):
     assert srows == brows, "the sharpening passes every row the BNR sends"
     assert rows[0] == H and not full[0], "first frame, nothing stalled"
     assert rows[1] < H and full[1], "the stall makes the receiver drop lines"
-    if AW >= 12:
+    if AW >= 12 or PPC >= 4:
         assert all(r == H for r in rows[2:]) and not any(full[2:]), "every frame after the stalled one is whole"
     else:
         assert all(r < H for r in rows[2:]) and all(full[2:]), "lock-in expected with the small line buffer"
@@ -177,7 +179,7 @@ async def recovers_after_a_stall(dut):
 async def frame_ends(dut):
     """5x5 windows in a row (DPC, BNR, sharpening): BNR FLUSH 16384 (= the DPC's) loses each frame's last two rows, 32768
     does not; the sharpening (FLUSH 98304, longer than the two before it together) keeps every frame whole"""
-    if AW < 12:                                         # any short frame locks the small line buffer in (see above)
+    if AW < 12 and PPC < 4:                             # any short frame locks the small line buffer in (see above)
         return
     b = Chain(dut)
     await b.start()

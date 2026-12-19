@@ -579,6 +579,67 @@ async def test_frame_errors(dut):
 
 
 @cocotb.test()
+async def test_lines_outside_frame(dut):
+    """review R24: lines that belong to no frame are dropped: before the first frame start, after a frame end (a frame
+    whose frame start has an uncorrectable header), and the rest of a frame the core was enabled in; every following
+    frame arrives whole, SOF on its first line."""
+    b = Bench(dut, seed=14)
+    await b.start()
+    w = 32
+
+    async def lines(n, vc=0):
+        for _ in range(n):
+            await b.send(m.long_packet(DT, vc, m.pack(DT, m.random_line(DT, w, b.rng))))
+
+    async def whole_frame():
+        exp = await b.frame(w, 3)
+        await b.drain(len(exp))
+        await ClockCycles(dut.video_aclk, 50)
+        b.check(exp)
+
+    # 1. enabled in the middle of a frame: its frame start went by while the core was off
+    await b.send(m.short_packet(m.FS, 0, 0x70))
+    await lines(2)
+    await b.enable()
+    await lines(3)
+    await b.send(m.short_packet(m.FE, 0, 0x70))
+    await ClockCycles(dut.video_aclk, 200)
+    assert not b.lines and not b.cur, f"{len(b.lines)} lines of the frame the core was enabled in"
+    await whole_frame()
+    # 2. lines between frames (after a frame end, before the next frame start), also on another VC with no frame
+    await lines(2)
+    await lines(2, vc=1)
+    await ClockCycles(dut.video_aclk, 200)
+    assert not b.lines and not b.cur, f"{len(b.lines)} lines outside a frame"
+    await whole_frame()
+    # 3. a frame start lost to a double-bit header error: the frame is not appended to the one before
+    fs = list(m.short_packet(m.FS, 0, 0x71))
+    fs[0] ^= 0x01
+    fs[1] ^= 0x10
+    await b.send(fs)
+    await lines(3)
+    await b.send(m.short_packet(m.FE, 0, 0x71))
+    await ClockCycles(dut.video_aclk, 200)
+    assert not b.lines and not b.cur, f"{len(b.lines)} lines of the frame without frame start"
+    assert await axil_read(dut, ISR) & ISR_ECC2
+    await whole_frame()
+    # 4. disabled in a frame, enabled again before the next one: the rest of that frame stays out
+    await b.send(m.short_packet(m.FS, 0, 0x72))
+    await lines(1)
+    await ClockCycles(dut.video_aclk, 100)
+    b.lines.clear()
+    await axil_write(dut, CCR, 0)
+    await ClockCycles(dut.lite_aclk, 8)
+    await lines(1)
+    await b.enable()
+    await lines(2)
+    await b.send(m.short_packet(m.FE, 0, 0x72))
+    await ClockCycles(dut.video_aclk, 200)
+    assert not b.lines and not b.cur, f"{len(b.lines)} lines after the core was disabled in the frame"
+    await whole_frame()
+
+
+@cocotb.test()
 async def test_noncontinuous_clock(dut):
     """The byte clock stops between packets."""
     b = await setup(dut, seed=9)

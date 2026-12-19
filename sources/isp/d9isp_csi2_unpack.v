@@ -27,6 +27,10 @@
 //     too, even if it fits; the frame comes out an even number of lines short, rows in the right phase.
 // ev_slbf pulses only for lines dropped for want of room.
 //
+// Lines outside a frame are dropped (review R24): out of reset, while the core is disabled and after a frame end
+// nothing is taken on a VC until its next frame start. An enable in the middle of a frame does not send the rest of
+// it without SOF, and a frame whose frame start was lost (uncorrectable header) is not appended to the one before.
+//
 // Line buffer word: {VC[1:0], SOF, EOL, pixels - 1 [1:0], pixel 3 .. pixel 0 (PXW bits each)}.
 
 module d9isp_csi2_unpack #
@@ -39,6 +43,7 @@ module d9isp_csi2_unpack #
 (
     input  wire          clk,
     input  wire          rst,
+    input  wire          en,                   // core enable
 
     input  wire          ls_valid,
     input  wire [15:0]   ls_wc,
@@ -50,6 +55,8 @@ module d9isp_csi2_unpack #
     input  wire          p_abort,
     input  wire          fs_valid,
     input  wire [1:0]    fs_vc,
+    input  wire          fe_valid,             // frame end
+    input  wire [1:0]    fe_vc,
 
     input  wire [AW:0]   wfree,                // free line buffer words
     output reg           f_wr,
@@ -67,7 +74,7 @@ reg           line_on;                         // the current line is taken
 reg           first;                           // next word is the first of the line
 reg  [1:0]    vc;
 reg  [3:0]    sof_pend;                        // per VC: frame start seen, its first line not yet taken
-reg  [3:0]    f_skip;                          // per VC: the frame's first line was dropped, drop the frame
+reg  [3:0]    f_skip;                          // per VC: no frame open, or its first line dropped: drop lines
 reg  [3:0]    f_odd;                           // per VC: an odd number of this frame's lines dropped so far
 wire          l_skip = f_skip[ls_vc];
 wire          l_odd  = f_odd[ls_vc];
@@ -125,7 +132,7 @@ always @(posedge clk) begin
         bn       <= 4'd0;
         flush    <= 1'b0;
         sof_pend <= 4'd0;
-        f_skip   <= 4'd0;
+        f_skip   <= 4'hF;
         f_odd    <= 4'd0;
     end else begin
         if (fs_valid) begin
@@ -133,6 +140,12 @@ always @(posedge clk) begin
             f_skip[fs_vc]   <= 1'b0;
             f_odd[fs_vc]    <= 1'b0;
         end
+        if (fe_valid) begin
+            sof_pend[fe_vc] <= 1'b0;
+            f_skip[fe_vc]   <= 1'b1;
+        end
+        if (!en)
+            f_skip <= 4'hF;
 
         if (ls_valid) begin
             line_on <= l_take;

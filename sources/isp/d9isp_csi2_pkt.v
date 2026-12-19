@@ -48,6 +48,7 @@ module d9isp_csi2_pkt
 
     // events (one cycle)
     output reg         ev_fe,                  // frame end
+    output reg  [1:0]  fe_vc,                  // its virtual channel
     output reg         ev_lpkt,                // long packet
     output reg         ev_ecc1,
     output reg         ev_ecc2,
@@ -194,6 +195,7 @@ always @(posedge clk) begin
                             else if (h_wc != f_num[h_vc])   ev_fsync[h_vc] <= 1'b1;
                             f_open[h_vc] <= 1'b0;
                             ev_fe <= 1'b1;
+                            fe_vc <= h_vc;
                         end
                         default: if (h_dt[3]) begin                     // generic short packet
                             ev_gsp   <= 1'b1;

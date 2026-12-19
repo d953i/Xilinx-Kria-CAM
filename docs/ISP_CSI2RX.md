@@ -131,6 +131,16 @@ before each line). With the old drop handling put back, all three fail. All 17 t
 (RAW10 PPC 1/2/4, YUV422, RAW8, RAW12, 2 lanes, byte / video clocks 200 / 450 MHz); the random test there drops
 1 to 18 whole frames and cuts line pairs from 2 to 9.
 
+**Lines outside a frame** (review R24, 2026-12-18): a line is passed on only between a frame start and a frame end of
+its VC. After the core is enabled (CCR), after a frame end, and out of reset, the lines of a VC are dropped until its
+next frame start. The cases: enabling in the middle of a frame (the rest of that frame used to come out without TUSER,
+glued to the frame before), lines between FE and FS, and a frame start lost to a double-bit ECC error (its lines are
+dropped now, not appended to the previous frame). Lines dropped this way do not set SLBF. `test_lines_outside_frame`
+runs the four cases (enable mid-frame, lines between frames also on VC1, FS with a double-bit ECC error, disable and
+enable inside a frame), each followed by a whole frame that must arrive exactly. With the old logic it fails on the
+first case (3 lines of the frame the core was enabled in). 19 tests pass in RAW10 PPC 4 / 2 lanes, RAW10 PPC 2 / 4 lanes,
+RAW12 PPC 1, YUV422; tb_raw_chain 2 of 2.
+
 Board (2026-12-07, `Kria-DUAL-AR1335_csi`, WNS +0.067 ns): normal operation unchanged: scaler A/B 27 of 29 frames
 identical to the VPSS as before, IAS1 30.01 fps with no line dropped (ISR 0x80020000), 1920x1080 colour bars
 md5 0cdabc27 on 4 of 4 frames (= AMD pipeline), IAS0 streams. Under the 10-bit 4800x3600 overload the frames that
