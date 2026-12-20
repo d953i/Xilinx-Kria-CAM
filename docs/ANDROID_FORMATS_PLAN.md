@@ -18,7 +18,7 @@ Colour: the d9ISP CSC (`d9isp_scaler_h.v`) had BT.601 luma, Y = (306 R + 601 G +
 U / V scale (504 / 898, not 578 / 730; D9ISP_PLAN P8): a BT.601 decoder shows blue ~13 % weak, red ~23 % strong.
 Android's camera stack assumes BT.601 full range (JFIF) for YCbCr_420_888 / JPEG. Since 2026-12-19 the scaler has a
 `CSC_MATRIX` register (0 AMD, 1 BT.601 full, 2 BT.709 full; ISP_SCALER.md) and the driver sets 1 (2 for
-`V4L2_YCBCR_ENC_709`). Limited range: not done (Phase 4 if the encoder needs it).
+`V4L2_YCBCR_ENC_709`). Limited range: CSC_MATRIX 3 / 4 since 2026-12-20 (open questions below).
 
 ## Plan
 
@@ -67,6 +67,8 @@ W=1 clean, both copies identical. HAL: `hardware/interfaces` 0003 ranks MJPEG < 
    (RGB24 path vs NV12), fps.
 5. **Camera HAL**: with NV12 offered, `hardware/interfaces` 0001 (RGB24 input) is no longer used by the d9ISP nodes;
    keep it as a fallback until the board test passes, then decide (comment it out in the patch list, not delete).
+   **Done 2026-12-20**: `a17_3_prep_device.sh` skips 0001 (the file stays); 0002-0006 apply without it (line
+   offsets only). RGB24-only bitstreams (before 2026-12-19) then have no colour format in Android: drop the skip.
 
 ### Phase 2: camera to encoder without CPU conversion
 
@@ -109,6 +111,17 @@ video layer is DEVICE, plane 0 scans out the VCU decoder's NV12 buffer (BT.709 l
 SurfaceFlinger 126 ms CPU/s (was 214, no RenderEngine work), 22 missed frames per run (was 38); decoders unchanged
 (AVC 32.8 / HEVC 65.7 fps); colours on the monitor checked by eye (right). 1080p on the 720p mode stays CLIENT:
 the compositor does not scale.
+Frame intervals 2026-12-20 (`Kria-TRIPLE-CAM_plc5p`, 1280x720 at 60 Hz, Next Player, 30 s H.264 High test clips (testsrc2)
+at 60 fps, 20 s measured, SurfaceFlinger timestats present-to-present of the video layer: every frame counted):
+
+| Clip | Video layer | Frames/s | 15-17 ms | 18 ms+ | 25 ms+ | Dropped | surfaceflinger CPU |
+|---|---|---|---|---|---|---|---|
+| 1080p60 | CLIENT (GPU scales) | 60 | 96.6 % | 2.2 % | 0 | 0 | 374 ms/s |
+| 720p60 | DEVICE (plane 0, NV12) | 60 | 99.6 % | 0.4 % | 0.24 % (3 x 31-33 ms) | 3 | 230 ms/s |
+
+Against the 2026-12-15 reference (all but ~2 % of the intervals under 25 ms): 1080p60 now has none of them at 25 ms
+or more (a second run: 1 of 1267), and 720p60 on the YUV plane is steady at 16-17 ms. The VCU decoder process takes
+about 200 ms CPU/s in both; the player app itself about 800 ms/s.
 
 9. **RTL**: NV12 (and NV16, YUYV / UYVY) layers, on a subset of the 8 layers (e.g. 2 video layers, a parameter
    `NYUV`), to keep DSP / LUT use down:
