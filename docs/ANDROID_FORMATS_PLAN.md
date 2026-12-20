@@ -65,6 +65,19 @@ W=1 clean, both copies identical. HAL: `hardware/interfaces` 0003 ranks MJPEG < 
    (pixel check against the RGB capture converted with the same matrix: a `kv_fbw1_ab.sh`-style A/B), 30 fps steady,
    `kv_p1_soak.sh 10 30` on Ubuntu, then the AOSP HAL: preview + still + video with NV12, CPU load before / after
    (RGB24 path vs NV12), fps.
+   **Ubuntu done 2026-12-20** (plc5p bitstream, Ubuntu SD card, d9isp.ko from `_configs_kernel`):
+   - A/B (`kv_yuv_ab.sh` on the board, `yuv_ab.py` with numpy): the XR30 capture of the same frame (10-bit scaler RGB
+     = the CSC input) through the sim model (`test_scaler.csc` MATRICES 1 / 3, `test_scaler422.down`, the 4:2:0
+     column filter, upper 8 bits) against NV12 / NV16 / YUYV / UYVY and NV12 limited range, at 1920x1080, 1280x720
+     and 640x480. IAS1 colour bars and IMX519 colour bars + PN9: **45 of 45 bit-exact** (Y and C, max difference 0).
+     XR30 word order: B in bits 29:20, R in 9:0 (the writer's XBGR order, not V4L2's XRGB2101010 description).
+   - IAS1 PN9 (AR1335 0x0600 = 4): no frames reach memory while PN9 is on. Not a d9ISP fault: the AR1335 sends its
+     PN9 link test pattern with CSI-2 data type 0x33 (user defined), same size (3120 lines of 5260 bytes); the
+     receiver (`d9isp_csi2rx`, DT 43) passes RAW10 only, so the DPC sees no frame. The IMX519 PN9 is RAW10 and
+     streams. IAS1 second pattern instead: 3 (fade-to-grey bars), **15 of 15 bit-exact** (60 in all). The sysfs
+     `status` now shows the receiver's last VC0 data type and size (`csi2 vc0 data type 0x2b, 3120 lines, ...`).
+   - `kv_p1_soak.sh 10 30` (RGB24, 3 cameras): passed, 30 start/stop cycles without failure, no receiver error bits,
+     AE requests all answered, 2724 I2C reads without failure; one "AE Request Timeout: 8" line at the log dump.
 5. **Camera HAL**: with NV12 offered, `hardware/interfaces` 0001 (RGB24 input) is no longer used by the d9ISP nodes;
    keep it as a fallback until the board test passes, then decide (comment it out in the patch list, not delete).
    **Done 2026-12-20**: `a17_3_prep_device.sh` skips 0001 (the file stays); 0002-0006 apply without it (line
@@ -81,7 +94,7 @@ Step 7: `hardware/interfaces` patch 0005 (NV12 frame -> NV12 outputs cropped / s
 libyuv CopyPlane / NV12Scale) and `external/v4l2_codec2` patch 0004 (SPS / PPS from the first 4 KB up to the first
 slice) in `_configs_zynqmp_aosp17`. On the board 2026-12-20 (same recording): HAL output thread 336 ms, encoder
 component thread 128 ms, system 47 %; the video decodes (282 frames, 1080p30) and photos (JPEG through the YU12 path)
-look right, no HAL errors. Step 8 needs Ubuntu on the board (not done).
+look right, no HAL errors. Step 8 (Ubuntu) done 2026-12-20, see below.
 
 6. **Recording path check**: Camera2 -> MediaRecorder / MediaCodec input surface -> gralloc buffer
    (IMPLEMENTATION_DEFINED with VIDEO_ENCODER usage) -> `c2.v4l2.avc.encoder`. Find what gralloc gives for that
@@ -94,6 +107,20 @@ look right, no HAL errors. Step 8 needs Ubuntu on the board (not done).
    them to gralloc) needs an own camera HAL: out of scope here, noted.
 8. **Ubuntu side, same RTL**: GStreamer `v4l2src ! video/x-raw,format=NV12 ! omxh264enc` without a CPU
    `videoconvert` from RGB; d9isp-qt shows NV12 (or keeps RGB).
+   **Done 2026-12-20** (GStreamer 1.28, `v4l2h264enc` on allegro; there is no omx): `_configs_v4l2/camera_to_h264.sh`
+   sets the d9isp source pad to 4:2:0 (0x2100) and asks v4l2src for `NV12,colorimetry=bt601` when the video node
+   lists NV12 (`RGB=1` keeps the videoconvert path). `d9isp-video.c` (both copies) keeps the colorspace SMPTE170M /
+   REC709 for YUV when asked: v4l2src failed with "does not support bt601 colorimetry" when the driver answered
+   sRGB. The recording is limited range end to end (Y 16..235, MP4 `color_range=tv`, `bt470bg`).
+
+   | Camera, 1920x1080 | Path | Frame rate | CPU (4 cores, whole run) |
+   |---|---|---|---|
+   | IAS1 | NV12 from the ISP | 30 fps (600 frames in 20.0 s) | 15 % |
+   | IAS1 | RGB + videoconvert | 4.8 fps | 77 % |
+   | IMX519 | NV12 from the ISP | 9 fps (the full-resolution sensor mode `configure_imx519_rpi.sh` sets) | 5 % |
+   | IMX519 | RGB + videoconvert | 5.0 fps | 75 % |
+
+   The MP4s decode clean (Constrained Baseline, 599 / 599 frames). d9isp-qt still shows RGB (not changed).
 
 ### Phase 3: YUV layers in the PL compositor (`kv260_plc`)
 
@@ -181,3 +208,10 @@ Open questions:
   fb_interconnect in `pb_ps_side` (alone: fb_clk +0.071 on the impl_3 flow) and `create_project.tcl` adds an M00
   register slice. `Kria-TRIPLE-CAM_plc5p` met on the default directives (ISP clock +0.205 without the build margin,
   fb_clk +0.008, WHS +0.010; the same directives gave -0.249 before) and works on the board (recording, playback).
+- IAS1 with the AR1335 PN9 test pattern: **answered 2026-12-20**, the sensor sends it as CSI-2 data type 0x33 and
+  the RAW10 receiver drops it (Phase 1 step 4 above). Nothing to change in the RTL.
+- Ubuntu with the plc5p (or any KV260_VCU) bitstream needs the AFI widths the AOSP17 `pl.scr` writes (FD615000
+  [11:8] = 0xA, FF419000 [9:8] = 0, AFIFM0-5 RD/WRCTRL [1:0] = 0) in its boot.scr before booting the kernel: the
+  QSPI Image A FSBL leaves LPD AFI at 0x200 and the VCU registers behind HPM0_LPD hang the AXI bus (all four A53 stop
+  after systemd-logind). U-Boot's hush took the `setexpr ... '&' / '|'` lines at the top level of the script, not
+  inside `setenv` macros.
