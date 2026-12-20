@@ -1716,6 +1716,9 @@ if {$::KV260_PLC} {
     create_bd_cell -type module -reference rgba2nv12 rgba2nv12
     create_bd_cell -type module -reference pl_compositor plc
     set_property CONFIG.NL $::KV260_PLC [get_bd_cells plc]
+    # YUV layers (2026-12-19): the module reference takes NYUV's default from NL's (4), not from CONFIG.NL: all
+    # layers explicitly (the converter is shared, a layer costs only its plane 1 address)
+    set_property CONFIG.NYUV $::KV260_PLC [get_bd_cells plc]
     # Off 2026-12-19 (user: MCU and rgba2nv12 to the LPD port): 3:1 SmartConnect on HPC1
     #create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:1.0 vcu_hpc1_ic
     #set_property -dict [list CONFIG.NUM_SI {3} CONFIG.NUM_MI {1} CONFIG.NUM_CLKS {1}] [get_bd_cells vcu_hpc1_ic]
