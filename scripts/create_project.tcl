@@ -1770,6 +1770,11 @@ if {$::KV260_PLC} {
     connect_bd_net $v_axi [get_bd_pins fb_interconnect/${fb_s}_ACLK]
     connect_bd_net [get_bd_pins vcu_rst/interconnect_aresetn] [get_bd_pins fb_interconnect/${fb_s}_ARESETN]
     puts stdout "PLC: VCU MCU -> fb_interconnect/${fb_s}_AXI (HPC0)"
+    # 2026-12-20: register slice on fb_interconnect M00 (Outer = at the HPC0 port). Without it the PS8's WREADY
+    # (SAXIGP0, large clock-to-out) fanned out through the crossbar to hundreds of upsizer / data FIFO enables in the
+    # couplers: the worst fb_clk paths of Kria-TRIPLE-CAM_plc5l (0.000 after phys_opt, -0.25 in another run).
+    # constraints/kv260_vcu.xdc keeps fb_interconnect next to the PS8 (pb_ps_side).
+    set_property CONFIG.M00_HAS_REGSLICE {1} [get_bd_cells fb_interconnect]
     connect_bd_intf_net [get_bd_intf_pins vcu_lite_ic/M01_AXI] [get_bd_intf_pins rgba2nv12/s_axi]
     connect_bd_intf_net [get_bd_intf_pins vcu_lite_ic/M02_AXI] [get_bd_intf_pins plc/s_axi]
 

@@ -150,3 +150,21 @@ Open questions:
 - Should IAS1 / RPi keep RGB24 as well (Ubuntu d9isp-qt, the A/B tests): yes, the formats are added, nothing taken out.
 - Full vs limited range for the encoder: Android's camera path is full range (JFIF); the VCU stream signals what
   the encoder is told. Check what `c2.v4l2.avc.encoder` writes into the VUI before choosing.
+  **Checked 2026-12-20**: the recording said `color_range=tv` (limited, BT.601) while Y spanned 0..255: the VCU
+  driver (allegro) writes the VUI from the raw queue's colour fields, `c2.v4l2` sets none (default = limited), and
+  the camera's preview / video streams have dataspace 0, which SurfaceFlinger / RenderEngine and Codec2 treat as
+  limited range too. Fix (user's choice): the d9ISP gives limited range (scaler CSC_MATRIX 3 / 4, INFO [27]), the
+  driver when asked (`V4L2_QUANTIZATION_LIM_RANGE`), the camera HAL asks (`hardware/interfaces` 0006) and makes the
+  JPEG (and CPU-read YUV outputs) from a full range copy. Sims bit-exact; build `Kria-TRIPLE-CAM_plc5l`.
+  The HAL must set a valid colorspace (sRGB) and, single-planar, `priv = V4L2_PIX_FMT_PRIV_MAGIC`: the V4L2 core
+  otherwise drops the quantization. Build: impl_1 missed timing (CLB 98.5 %, placement variance; utilization as
+  plc5y), the AltSpreadLogic_high placement plus a post-route phys_opt met it (ISP clock +0.142 without the 0.20
+  build margin, fb_clk 0.000, WHS +0.004). **On the board 2026-12-20**: HAL "YUV limited range" for IMX519 and IAS1;
+  raw d9ISP NV12 Y 16..84 (mean 30.0) vs full range 0..83 (mean 16.2) on the same dark scene; recording flagged
+  `tv`, decoded Y mean 27 (rare dips below 16 are coding noise); the photo is full range (`pc`, Y from 0); the 720p
+  video layer stays DEVICE. Old bitstreams: the driver answers full range and the HAL keeps the JFIF path.
+  Timing follow-up 2026-12-20: the worst fb_clk paths ran from the PS8 HPC0 port (WREADY) into fb_interconnect couplers
+  that the placer had put in X0Y0, a region away from the PS8 interface. `constraints/kv260_vcu.xdc` now keeps
+  fb_interconnect in `pb_ps_side` (alone: fb_clk +0.071 on the impl_3 flow) and `create_project.tcl` adds an M00
+  register slice. `Kria-TRIPLE-CAM_plc5p` met on the default directives (ISP clock +0.205 without the build margin,
+  fb_clk +0.008, WHS +0.010; the same directives gave -0.249 before) and works on the board (recording, playback).
