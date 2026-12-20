@@ -464,6 +464,7 @@ async def regs(dut):
     assert bool(cfg >> 16 & 1) == FULL and bool(cfg >> 21 & 1) == FULL
     assert cfg >> 23 & 1, "HAS_SUB_OUT (4:2:2 / 4:2:0 out) not reported"
     assert (cfg >> 24) & 7 == (7 if CFG == "async" else 0)
+    assert cfg >> 27 & 1, "limited range CSC_MATRIX 3 / 4 (2026-12-20) not reported"
     v, r = await t.rd(INFO + 0x10, resp=True)
     assert (v, r) == (0, OKAY), "register port timeouts set"
     v, r = await t.rd(INFO + 0x14, resp=True)
@@ -556,12 +557,14 @@ async def frames(dut):
         assert isr & 0x0000_3FFF == 0, f"receiver errors: ISR {isr:#x}"
 
 
-def nv12_model(rgb, h):
-    """(2026-12-19) demosaic RGB [h][w][3] (R, G, B) -> scaler 1:1 YUV, CSC_MATRIX 1 (BT.601 full range) -> 4:2:0
-    -> writer NV12 (the upper 8 bits): Y plane [h][w], UV plane [(h+1)//2][w] (U on even, V on odd bytes)"""
+def nv12_model(rgb, h, mat=1):
+    """(2026-12-19) demosaic RGB [h][w][3] (R, G, B) -> scaler 1:1 YUV, CSC_MATRIX mat (1 BT.601 full range, 3 BT.601
+    limited range) -> 4:2:0 -> writer NV12 (the upper 8 bits): Y plane [h][w], UV plane [(h+1)//2][w] (U on even, V
+    on odd bytes)"""
     import test_scaler as ts
     import test_scaler422 as t4
-    yuv = ts.csc(np.stack([rgb[..., 1], rgb[..., 2], rgb[..., 0]], axis=-1), 1)     # G, B, R; BT.601 full range
+    # Off 2026-12-20 (mat): yuv = ts.csc(np.stack([rgb[..., 1], rgb[..., 2], rgb[..., 0]], axis=-1), 1)
+    yuv = ts.csc(np.stack([rgb[..., 1], rgb[..., 2], rgb[..., 0]], axis=-1), mat)   # G, B, R
     Y, U, V = yuv[..., 0], yuv[..., 1], yuv[..., 2]
     w = Y.shape[1]
     c = np.empty((h, w), dtype=np.int64)
@@ -588,11 +591,15 @@ async def nv12_frames(dut):
     await t.setup(w, h, bayer, addr, stride, fmt=19, addr2=addr2, cmo=3)
     await t.wr_ok(SC_H + 0x40, 1)                       # CSC_MATRIX BT.601 full range, as the driver sets it
     rng = np.random.default_rng(19)
-    for k in range(2):
+    # Off 2026-12-20 (frame 2: CSC_MATRIX 3, BT.601 limited range, taken at its frame start): for k in range(2):
+    for k in range(3):
         raw = rng.integers(0, 1 << 10, size=(h, w)).astype(np.int64)
-        if k == 1:
+        if k >= 1:
             raw[:, :] = np.clip(raw // 4 + np.arange(w)[None, :] * 12, 0, PMAX)
-        wy, wuv = nv12_model(demosaic(raw, bayer), h)
+        mat = 3 if k == 2 else 1
+        if k == 2:
+            await t.wr_ok(SC_H + 0x40, 3)
+        wy, wuv = nv12_model(demosaic(raw, bayer), h, mat)
         t.mem[:] = bytearray([FILL]) * MEM
         await t.send_ppi(raw)
         for _ in range(4000):
@@ -613,7 +620,7 @@ async def nv12_frames(dut):
                     f"NV12 frame {k} {name} line {y}: padding written"
             end = base + want.shape[0] * stride
             assert all(b == FILL for b in t.mem[end:end + 64]), f"NV12 frame {k} {name}: written past the plane"
-        dut._log.info(f"{CFG} NV12 frame {k}: {w}x{h} bit-exact")
+        dut._log.info(f"{CFG} NV12 frame {k} (CSC_MATRIX {mat}): {w}x{h} bit-exact, Y {wy.min()}..{wy.max()}")
 
 
 @cocotb.test()

@@ -88,6 +88,14 @@ upscale table is {0, 0, 4096, 0, 0, 0}, so this is the scaler's input) and at 19
   | 0 AMD VPSS | 306, 601, 117 | 504 | 898 |
   | 1 BT.601 full range (JFIF; Android's camera NV12 / YCbCr_420_888) | 306, 601, 117 | 578 | 730 |
   | 2 BT.709 full range | 218, 732, 74 | 552 | 650 |
+  | 3 BT.601 limited range (2026-12-20) | 306, 601, 117, then Y scaled | 506 (BPC 10) / 508 (BPC 8) | 640 / 642 |
+  | 4 BT.709 limited range (2026-12-20) | 218, 732, 74, then Y scaled | 483 / 485 | 570 / 571 |
+
+  Limited range (sets 3 / 4; `d9isp_top` INFO [27]): U / V from the full-range Y as above with the scales x 896 /
+  1023 (BPC 10) or 224 / 255 (BPC 8), rounded from the exact BT values; Y_lim = (Y x KYL + 2^11) >> 12 + 16 x 2^(BPC-8)
+  with KYL 3507 (876 / 1023) or 3518 (219 / 255): black 64 / 16, white 940 / 235, one more DSP per lane (Y path, same
+  latency). Within 1.6 codes of the floating-point BT.601 / BT.709 limited range formulas at 10 bits. Android's
+  preview / video NV12 (dataspace unknown) is shown and encoded as limited range, so the camera HAL asks for it.
 
 - **RGB in, 4:2:2 / 4:2:0 out** (`OUT422`, 2026-12-19; `d9isp_top` `HAS_SUB_OUT`, the IAS1 and RPi pipelines): the
   4:4:4 -> 4:2:2 / 4:2:0 stage of the IAS0 path below (`d9isp_scaler_fmt`) after the RGB -> YUV conversion, for
@@ -231,7 +239,7 @@ schedule for the HLS core; d9isp_scaler derives it from PIXELRATE and ignores th
 | 0x00028 | H COLORMODE | stored only |
 | 0x00030 | H PIXELRATE | WIDTHIN x 65536 / WIDTHOUT |
 | 0x00038 | H COLORMODEOUT | 1 (YUV 4:4:4) with V COLORMODE 0 (RGB): colour conversion on; with `OUT422` also 2 (4:2:2) and 3 (4:2:0), converted and subsampled |
-| 0x00040 | H CSC_MATRIX | own addition (2026-12-19): RGB -> YUV coefficients, 0 AMD VPSS (out of reset, `CSC_MATRIX_DEFAULT`), 1 BT.601 full range, 2 BT.709 full range; 3 is taken as 0. Taken at each frame start; reset by `aresetn_ctrl` (the driver writes it at every stream on) |
+| 0x00040 | H CSC_MATRIX | own addition (2026-12-19): RGB -> YUV coefficients, 0 AMD VPSS (out of reset, `CSC_MATRIX_DEFAULT`), 1 BT.601 full range, 2 BT.709 full range, 3 BT.601 limited range, 4 BT.709 limited range (2026-12-20); 5..7 are taken as 0 (before 2026-12-20 two bits, 3 taken as 0). Taken at each frame start; reset by `aresetn_ctrl` (the driver writes it at every stream on) |
 | 0x00800 | H coefficients | 64 phases x 3 words, word 3 x phase + j = {tap 2j+1, tap 2j}, signed 16 bits, write only |
 | 0x04000 | H phase table | accepted and ignored |
 | 0x10000 | GPIO DATA | [0] video in (frames may start), [1] IP AXIS (0 holds the stream part in reset); read back |

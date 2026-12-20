@@ -31,8 +31,9 @@
 // OUT422 = 1 (2026-12-19, CSC 1, RGB in: NV12 / NV16 / YUYV / UYVY for the IAS1 and RPi pipelines): d9isp_scaler_fmt
 // after the RGB -> YUV conversion too; COLORMODEOUT 1 / 2 / 3 = YUV 4:4:4 / 4:2:2 / 4:2:0 out, all converted.
 // CSC_MATRIX (0x00040, own register, 2026-12-19, CSC 1): the RGB -> YUV coefficients, 0 AMD VPSS (analog U / V
-// scale, CSC_MATRIX_DEFAULT), 1 BT.601 full range (JFIF), 2 BT.709 full range (3 reads back 0); taken at the
-// frame start, reset by aresetn_ctrl (the driver writes it at every stream start).
+// scale, CSC_MATRIX_DEFAULT), 1 BT.601 full range (JFIF), 2 BT.709 full range, 3 BT.601 limited range, 4 BT.709
+// limited range (2026-12-20; 5..7 read back 0); taken at the frame start, reset by aresetn_ctrl (the driver writes it
+// at every stream start).
 //
 // Register window (AXI-Lite, 256 KB), as the driver uses it:
 //   0x00000 H scaler: AP_CTRL 0x00, GIE 0x04, IER 0x08, ISR 0x0C, HEIGHT 0x10, WIDTHIN 0x18, WIDTHOUT 0x20,
@@ -174,7 +175,8 @@ reg         h_start, h_done, h_auto, h_gie, v_start, v_done, v_auto, v_gie;
 reg  [1:0]  h_ier, h_isr, v_ier, v_isr;
 reg  [15:0] h_height, h_win, h_wout, v_hin, v_width, v_hout;
 reg  [7:0]  h_cm, h_cmo, v_cm;
-reg  [1:0]  h_mat;                          // CSC_MATRIX (0x00040, own register, 2026-12-19)
+// Off 2026-12-20 (limited range sets 3 / 4): reg  [1:0]  h_mat;
+reg  [2:0]  h_mat;                          // CSC_MATRIX (0x00040, own register, 2026-12-19)
 reg  [31:0] h_rate, v_rate;
 reg  [31:0] gpio_d, gpio_t;
 reg         frame_on;
@@ -197,7 +199,7 @@ always @(posedge clk) begin
         h_start <= 1'b0; h_done <= 1'b0; h_auto <= 1'b0; h_gie <= 1'b0; h_ier <= 2'd0; h_isr <= 2'd0;
         v_start <= 1'b0; v_done <= 1'b0; v_auto <= 1'b0; v_gie <= 1'b0; v_ier <= 2'd0; v_isr <= 2'd0;
         h_height <= 16'd0; h_win <= 16'd0; h_wout <= 16'd0; h_cm <= 8'd0; h_cmo <= 8'd0; h_rate <= 32'd0;
-        h_mat <= CSC_MATRIX_DEFAULT[1:0];
+        h_mat <= CSC_MATRIX_DEFAULT[2:0];
         v_hin <= 16'd0; v_width <= 16'd0; v_hout <= 16'd0; v_cm <= 8'd0; v_rate <= 32'd0;
         gpio_d <= 32'd0; gpio_t <= 32'd0; frame_on <= 1'b0; v_dropped <= 32'd0;
         act_bypass <= c_bypass;
@@ -227,7 +229,8 @@ always @(posedge clk) begin
             14'd10: h_cm     <= wr_data[7:0];
             14'd12: h_rate   <= wr_data;
             14'd14: h_cmo    <= wr_data[7:0];
-            14'd16: h_mat    <= (wr_data[1:0] == 2'd3) ? 2'd0 : wr_data[1:0];
+            // Off 2026-12-20: 14'd16: h_mat    <= (wr_data[1:0] == 2'd3) ? 2'd0 : wr_data[1:0];
+            14'd16: h_mat    <= (wr_data[2:0] > 3'd4) ? 3'd0 : wr_data[2:0];
             default: ;
             endcase
         end
@@ -268,7 +271,7 @@ always @(*) begin
         14'd10: rd_mux = {24'd0, h_cm};
         14'd12: rd_mux = h_rate;
         14'd14: rd_mux = {24'd0, h_cmo};
-        14'd16: rd_mux = {30'd0, h_mat};
+        14'd16: rd_mux = {29'd0, h_mat};
         default: ;
         endcase
     2'd1: rd_mux = (rd_off == 14'd0) ? gpio_d : (rd_off == 14'd1) ? gpio_t : 32'd0;

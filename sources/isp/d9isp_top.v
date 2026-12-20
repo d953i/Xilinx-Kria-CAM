@@ -305,8 +305,9 @@ always @(*) begin
     6'd1:    info_rd = 32'h00010000;
     // [3:0] PPC, [11:8] OBPC, [14:12] LANES, [15] URAM, [16] receiver, [17] DPC, [18] LSC, [19] BNR,
     // [20] sharpening, [21] writer, [22] XR30, [23] 4:2:2 / 4:2:0 out (2026-12-19), [24] ISP_ASYNC, [25] MEM_ASYNC,
-    // [26] MEM_LITE_ASYNC
-    6'd2:    info_rd = {5'd0, MEM_LITE_ASYNC[0], MEM_ASYNC[0], ISP_ASYNC[0],
+    // [26] MEM_LITE_ASYNC, [27] CSC_MATRIX 3 / 4 = limited range (2026-12-20; always in this version)
+    // Off 2026-12-20 (bit 27): 6'd2:    info_rd = {5'd0, MEM_LITE_ASYNC[0], MEM_ASYNC[0], ISP_ASYNC[0],
+    6'd2:    info_rd = {4'd0, 1'b1, MEM_LITE_ASYNC[0], MEM_ASYNC[0], ISP_ASYNC[0],
                         HAS_SUB_OUT[0], HAS_RGBX10[0], HAS_FRMBUF[0], HAS_SHARP[0], HAS_BNR[0], HAS_LSC[0], HAS_DPC[0],
                         HAS_CSI2RX[0], URAM[0], LANES[2:0], OBPC[3:0], 4'd0, PPC[3:0]};
     6'd3:    info_rd = MAX_COLS;

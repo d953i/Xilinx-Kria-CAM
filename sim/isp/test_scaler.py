@@ -78,7 +78,11 @@ def scale_1d(a, n_out, axis, coef):
 # CSC_MATRIX (H 0x40, 2026-12-19): Y coefficients (R, G, B) and the U, V scales, / 1024
 MATRICES = {0: (306, 601, 117, 504, 898),     # AMD VPSS (analog U / V scale), out of reset
             1: (306, 601, 117, 578, 730),     # BT.601 full range (JFIF)
-            2: (218, 732, 74, 552, 650)}      # BT.709 full range
+            2: (218, 732, 74, 552, 650),      # BT.709 full range
+            # limited range (2026-12-20): U / V scales x 224 / 255 (BPC 8) or 896 / 1023 (BPC 10), Y below
+            3: (306, 601, 117) + ((506, 640) if BPC == 10 else (508, 642)),     # BT.601 limited range
+            4: (218, 732, 74) + ((483, 570) if BPC == 10 else (485, 571))}      # BT.709 limited range
+KYL = 3507 if BPC == 10 else 3518             # limited Y = (Y * KYL + 2048) >> 12 + 16 << (BPC - 8)
 H_CSC_MATRIX = 0x40
 
 
@@ -89,6 +93,8 @@ def csc(img, mat=0):
     half = 1 << (BPC - 1)
     u = np.clip(half + ((ku * (b - y)) >> 10), 0, PMAX)
     v = np.clip(half + ((kv * (r - y)) >> 10), 0, PMAX)
+    if mat in (3, 4):
+        y = ((y * KYL + 2048) >> 12) + (16 << (BPC - 8))
     return np.stack([y, u, v], axis=-1)
 
 

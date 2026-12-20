@@ -91,18 +91,20 @@ async def regs_and_identity(dut):
 
 @cocotb.test()
 async def matrices(dut):
-    """CSC_MATRIX 0 / 1 / 2 / 3 (3 reads back 0) in every YUV mode, random and saturated colours (U / V clamps)"""
+    """CSC_MATRIX 0..4 (5..7 read back 0) in every YUV mode, random and saturated colours (U / V clamps)"""
     b = await new_bench(dut)
     lz = lanczos_table()
     rng = np.random.default_rng(17)
-    for v, want in ((1, 1), (2, 2), (3, 0), (0, 0)):
+    # Off 2026-12-20 (limited range sets 3 / 4): for v, want in ((1, 1), (2, 2), (3, 0), (0, 0)):
+    for v, want in ((1, 1), (2, 2), (3, 3), (4, 4), (5, 0), (7, 0), (0, 0)):
         await axil_write(dut, H_BASE + ts.H_CSC_MATRIX, v)
         assert await axil_read(dut, H_BASE + ts.H_CSC_MATRIX) == want, f"CSC_MATRIX {v}"
     sat = np.zeros((6, 32, 3), dtype=np.int64)          # G, B, R: primaries, secondaries, white, black
     for i, (g, bl, r) in enumerate(((0, 0, 1), (1, 0, 0), (0, 1, 0), (1, 1, 0), (0, 1, 1), (1, 0, 1))):
         sat[i, :16] = (g * PMAX, bl * PMAX, r * PMAX)
         sat[i, 16:] = PMAX if i % 2 else 0
-    for mat in (0, 1, 2):
+    # Off 2026-12-20 (limited range sets 3 / 4): for mat in (0, 1, 2):
+    for mat in (0, 1, 2, 3, 4):
         for mode in (YUV444, YUV422, YUV420):
             await configure(dut, 32, 6, 32, 6, mode, lz, lz, mat=mat)
             await run_frame(b, sat, 32, 6, lz, lz, mode, "saturated", mat)

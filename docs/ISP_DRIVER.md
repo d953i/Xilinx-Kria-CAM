@@ -28,7 +28,9 @@ camera HALs pick NV12), RGB24, BGR24, BGRX32, XBGR32, XBGR30 (10-bit build only)
 code; stride aligned to 16 bytes; NV12 / NV16 one buffer, the UV plane right after the Y plane (same stride, the
 writer's second address); 4:2:x sizes even. YUV is full range, BT.601 (`V4L2_YCBCR_ENC_601`) unless the format asks
 for `V4L2_YCBCR_ENC_709`: the driver sets the scaler's CSC_MATRIX (ISP_SCALER.md) at every stream on (2026-12-19;
-before, YUV used AMD's analog U / V scale, and bitstreams without CSC_MATRIX still do). The default format stays
+before, YUV used AMD's analog U / V scale, and bitstreams without CSC_MATRIX still do). Limited range when the format
+asks for `V4L2_QUANTIZATION_LIM_RANGE` and the bitstream has it (INFO [27], CSC_MATRIX 3 / 4, 2026-12-20; the Android
+camera HAL asks for it); otherwise the driver answers `V4L2_QUANTIZATION_FULL_RANGE`. The default format stays
 RGB24. Streaming starts the blocks in AMD's order (scaler, gamma, demosaic, receiver), then the
 sensor. The driver programs the writer itself (vb2 dma-contig, ping-pong on its ready/done interrupts); when no
 buffer is queued the next frame overwrites the last one, which is counted as dropped, so the sensor never stalls.
