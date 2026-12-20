@@ -70,6 +70,17 @@ W=1 clean, both copies identical. HAL: `hardware/interfaces` 0003 ranks MJPEG < 
 
 ### Phase 2: camera to encoder without CPU conversion
 
+**Status 2026-12-19**: step 6 measured on the KV260 (Open Camera, IMX519 1080p30 recording + 720p preview: Camera
+API1 / MediaRecorder CameraSource, recording stream 1920x1080 YCbCr_420_888 = NV12 on minigbm, `c2.v4l2.avc.encoder`
+surface input). CPU per second: camera HAL output thread 500 ms (NV12 -> I420 of the frame, I420 -> NV12 per output,
+scale for the preview), encoder component thread 414 ms (75 % in `NalParser::locateNextNal`: the SPS / PPS cache
+scanned every whole frame byte by byte in the uncached VCU output buffer, not a pixel copy), system 57 % of 4 cores.
+Step 7: `hardware/interfaces` patch 0005 (NV12 frame -> NV12 outputs cropped / scaled straight from the V4L2 buffer,
+libyuv CopyPlane / NV12Scale) and `external/v4l2_codec2` patch 0004 (SPS / PPS from the first 4 KB up to the first
+slice) in `_configs_zynqmp_aosp17`. On the board 2026-12-20 (same recording): HAL output thread 336 ms, encoder
+component thread 128 ms, system 47 %; the video decodes (282 frames, 1080p30) and photos (JPEG through the YU12 path)
+look right, no HAL errors. Step 8 needs Ubuntu on the board (not done).
+
 6. **Recording path check**: Camera2 -> MediaRecorder / MediaCodec input surface -> gralloc buffer
    (IMPLEMENTATION_DEFINED with VIDEO_ENCODER usage) -> `c2.v4l2.avc.encoder`. Find what gralloc gives for that
    usage (must be NV12, physically contiguous / dma-heap so the encoder can import it) and how many copies the
@@ -83,6 +94,21 @@ W=1 clean, both copies identical. HAL: `hardware/interfaces` 0003 ranks MJPEG < 
    `videoconvert` from RGB; d9isp-qt shows NV12 (or keeps RGB).
 
 ### Phase 3: YUV layers in the PL compositor (`kv260_plc`)
+
+**Status 2026-12-19**: step 9 RTL done in sim (`sources/display/pl_compositor.v`, `sources/display/sim`): one
+shared converter on the aclk side, so every layer can take YUV (`NYUV` = `NL` by default, CONFIG[7:4]); NV12 / NV21 /
+NV16 / NV61 / YUYV / YVYU / UYVY / VYUY, BT.601 / BT.709, limited / full (Q12, within 1 of floating point); Verilator
+bit-exact for NL 4 / 5 / 8 and NYUV 1, negative controls fail. Converter 4 pixels per aclk, R held meanwhile (RREADY).
+Step 10 driver done (compiles W=1; old cores report NYUV 0 and keep RGB only; on the board with the old bitstream
+2026-12-20, home layers stay DEVICE). Before (old bitstream): Next Player, HEVC 1080p30, the video layer is CLIENT
+(GPU), SurfaceFlinger 332 ms CPU/s, about 8 missed frames/s. OOC NL 5: WNS +0.135 ns, +1.1k LUT, +1.2k FF, +2 BRAM,
++12 DSP. Full build `Kria-TRIPLE-CAM_plc5y` (NL 5, NYUV 4: the block design's module reference took NYUV's
+own default; `create_project.tcl` now sets `CONFIG.NYUV`): WNS +0.040 ns, WHS +0.002 ns, LUT 73.6k (62.8 %, +1.3k),
+CLB 98.3 %, BRAM 63.9 %, DSP 34.9 %. On the board 2026-12-20 (kernel #29): step 11 done: the 720p H.264 clip's
+video layer is DEVICE, plane 0 scans out the VCU decoder's NV12 buffer (BT.709 limited from the stream),
+SurfaceFlinger 126 ms CPU/s (was 214, no RenderEngine work), 22 missed frames per run (was 38); decoders unchanged
+(AVC 32.8 / HEVC 65.7 fps); colours on the monitor checked by eye (right). 1080p on the 720p mode stays CLIENT:
+the compositor does not scale.
 
 9. **RTL**: NV12 (and NV16, YUYV / UYVY) layers, on a subset of the 8 layers (e.g. 2 video layers, a parameter
    `NYUV`), to keep DSP / LUT use down:
