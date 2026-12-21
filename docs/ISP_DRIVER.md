@@ -96,13 +96,13 @@ The CCM defaults are read from the hardware (the calibrated reset values, `ISP_C
 | ioctl | |
 |---|---|
 | `D9ISP_IOC_G_INFO` | ID, version, configuration word, pixels per clock, output bits, lanes, MAX_COLS, blocks present, sensor |
-| `D9ISP_IOC_G_STATUS` | one snapshot of every block: receiver counters and errors, DPC hot/cold counts, AWB gains and means, AE mean/exposure/sensor requests, CCM in effect, frames and drops, bypass requested / in effect |
+| `D9ISP_IOC_G_STATUS` | one snapshot of every block: receiver counters and errors, DPC hot/cold counts, AWB gains and means, AE mean/exposure/sensor requests, CCM in effect, frames and drops, bypass requested / in effect; since 2026-12-20 also the AE mean after the digital gain (`ae_mean_out`) and the frame writer status (P5: `fb_status`, `fb_last`, `fb_stall`, `fb_errors`, `fb_overflows`; `D9ISP_FB_ST_*` bits) |
 | `D9ISP_IOC_S/G_BYPASS` | bypass of several blocks at once (mask + state) |
-| `D9ISP_IOC_S/G_LSC` | lens shading table 4 x 32 x 32 (4.12), cell size, black level; loaded while streaming (the block is bypassed for the write) |
+| `D9ISP_IOC_S/G_LSC` | lens shading table 4 x 32 x 32 (4.12), cell size, black level; loaded while streaming (cores before P10: the block is bypassed for the write; since P10, 2026-12-20, LSC STATUS bit 3: the table goes to the shadow bank and takes effect at the next frame start, no bypass) |
 | `D9ISP_IOC_S/G_BNR` | noise reduction weight / scale tables (raw; the model controls are then ignored until an `S_BNR` with `raw = D9ISP_BNR_MODEL`) |
 | `D9ISP_IOC_S/G_GAMMA_LUT` | three 1024-entry curves |
 | `D9ISP_IOC_REG_READ/WRITE` | registers of the pipeline's window (`CAP_SYS_ADMIN`; absent blocks refused) |
-| `D9ISP_IOC_CLR_ERRORS` | clear the receiver's error counters |
+| `D9ISP_IOC_CLR_ERRORS` | clear the receiver's error counters and (2026-12-20) the frame writer's STATUS |
 
 `_build_scripts/_configs_v4l2/d9isp-ctl.c` wraps them (built on the board: `gcc -O2 -I <uapi dir> -o d9isp-ctl
 d9isp-ctl.c`):

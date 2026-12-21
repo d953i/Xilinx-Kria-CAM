@@ -36,6 +36,37 @@ Not built, not on the board.
 Writer R12 / R13, same day: two new tests, each failing with its fix reverted; then `test_frmbuf` PPC 4 / BPC 10 and
 PPC 2 / BPC 8 (11 tests each) and `test_top` async / sync / min, all pass (28 tests). Not built, not on the board.
 
+**Board, 2026-12-20** (`Kria-TRIPLE-CAM_plc5p`, which contains the step 3 RTL, commits 7c1cfee..9da08ee; driver
+D1-D11; `kv_review_step1.sh`, IAS1 + IMX519): first start after the module load 30 frames each, sequence from 0, no
+gap, dropped 0 (D1); STREAMOFF 54 ms IAS1 / 16 ms IMX519, was 250 ms (D2); unbind while streaming 66 / 59 ms, the
+streamer gets EINVAL, rebind and stream again (D3, D5, D9, D10); register timeouts 0, CSI-2 errors 0. Steps 1 and 3
+are confirmed on the board. The same test passes with the step 5 driver (writer status, AE defaults, LSC shadow
+check) on this bitstream: the new writer registers read 0 there, old LSC cores report no shadow table, so the driver
+works with both.
+
+Step 4 (P1, P5, P10), 2026-12-20, Verilator + cocotb on vmapache14, each new test failing on the RTL without its
+change: P1 `row_count_end` (DPC PPC 1 / 2 / 4); P5 `overflow_cut` (`test_frmbuf` PPC 4 / BPC 10 and PPC 2 / BPC 8, 13
+tests each); P10 `shadow_tables` (`test_gamma` PPC 2 / 4, 9 tests each) and `shadow_table` (`test_lsc` PPC 1 / 2 / 4, 7
+tests each; the old RTL gives a torn frame: 6565 / 9597 pixels of the frame during the load differ). Regression:
+`test_dpc` (16) and `test_bnr` (12) at PPC 1 / 2 / 4, `test_sharp` PPC 2 / 4, `test_raw_chain` IAS1 PPC 4 / RPi PPC 2,
+`test_top` PPC 4, all pass. Expectations changed by P1: `back_to_back` with FLUSH 0 (DPC, BNR) now gets the last
+frame whole, `test_raw_chain frame_ends` loses rows in the first frame only. Bitstream `Kria-TRIPLE-CAM_plc5p_rv4`.
+
+Board, 2026-12-20, `Kria-TRIPLE-CAM_plc5p_rv4` (plc5p + P1 / P5 / P10, Vivado 2025.2): WNS +0.063 ns (writer AW
+valid into the `fb_interconnect` arbiter at 333 MHz; plc5p +0.008), WHS +0.009 ns; LUT 74633 (63.7 %, +880), CLB
+98.07 % (+0.25 %), BRAM 99 / 144 (+7: gamma banks, LSC 2048-deep grids), URAM 43, DSP 439 (unchanged). On the KV260
+(Ubuntu SD, BITSTREAM.BIN md5 e9e7771e, d9isp.ko 05fbba44): `kv_review_step1.sh` passes as on plc5p (first start
+from sequence 0, STREAMOFF 55 / 16 ms, unbind 71 / 62 ms and rebind, 0 timeouts, 0 CSI-2 errors). P10: four LSC
+(flat / saved) and gamma reloads while streaming, IAS1 4208x3120 and IMX519 1920x1080, 240 frames each, no gap, no
+drop, no bypass during the load; LSC STATUS 0xC (shadow + waiting) right after a load, 0x9 after the next frame
+start; gamma TABLES toggles 0x00 / 0x07; the LSC table reads back unchanged. P5: LAST reports the output height
+(1080, 3120, 3496 lines); no stall was seen (longest 0 clocks even with STALL_MAX 2, and in the soak at 13 MP raw
+1.18 GB/s), so the cut path is verified in simulation only. Soak `kv_p1_soak.sh 10 30`: ias1 18000 / rpi 5400 /
+ias0 5160 frames (as plc5p), 30 start / stop cycles without failure, I2C 0 failed, writer errors 0; DPC / BNR /
+sharpening late 0. Found on the board: the S_BYPASS and S_LSC ioctls deadlocked (`v4l2_ctrl_find()` under
+`isp->lock`, which is also the control handler's lock; present since the unified driver, the GUI uses controls);
+fixed, the controls are now found before the lock is taken.
+
 No defect was found in the normal image path. The defects are in the driver's start / stop / unbind handling, in the
 auto exposure loop, in the frame writer's stop and error paths, and in robustness against irregular input.
 
@@ -87,9 +118,9 @@ auto exposure loop, in the frame writer's stop and error paths, and in robustnes
 | R3 | **fixed** 2026-12-18 (simulation) | Highlight protection without hysteresis: a scene just over `COUNT >> SAT_SHIFT` alternates -E/8 and +(E_tgt - E): brightness breathing, a steady stream of sensor requests. | `d9isp_ae.v:543`, `:687`, `:744` | lower threshold COUNT >> (SAT_SHIFT + 1): over it E does not increase (F_SAT), and a scene darker than TARGET held there counts as CONVERGED (no update). Over the upper one the 7/8 back-off as before. Test `test_ae_highlight_hysteresis` (24 graded highlights, thresholds 12 / 6 pixels): stops at 7 saturated, no request in 24 frames; the old RTL made 8 requests in those frames. Trade-off: such a scene settles darker (MEAN_OUT 212 of 256 in the test) |
 | R4 | **fixed** 2026-12-18 (simulation) | Clamped lines in APPLY are not compensated: the residual gain corrects the analog rounding only, the output stays at TARGET x L_applied / L_requested. | `d9isp_ae.v:855`, `:862-865` | new state F_DG3: G = E / lines recomputed with the lines in effect (driver answer, lapse or unchanged) before the analog / digital split. Test `test_ae_answer_clamped` (answers clamped to 1500 of 2000: dgain 1.42, mean 258.8 of 256) |
 | R29 | **fixed** 2026-12-18 (simulation) | Found with R4: **after a SYNC in auto mode the AE did not request its lines again** when its next split equalled its last request (e.g. at the 2000-line limit, sensor set to 1500 by hand): the sensor kept the synced lines with a digital gain computed for the requested ones, the output ~25 % dark. | `d9isp_ae.v` SYNC handling | a SYNC in auto mode (no request pending) also sets the last request to the synced values. Test `test_ae_sync_at_limit` (back to 2000 lines, dgain 2.14, mean 260.0) |
-| R5 | reported | Driver never answers: REQ_TMO = 0 waits in F_REQW for ever (MEAN, CONVERGED frozen); REQ_TMO > 0 lets every request lapse "as applied", E winds to its clamp, the image stays dark. | `d9isp_ae.v:610`, `:837-841`, `:861` | minimum timeout; after N lapses fall back to digital gain only |
+| R5 | mitigated in the driver 2026-12-20 | Driver never answers: REQ_TMO = 0 waits in F_REQW for ever (MEAN, CONVERGED frozen); REQ_TMO > 0 lets every request lapse "as applied", E winds to its clamp, the image stays dark. | `d9isp_ae.v:610`, `:837-841`, `:861` | minimum timeout; after N lapses fall back to digital gain only. 2026-12-20: the "AE Request Timeout" control has minimum 1 (was 0), so the wait for ever cannot be set from the driver (board: min=1 default=8); the RTL fallback is open |
 | R6 | **fixed** 2026-12-18 (simulation) | LSC grid index wraps (5 bits) when CELL does not cover the frame (LX = 7 on 4656 columns = 37 cells): a gain seam, no flag. | `d9isp_lsc.v:250`, `:311`, `:352-354` | saturate at 31, sticky error bit. Done: row and column node index saturate at 31 (fetch and cell counter), STATUS bit 1 GRID (W1C, not set in bypass). Test `grid_too_small` (34 cells across, 33 down, random 32 x 32 grids against the saturating model; covered and bypassed frames leave GRID clear); old RTL: 374 pixels differ. `test_lsc` 6 / 6 at PPC 1 / 2 / 4. Driver: `status` sysfs prints it |
-| R7 | reported | Frame end by idle timer (`FLUSH`): a line period above FLUSH clocks ends the frame after each line; the chain BNR > DPC + line, SHARP > both is fragile (already cost two rows once). | `d9isp_win5.v:116-121`; dpc / bnr / sharp parameters | proposal P1 |
+| R7 | **fixed** 2026-12-20 by P1 (simulation) | Frame end by idle timer (`FLUSH`): a line period above FLUSH clocks ends the frame after each line; the chain BNR > DPC + line, SHARP > both is fragile (already cost two rows once). | `d9isp_win5.v:116-121`; dpc / bnr / sharp parameters | proposal P1 |
 | R8 | reported | A line cut by an early SOF leaves `d9isp_win5` (and the demosaic) without TLAST: one over-long row downstream, the next window generator can run past MAX_COLS. Error path only. | `d9isp_win5.v:129-130`; `d9isp_demosaic.v:237`, `:255-256` | mark the last issued beat, or drop the frame |
 | R9 | **fixed** 2026-12-18 (simulation) | 24-bit per-frame counters (DPC, BNR "changed"): 16.28 M pixels against 16.78 M; 5120 columns above 3276 rows wrap. | `d9isp_dpc.v:367`; `d9isp_bnr.v:339` | 26 bits or saturate. Done: 32 bits (HOT_CNT, COLD_CNT, CHANGED and their accumulators). Tests `counters_past_24_bits` (DPC) / `counter_past_24_bits` (BNR): accumulators preset to 2^24 - 3 before a frame; old RTL wraps (0x18 for 0x1000018). `test_dpc` 15 / 15, `test_bnr` 12 / 12 at PPC 1 / 2 / 4 |
 | R10 | reported | Live settings and unlatched statistics: ROI, LOW / HIGH_TH, SAT_TH, MIN_COUNT, the demosaic's Bayer phase are used live; MEAN_R/G/B, counts and FRAMES have no hold (a read sequence across an SOF mixes two frames). | `d9isp_awb.v:307-311`, `:475`; `d9isp_ae.v:364-368`; `d9isp_demosaic.v:457` | latch at SOF; snapshot hold or a sequence check on FRAMES |
@@ -104,7 +135,7 @@ auto exposure loop, in the frame writer's stop and error paths, and in robustnes
 | R14 | reported | Clear-on-read of CTRL one clock late: `ap_done` / `ap_ready` set between the sample and the clear is cleared unread (polling software only). | `d9isp_frmbuf_wr.v:174-176`, `:183`; `d9isp_scaler.v:191-192`, `:239` | clear in the clock RDATA is sampled |
 | R15 | **fixed** 2026-12-18 (simulation, no dedicated test) | `drained_r` stale in the first F_DRAIN clock: `ev_done` can fire before the frame's last beat is written (one-beat frame, pause after a multiple of 16 words). | `d9isp_frmbuf_wr.v:271`, `:540` | `!b_in` in `drained_r` |
 | R16 | **fixed** 2026-12-18 (simulation, no dedicated test) | Line-length FIFO without a full check: lines under 16 words with a long memory stall wrap it (32 lines read as empty). | `d9isp_frmbuf_wr.v:693`, `:697-701` | its fill level in `room`: `lcnt < 12` of 16 (4 slots for lines still in the pipe) |
-| R17 | reported | Writer AXI side: BRESP ignored; a plane address or stride not a multiple of 16 gives full strobes on an unaligned AWADDR (up to 15 bytes before the buffer); `rst` clears `awv` / `wact` mid-burst. | `d9isp_frmbuf_wr.v:455`, `:471-473`, `:510`, `:522`, `:712` | sticky error bit; mask or reject the low 4 bits; hold the reset until the AXI side is quiet |
+| R17 | BRESP part **fixed** 2026-12-20 by P5 (STATUS bit 1); rest reported | Writer AXI side: BRESP ignored; a plane address or stride not a multiple of 16 gives full strobes on an unaligned AWADDR (up to 15 bytes before the buffer); `rst` clears `awv` / `wact` mid-burst. | `d9isp_frmbuf_wr.v:455`, `:471-473`, `:510`, `:522`, `:712` | sticky error bit; mask or reject the low 4 bits; hold the reset until the AXI side is quiet |
 | R18 | reported | PIXELRATE trusted: 0 gives about 65535 outputs per beat (input stalled); a rate too large for WIDTHOUT gives no TLAST / EOF. | `d9isp_scaler_h.v:154`, `:229-233`, `:303`; `d9isp_scaler.v:364` | 0 as 65536; force TLAST / EOF at `l_end` |
 | R19 | note | 4:2:2 / 4:2:0 memory formats (YUYV, UYVY, NV16, NV12) are not usable in `d9isp_top`: the scaler is built with IN422 = 0. The driver offers RGB24, BGR24, BGRX32, XBGR32, XBGR30, VUY24, XVUY32 only, so nothing is wrong today. | `d9isp_top.v:620-621`; `d9isp-video.c:29-35` | proposal P9; **done in sim 2026-12-19** (P9, ANDROID_FORMATS_PLAN.md) |
 | R20 | style | Gamma: an SOF inside a frame starts the next frame without `ap_start`. Sharpening: THRESH / LIMIT defaults not scaled for BPC = 8. | `d9isp_gamma.v:245-259`; `d9isp_sharp.v:92-93` | |
@@ -139,17 +170,17 @@ auto exposure loop, in the frame writer's stop and error paths, and in robustnes
 
 | # | Proposal | Gain |
 |---|---|---|
-| P1 | **Explicit end of frame through the pipeline** (`w_eof` of `d9isp_win5` as TUSER[1], or the row count of the previous frame), the idle timers as fallback only. | Removes the chained FLUSH timers (R7), their clock and line-period dependence and the 41 + 82 + 246 us tail; the last two rows no longer wait for the next SOF; the last frame before a stop completes. Raised by two independent parts of the review. |
+| P1 | **Explicit end of frame through the pipeline** (`w_eof` of `d9isp_win5` as TUSER[1], or the row count of the previous frame), the idle timers as fallback only. | Removes the chained FLUSH timers (R7), their clock and line-period dependence and the 41 + 82 + 246 us tail; the last two rows no longer wait for the next SOF; the last frame before a stop completes. Raised by two independent parts of the review. **Done in sim 2026-12-20, on the board 2026-12-20 (`_plc5p_rv4`)** (row count variant, all `d9isp_win5` users: DPC, BNR, sharpening): the row count (late lines included) is learned when two frames in a row have the same count and the same first-line width; from then frames end after that row and the idle timer is off; a different width or a longer frame relearns. Test `row_count_end`. |
 | P2 | **Driver lifetime and stop order** (D2, D3); then the subdev active state (`v4l2_subdev_init_finalize`, `enable_streams`) in place of the private `fmt[]`. | Stream off and format changes in one frame; removes D7. |
 | P3 | **AE in output terms**: relative dead band (R1), hysteresis (R3), saturation against a black-level-aware threshold or before AWB (R2), lines clamp (R4), fallback without a driver (R5). | Correct CONVERGED, no breathing, highlight protection that works. |
 | P4 | **Register bus timeout** with SLVERR and a sticky "timeout, port n" bit in the information window (R22); one shared reset-handshake module for csi2rx, axil_cdc, axis_cdc (R23). | No dead register port. |
-| P5 | **Writer robustness**: drop the rest of a frame when the plane FIFO is full and count it (today TREADY goes low into the scaler, which cuts lines upstream); status register with overflow, BRESP, short / long frame (R12, R13, R15-R17). | Recovery at the next frame, errors visible to the driver. |
+| P5 | **Writer robustness**: drop the rest of a frame when the plane FIFO is full and count it (today TREADY goes low into the scaler, which cuts lines upstream); status register with overflow, BRESP, short / long frame (R12, R13, R15-R17). | Recovery at the next frame, errors visible to the driver. **Done in sim 2026-12-20, on the board 2026-12-20 (`_plc5p_rv4`; status registers, no stall seen)**: when the input stalls for STALL_MAX clocks (0x7C, default 8192, 0 = never) the rest of the frame is dropped, the next frame is whole; STATUS 0x70 (sticky, W1C: overflow, BRESP error, short / long frame, short / long line), LAST 0x74 (flags + lines of the last frame), COUNT 0x78 (overflow cuts, short frames). Driver: a frame with overflow, write error or short frame returns as VB2_BUF_STATE_ERROR, counters in `status` and `D9ISP_G_STATUS` (docs/ISP_FRMBUF.md). Test `overflow_cut`. |
 | P6 | **Receiver frame gating and counters** (R24): lines dropped for room / parity, truncated lines, frames dropped; lane FIFO overflow flag. | Errors countable, not one sticky bit. |
 | P7 | **AWB highlight handling**: smallest gain >= 1.0 and full scale to full scale after the black level; gate LOW / HIGH_TH per Bayer pair or quad. | No colour cast in clipped areas, white reaches 1023; unbiased gray world. |
 | P8 | **Standard YCbCr**: programmable RGB -> YUV matrix (BT.601 578 / 730, BT.709) and range. Today the analog U / V scale (504 / 898, as the AMD core): a BT.601 decoder shows blue about 13 % low, red about 23 % high, V clips. | Correct colour in VUY24 / XVUY32 and the VCU path. **Done in sim 2026-12-19**: CSC_MATRIX (H 0x40) 0 AMD / 1 BT.601 / 2 BT.709, full range; limited range not done. Limited range 2026-12-20: sets 3 BT.601 / 4 BT.709 (INFO [27]), sims bit-exact. |
 | P9 | **NV12 / NV16 from the RGB pipeline**: build `d9isp_scaler_fmt` after the CSC in `d9isp_top` (R19). | VCU without a second conversion. **Done in sim 2026-12-19**: `d9isp_scaler` OUT422, `d9isp_top` HAS_SUB_OUT, driver NV12 / NV16 / YUYV / UYVY (ANDROID_FORMATS_PLAN.md). |
-| P10 | **Shadow tables swapped at SOF** for gamma (1024 x 3) and LSC, plus LSC read-back. | No frames with two tables mixed; `G_LSC` true after a reload (D10). |
-| P11 | **Pre-filter above 2:1 downscale** (2x2 / 4x4 box stage before the vertical scaler); optional half-pixel centring. | No aliasing at 4656 -> 1280, shorter line ring. |
+| P10 | **Shadow tables swapped at SOF** for gamma (1024 x 3) and LSC, plus LSC read-back. | No frames with two tables mixed; `G_LSC` true after a reload (D10). **Done in sim 2026-12-20, on the board 2026-12-20 (`_plc5p_rv4`)**: gamma: two banks per table, a table whose last word is written takes effect at the next frame start (or between frames) once no table write came for 4096 clocks; TABLES 0x7C (banks, waiting). LSC: two banks of the four grids, the last node of grid 3 completes a table, which takes effect at the next frame start (STATUS bit 2 waiting, bit 3 = shadow supported); the table reads back. Driver: no bypass during an LSC load when STATUS bit 3 is set. One more RAMB18 per gamma table (bank in the address bit), LSC 2048-deep grids. |
+| P11 | **Pre-filter above 2:1 downscale** (2x2 / 4x4 box stage before the vertical scaler); optional half-pixel centring. | No aliasing at 4656 -> 1280, shorter line ring. **Deferred 2026-12-20** (user): kv260_plc is at 98 % CLB packing; options were a driver-only ratio-adapted 6-tap filter or the RTL box stage (about 4 URAM + 2-3k LUT). |
 | P12 | **Do not hold the SOF while a block is not started** (demosaic, gamma, vertical scaler): drop the frame. | A start-order mistake cannot stall the sensor path. |
 | P13 | Driver: sequence gaps for frames the writer skips, `V4L2_EVENT_FRAME_SYNC`; `isp->lock` not held across table loads (the AE interrupt thread waits on it); runtime PM; selection API for the ROIs; retire `d9isp-ae.c`. | |
 | P14 | Image quality: LSC after BNR (or the LSC gain into BNR's index: corners are under-filtered today); DPC green with the four diagonal neighbours. | |
@@ -167,6 +198,14 @@ auto exposure loop, in the frame writer's stop and error paths, and in robustnes
    R22 (bus timeout), R24 (receiver gating), R6, R9 (all done 2026-12-18, simulation only). Simulation first
    (Verilator, the block test benches), then the board. Built 2026-12-18 as `Kria-TRIPLE-CAM_step3` (the `_ccm`
    design, Vivado 2025.2): WNS +0.016 ns (frame writer plane `bq_len` at 333 MHz, reports with the extra
-   uncertainty; `_ccm` +0.087), WHS +0.010 ns, no unsafe clock pair. Not yet on the board.
-4. **RTL, structural**: P1 (explicit end of frame), then P5, P8 / P9, P10, P11.
-5. Driver follow-up to step 3 / 4: status bits of the writer and receiver, the AE defaults, NV12.
+   uncertainty; `_ccm` +0.087), WHS +0.010 ns, no unsafe clock pair. On the board 2026-12-20 in `_plc5p` (with steps
+   1, 2): confirmed, see the top of this document.
+4. **RTL, structural**: P1 (explicit end of frame), then P5, P8 / P9, P10, P11. 2026-12-20: P1, P5, P10 done in
+   simulation (P8 / P9 done 2026-12-19), P11 deferred; bitstream `Kria-TRIPLE-CAM_plc5p_rv4`, on the board
+   2026-12-20 with the soak (see the top of this document).
+5. Driver follow-up to step 3 / 4: status bits of the writer and receiver, the AE defaults, NV12. 2026-12-20: writer
+   status (P5) in `status`, `log_status`, `D9ISP_G_STATUS` (fb_status, fb_last, fb_stall, fb_errors, fb_overflows) and
+   `d9isp-ctl` / `d9isp-qt`; receiver line-buffer-full bit and AE MEAN_OUT shown; bad frames returned as errors;
+   `CLR_ERRORS` clears the writer status; AE request timeout minimum 1 (R5); LSC loads without bypass on P10 cores.
+   On the board with `_plc5p` (backward compatible); NV12 done 2026-12-19. With `_plc5p_rv4` 2026-12-20: writer
+   status, LSC load without bypass and gamma TABLES confirmed; S_BYPASS / S_LSC ioctl deadlock fixed.

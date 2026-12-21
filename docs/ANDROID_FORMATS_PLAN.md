@@ -120,7 +120,8 @@ look right, no HAL errors. Step 8 (Ubuntu) done 2026-12-20, see below.
    | IMX519 | NV12 from the ISP | 9 fps (the full-resolution sensor mode `configure_imx519_rpi.sh` sets) | 5 % |
    | IMX519 | RGB + videoconvert | 5.0 fps | 75 % |
 
-   The MP4s decode clean (Constrained Baseline, 599 / 599 frames). d9isp-qt still shows RGB (not changed).
+   The MP4s decode clean (Constrained Baseline, 599 / 599 frames). d9isp-qt shows NV12 since 2026-12-20: zero copy
+   on the DisplayPort video plane (kernel patch 0019, `ISP_DRIVER.md`), 1 % CPU against 95 % for RGB.
 
 ### Phase 3: YUV layers in the PL compositor (`kv260_plc`)
 
