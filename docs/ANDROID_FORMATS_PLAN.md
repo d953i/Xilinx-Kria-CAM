@@ -137,7 +137,8 @@ CLB 98.3 %, BRAM 63.9 %, DSP 34.9 %. On the board 2026-12-20 (kernel #29): step 
 video layer is DEVICE, plane 0 scans out the VCU decoder's NV12 buffer (BT.709 limited from the stream),
 SurfaceFlinger 126 ms CPU/s (was 214, no RenderEngine work), 22 missed frames per run (was 38); decoders unchanged
 (AVC 32.8 / HEVC 65.7 fps); colours on the monitor checked by eye (right). 1080p on the 720p mode stays CLIENT:
-the compositor does not scale.
+the compositor does not scale. A compositor scaler is **not planned** (dropped 2026-12-20): the GPU path holds 60 fps
+(table below) and the design is at 98 % CLB.
 Frame intervals 2026-12-20 (`Kria-TRIPLE-CAM_plc5p`, 1280x720 at 60 Hz, Next Player, 30 s H.264 High test clips (testsrc2)
 at 60 fps, 20 s measured, SurfaceFlinger timestats present-to-present of the video layer: every frame counted):
 
@@ -169,22 +170,14 @@ about 200 ms CPU/s in both; the player app itself about 800 ms/s.
     stream (BT.709 limited for most video) reaches COLOR_ENCODING / COLOR_RANGE. Measure GPU load and frame
     intervals in the player before / after (1080p60 H.264, 2026-12-15 reference: all but ~2 % under 25 ms).
 
-### Phase 4: further formats (on demand)
-
-12. **10-bit 4:2:0 for the VCU** (HEVC Main10): writer format XV15 (`Y_UV10_420`, 3 x 10 bits in 32, id 23 in
-    `xilinx_frmbuf`) and XV20 (`Y_UV10`, 4:2:2, id 22): the pipelines are 10 bits up to the writer (OBPC 10 on IAS1), so only
-    the writer's packing is new. Driver formats `V4L2_PIX_FMT_XV15` / `XV20` (Xilinx fourccs in the BSP kernel),
-    the encoder's 10-bit input in Codec2 (`c2.v4l2` profile support) to check first. P010 is what Android's gralloc
-    knows (YCBCR_P010); XV15 would need a conversion or gralloc support, so check before building.
-13. **Y8 / GREY** (mono, e.g. for computer vision): the writer's plane 0 of NV12 alone (id 24); cheap.
-14. **rgba2nv12**: NV16 / NV21 out only if an encoder input needs them; nothing asks for it now.
+Phase 4 (further formats on demand: XV15 / XV20 10-bit for HEVC Main10, Y8 / GREY, NV16 / NV21 from rgba2nv12)
+removed from the plan 2026-12-20.
 
 ## Order and checks
 
 Phase 1 steps 1-2 first (RTL in sim + OOC 400 MHz, driver W=1), then one bitstream for both `kv260_vcu` and
 `kv260_plc` (replaces `bitstreams/*.bit`), board tests (Ubuntu, then Android). Phase 2 needs only software. Phase 3
-is a separate RTL + kernel + hwcomposer change on `kv260_plc` (the other session's design: coordinate). Phase 4 when
-a use needs it.
+is a separate RTL + kernel + hwcomposer change on `kv260_plc` (the other session's design: coordinate).
 
 Open questions:
 - Should IAS1 / RPi keep RGB24 as well (Ubuntu d9isp-qt, the A/B tests): yes, the formats are added, nothing taken out.
