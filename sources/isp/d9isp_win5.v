@@ -24,6 +24,11 @@
 // (their stand-ins come from the line buffer). They are flushed when no beat has come for `flush` clocks between two lines
 // (longer than the sensor's line period, shorter than its vertical blanking), or when the next SOF comes first, which
 // then waits. flush = 0: only the next SOF. Lines that still come after a flush are dropped and flagged (late).
+// Row count (P1 of docs/D9ISP_PLAN.md, 2026-12-20): the rows of each frame are counted (lines dropped after its end
+// included) up to the next SOF. When two frames in a row had the same count, the next frames end at that row: their
+// last two rows leave right after it, and the idle timer is off (a line period above `flush` no longer ends a frame
+// after each line, and the blocks' FLUSH values no longer need to be ordered). A frame with another count clears it:
+// the idle timer and the next SOF end frames again until two frames agree.
 //
 // Every register runs free (no clock enable from back-pressure, see d9isp_axis_stage.v): a slot that brings an
 // output beat to the window centre needs `room` in the user's output FIFO and takes one reservation (`take`); its
@@ -83,7 +88,13 @@ reg           trunc;                           // the line was cut by an early S
 reg  [K-1:0]  hist;                            // per column slot issued: does its beat give an output
 reg  [19:0]   idle;                            // clocks without a beat between two lines
 reg           idle_hit;
-reg           flushed;                         // the last frame was ended by the idle time
+reg           flushed;                         // the last frame was ended by the idle time (or its row count)
+reg  [15:0]   rows;                            // rows of this frame so far (and lines dropped after its end)
+reg  [15:0]   rows_prev;                       // rows of the frame before
+reg  [15:0]   rows_exp;                        // learned rows per frame, 0: not known (P1)
+reg           rows_v;                          // rows counts from an SOF
+reg           last_in;                         // the line in its column flush is the frame's last (row count)
+reg  [AWL:0]  w_cur, w_exp;                    // last beat index of the first line: this frame / the frame before
 
 wire       out_due = hist[K-1];                // the beat reaching the centre with this slot gives an output
 wire       can     = !out_due || room;
@@ -91,8 +102,13 @@ wire       can     = !out_due || room;
 wire s_disc  = (mode == M_IDLE) && i_valid && !i_sof;
 wire s_start = (mode == M_IDLE) && i_valid && i_sof && can;
 wire s_early = (mode == M_DATA) && i_valid && i_sof;
-wire s_idle  = (mode == M_DATA) && !i_valid && idle_hit;       // only with col == 0 (idle counts there)
+// Off 2026-12-20 (P1): wire s_idle = (mode == M_DATA) && !i_valid && idle_hit;
+wire s_idle  = (mode == M_DATA) && !i_valid && idle_hit && (rows_exp == 16'd0);   // only with col == 0 (idle counts there)
 wire s_dat   = ((mode == M_DATA) && i_valid && !i_sof && can) || s_start;
+// the line this beat ends is the frame's last by the row count (P1); nxt_last is registered (a line has >= 8 beats,
+// so it is current again before the next line ends; a 1-row count is never learned: such frames are dropped)
+reg  nxt_last;
+wire s_last  = s_dat && i_eol && !s_start && nxt_last;
 wire s_cfl   = (mode == M_CFL) && can;
 wire s_rfl   = (mode == M_RFL) && can;
 wire s_col   = s_dat || s_cfl || s_rfl;        // a column slot: the window shifts
@@ -110,8 +126,27 @@ always @(posedge clk) begin
     if (rst) begin
         mode <= M_IDLE; col <= 0; left <= 0; wlast <= 0; rc <= 3'd0; fl <= 2'd0; cfl <= 2'd0;
         trunc <= 1'b0; hist <= {K{1'b0}}; idle <= 20'd0; idle_hit <= 1'b0; flushed <= 1'b0; late <= 1'b0;
+        rows <= 16'd0; rows_prev <= 16'd0; rows_exp <= 16'd0; rows_v <= 1'b0; last_in <= 1'b0; nxt_last <= 1'b0;
+        w_cur <= 0; w_exp <= 0;
     end else begin
         if (s_col) hist <= (hist << 1) | slot_out;
+        // row count (P1): learned when two frames in a row had the same number of rows (2 or more)
+        nxt_last <= (rows_exp != 16'd0) && (rows + 16'd1 == rows_exp);
+        if (s_start) begin
+            rows_exp  <= (rows_v && rows == rows_prev && rows >= 16'd2) ? rows : 16'd0;
+            rows_prev <= rows_v ? rows : 16'd0;
+            rows_v    <= 1'b1;
+            rows      <= i_eol ? 16'd1 : 16'd0;
+            w_exp     <= w_cur;
+        end else if ((s_dat || s_disc) && i_eol && !(&rows)) begin
+            rows <= rows + 16'd1;
+        end
+        // a first line of another width than the last frame's: another mode, the count does not hold
+        if (s_dat && i_eol && !s_start && rows == 16'd0) begin
+            w_cur <= col;
+            if (col != w_exp) rows_exp <= 16'd0;
+        end
+        if (s_last) last_in <= 1'b1;
         late <= s_disc && flushed;
         if (mode != M_DATA || col != 0 || i_valid) begin
             idle <= 20'd0; idle_hit <= 1'b0;
@@ -148,6 +183,13 @@ always @(posedge clk) begin
                     trunc <= 1'b0;
                     if (rc >= 3'd2) begin fl <= 2'd1; col <= 0; left <= wlast; mode <= M_RFL; end
                     else begin rc <= 3'd0; mode <= M_IDLE; end
+                end else if (last_in) begin                       // the last row by the row count (P1): flush now,
+                    last_in <= 1'b0; flushed <= 1'b1;             // as at an idle end after it
+                    if (rc >= 3'd1) begin
+                        rc <= (rc == 3'd4) ? 3'd4 : rc + 3'd1; fl <= 2'd1; col <= 0; left <= wlast; mode <= M_RFL;
+                    end else begin
+                        rc <= 3'd0; mode <= M_IDLE;
+                    end
                 end else begin
                     rc <= (rc == 3'd4) ? 3'd4 : rc + 3'd1; mode <= M_DATA;
                 end

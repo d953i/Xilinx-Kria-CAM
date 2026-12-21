@@ -21,7 +21,8 @@ for the whole stream (KV260, 2026-12-15: 3118 instead of 3120 rows). With 2^12 w
 frame_ends: d9isp_dpc and d9isp_bnr both end a frame after FLUSH idle clocks, and the DPC sends its last two rows only
 after its own flush. With the same FLUSH in both, the BNR ends the frame first and drops those rows (KV260, first BNR
 build, 2026-12-15: 3118 rows); a BNR FLUSH above the DPC's plus a line period keeps every frame whole, also when the
-vertical blanking is shorter than both flushes (then the next SOF ends the frame).
+vertical blanking is shorter than both flushes (then the next SOF ends the frame). Since P1 (2026-12-20) the windows
+learn the row count and end frames by it: with the same FLUSH only the first two frames lose rows.
 
 Environment: ISP_AW (12; 11 shows the fault at ISP_PPC 2: the test then expects the lock-in; at 4 ppc the cores'
 buffers absorb the two held rows and the frames recover, as with 2^12), ISP_CHAIN (ias1, rpi).
@@ -203,8 +204,14 @@ async def frame_ends(dut):
         await b.one_frame(pkt)                          # settle: the flush value takes effect, frames end
         await b.bn_write(0x04, 3)
     out, late = result[(16384, VBLANK_REAL)]
+    # Off 2026-12-20 (P1): the board's fault stayed for every frame:
+    # if CHAIN == "ias1":
+    #     assert all(o[1] == H - 2 for o in out[1:]) and late[1], "the board's fault: BNR ends the frame first"
+    # P1: the BNR counts the DPC's last two rows as late lines of its frame; two equal counts and it ends frames by
+    # the count from the third frame on, whole: the fault lasts two frames
     if CHAIN == "ias1":
-        assert all(o[1] == H - 2 for o in out[1:]) and late[1], "the board's fault: BNR ends the frame first"
+        assert out[0][1] == H - 2 and late[1], "the board's fault in the first frame (BNR ends it first)"
+        assert all(o[1] == H for o in out[2:]), f"frames 2, 3 not whole with BNR FLUSH 16384 (P1): {out}"
     for key in ((32768, VBLANK_REAL), (32768, 2)):
         out, late = result[key]
         # (the sharpening's LATE, which the test cannot clear, still holds the rows it lost behind BNR FLUSH 16384)

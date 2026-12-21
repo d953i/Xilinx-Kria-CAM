@@ -396,7 +396,9 @@ async def back_to_back(dut):
         for i, r in enumerate(raws[:3]):
             await b.check(r, f"flush {flush} frame {i}", counters=False)
         await ClockCycles(dut.aclk, 4 * TEST_FLUSH)
-        want = h if flush else h - 2
+        # Off 2026-12-20 (P1): want = h if flush else h - 2  (FLUSH 0: the last two rows waited for the next SOF;
+        # now frames 2 and 3 end at the row count learned from frames 0 and 1)
+        want = h
         assert len(b.beats) == want * w // PPC, f"FLUSH {flush}: {len(b.beats)} beats of the last frame"
         b.beats.clear()
         await b.reset()
@@ -437,6 +439,55 @@ async def late_lines(dut):
     await b.send_frame(raw)
     await b.check(raw, "next frame")
     assert await axil_read(dut, STATUS) == 1
+
+
+@cocotb.test()
+async def row_count_end(dut):
+    """P1 (2026-12-20): frame end by the learned row count (d9isp_win5). Line gaps longer than FLUSH cut the first
+    two frames after each line (late lines, R7); their row counts (late lines included) agree, so from the third frame
+    on the idle timer is off: the frame comes whole. Its last two rows leave right after its last line, without FLUSH
+    idle clocks or the next SOF. A longer frame ends at the count (the extra lines late, the count dropped); the next
+    one ends by the idle timer again; two equal frames, the count holds again. A first line of another width drops
+    the count at once (that frame ends by the idle timer, whole). Fails without P1 (the third frame cut again; the
+    last rows wait FLUSH clocks)."""
+    b = Bench(dut, gap=0, stall=0, blank=TEST_FLUSH + 40, vblank=0)
+    await b.start()
+    h, w = 6, PPC * 8
+    for i in range(2):                                          # cut after every line by the idle timer
+        await b.send_frame(picture(h, w, "defects"))
+        await ClockCycles(dut.aclk, TEST_FLUSH + 60)
+    assert await axil_read(dut, STATUS) & 2, "long line gaps did not cut the first frames (test premise)"
+    b.beats.clear()
+    await axil_write(dut, STATUS, 3)
+    raw = picture(h, w, "defects")
+    await b.send_beats(b.frame_beats(raw))                      # each line followed by TEST_FLUSH + 40 idle clocks
+    await b.check(raw, "long line gaps, row count known", counters=False)
+    assert await axil_read(dut, STATUS) & 2 == 0, "late lines with the row count known"
+    # last rows at once: no idle wait, no next SOF
+    b.blank = 4
+    raw = picture(h, w, "defects")
+    await b.send_beats(b.frame_beats(raw))
+    await ClockCycles(dut.aclk, 60)
+    assert len(b.beats) == h * w // PPC, f"{len(b.beats)} beats 60 clocks after the last line (want {h * w // PPC})"
+    await b.check(raw, "last rows at once", counters=False)
+    # a longer frame: ends at the count, extra lines late
+    b.vblank = TEST_FLUSH + 60
+    raw = picture(h + 2, w, "defects")
+    await b.send_frame(raw)
+    await b.check(raw[:h], "longer frame, cut at the count", counters=False)
+    assert len(b.beats) == 0, "beats after the count"
+    assert await axil_read(dut, STATUS) & 2, "lines after the count not flagged late"
+    await axil_write(dut, STATUS, 3)
+    for i in range(3):                                          # idle end, idle end, then the new count
+        raw = picture(h + 2, w, "defects")
+        await b.send_frame(raw)
+        await b.check(raw, f"{h + 2} rows, frame {i}", counters=False)
+    assert int(dut.u_win.rows_exp.value) == h + 2, f"row count {int(dut.u_win.rows_exp.value)}, want {h + 2}"
+    # another width: the count is dropped at the first line, the frame (more rows than the count) comes whole
+    raw = picture(h + 4, w + PPC * 2, "defects")
+    await b.send_frame(raw)
+    await b.check(raw, "another width", counters=False)
+    assert await axil_read(dut, STATUS) & 2 == 0, "late lines after a width change"
 
 
 @cocotb.test()

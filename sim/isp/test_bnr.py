@@ -411,7 +411,9 @@ async def back_to_back(dut):
         for i, r in enumerate(raws[:3]):
             await b.check(r, f"flush {flush} frame {i}", counters=False)
         await ClockCycles(dut.aclk, 4 * TEST_FLUSH)
-        want = h if flush else h - 2
+        # Off 2026-12-20 (P1): want = h if flush else h - 2  (FLUSH 0: the last two rows waited for the next SOF;
+        # now frames 2 and 3 end at the row count learned from frames 0 and 1)
+        want = h
         assert len(b.beats) == want * w // PPC, f"FLUSH {flush}: {len(b.beats)} beats of the last frame"
         b.beats.clear()
         await b.reset()
