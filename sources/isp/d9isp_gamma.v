@@ -22,6 +22,12 @@
 // test, 2026-12-06: each driver control moves only its own colour). Table reads over AXI return 0.
 // Each channel has ceil(PPC/2) copies in true dual-port RAM (two pixels per copy). A table write waits for a clock
 // with no pixel in the read stage, so writes while video runs never disturb a pixel (the AXI write waits).
+// Shadow tables (P10 of docs/D9ISP_PLAN.md, 2026-12-20): each table has two banks. Writes go to the bank not in use;
+// writing a table's word 0 starts a new table there, writing its last word (NWORD - 1) completes it. Completed tables
+// take effect together at the next frame start (or at once between frames) once no table write has come for 4096
+// clocks, so the driver's three tables, written back to back, change in the same frame and no frame mixes an old and
+// a new table. A table must be written whole, in order (both drivers do). TABLES 0x7C (read only): [2:0] bank in use
+// per table, [6:4] completed tables waiting. Banks and tables survive ap_rst_n.
 //
 // Frames: a frame starts at an SOF beat while ap_start is set (before that the SOF beat waits); beats outside a frame
 // are dropped. A frame ends after HEIGHT lines (ap_done) or when the next SOF arrives first (HEIGHT 0: never ends).
@@ -119,6 +125,10 @@ wire        frame_end;
 reg         c_bypass = BYPASS_DEFAULT[0];       // BYPASS requested (not reset: kept over the driver's stream reset)
 reg         act_bypass;                         // in effect (taken at SOF)
 
+reg  [2:0]  act_bk = 3'd0;                      // bank in use per table (P10; not reset, like the tables)
+reg  [2:0]  tab_pend = 3'd0;                    // table completed in the other bank, waiting for a frame start
+reg  [11:0] quiet;                              // clocks since the last table write (saturating)
+wire        tab_swap;                           // the waiting tables take effect in this clock
 reg         lut_pend;                           // a table write waits for a free RAM slot
 reg  [1:0]  lut_ch;                             // 0..2
 reg  [WAW-1:0] lut_wa;
@@ -214,6 +224,7 @@ always @(posedge ap_clk) begin
             11'd6: s_axi_CTRL_rdata <= {16'd0, c_height};
             11'd8: s_axi_CTRL_rdata <= {16'd0, c_format};
             11'd30: s_axi_CTRL_rdata <= {23'd0, act_bypass, 7'd0, c_bypass};
+            11'd31: s_axi_CTRL_rdata <= {25'd0, tab_pend, 1'b0, act_bk};             // TABLES (P10)
             default: s_axi_CTRL_rdata <= 32'd0;
             endcase
         end
@@ -262,12 +273,30 @@ always @(posedge ap_clk) begin
     end
 end
 
+// ------------------------------------------------------------------------------------------------ shadow tables (P10)
+// the completed tables swap at a frame start (the SOF beat already reads the new bank) or between frames, after
+// 4096 clocks without a table write (no table write is waiting then either)
+wire sof_take = s_pix && i_sof;
+assign tab_swap = (tab_pend != 3'd0) && (&quiet) && (sof_take || !frame_on);
+always @(posedge ap_clk) begin
+    if (rst) quiet <= 12'd0;
+    else if (wr_en && wr_idx[10:9] != 2'b00) quiet <= 12'd0;
+    else if (!(&quiet)) quiet <= quiet + 12'd1;
+    if (tab_swap) begin
+        act_bk <= act_bk ^ tab_pend; tab_pend <= 3'd0;
+    end else if (lut_do) begin
+        if (lut_wa == {WAW{1'b0}}) tab_pend[lut_ch] <= 1'b0;                      // a new table: not complete
+        if (lut_wa == NWORD - 1)   tab_pend[lut_ch] <= 1'b1;                      // its last word: complete
+    end
+end
+
 // ------------------------------------------------------------------------------------------------ tables
 // read stage 1: addresses (one per pixel component), stage 2: RAM latch, stage 3: RAM output register
 reg              v1, v2, v3, v4;
 reg  [1:0]       f1, f2, f3, f4;                // {sof, eol}
 reg  [IN_TDATA_W-1:0] px1, px2, px3;            // bypass: the input pixels, aligned with the RAM output register
 reg              b1, b2, b3;                    // bypass of the beat
+reg  [2:0]       bk1;                           // table banks of the beat in stage 1 (P10)
 assign lut_do = lut_pend && !v1;
 
 always @(posedge ap_clk) begin
@@ -278,6 +307,7 @@ always @(posedge ap_clk) begin
     f1 <= {i_sof, i_eol}; f2 <= f1; f3 <= f2; f4 <= f3;
     px1 <= i_beat[2 +: IN_TDATA_W]; px2 <= px1; px3 <= px2;
     b1  <= (s_pix && i_sof) ? c_bypass : act_bypass; b2 <= b1; b3 <= b2;
+    bk1 <= tab_swap ? act_bk ^ tab_pend : act_bk;
 end
 
 wire [3*PPC*OUT_BPC-1:0] o_rgb;
@@ -290,12 +320,14 @@ for (c = 0; c < 3; c = c + 1) begin : g_ch
     for (k = 0; k < NCOPY; k = k + 1) begin : g_cp
         localparam integer PA = 2 * k;                         // pixel on port A
         localparam integer PB = (2 * k + 1 < PPC) ? 2 * k + 1 : 2 * k;
-        (* ram_style = "block" *) reg [IN_BPC-1:0] ram [0:DEPTH-1];
+        // Off 2026-12-20 (P10): reg [IN_BPC-1:0] ram [0:DEPTH-1]; aa / ab without the bank bit
+        (* ram_style = "block" *) reg [IN_BPC-1:0] ram [0:2*DEPTH-1];        // two banks (P10)
         reg  [IN_BPC-1:0] qa, qb, qa_r, qb_r;
         wire [IN_BPC-1:0] ra = px1[(3 * PA + c) * IN_BPC +: IN_BPC];
         wire [IN_BPC-1:0] rb = px1[(3 * PB + c) * IN_BPC +: IN_BPC];
-        wire [IN_BPC-1:0] aa = lut_do ? {lut_wa, 1'b0} : ra;
-        wire [IN_BPC-1:0] ab = lut_do ? {lut_wa, 1'b1} : rb;
+        wire              wbk = !act_bk[LN];                                  // writes: the bank not in use
+        wire [IN_BPC:0]   aa = lut_do ? {wbk, lut_wa, 1'b0} : {bk1[LN], ra};
+        wire [IN_BPC:0]   ab = lut_do ? {wbk, lut_wa, 1'b1} : {bk1[LN], rb};
         always @(posedge ap_clk) begin
             if (we) ram[aa] <= lut_lo[IN_BPC-1:0];
             qa <= ram[aa];

@@ -22,8 +22,15 @@
 // to node 0) and set STATUS bit 1 (GRID, write 1 to clear) (review R6).
 // The Bayer phase does not matter: a grid belongs to a pixel position, the calibration fills it by position.
 //
-// Gains: write-only table at byte offset 0x4000 + P * 0x1000 + (i * 32 + j) * 4, bits 15:0 (block RAM, 1.0 after
-// configuration). Writes take effect at once (a table changed during a frame can tear it).
+// Gains: table at byte offset 0x4000 + P * 0x1000 + (i * 32 + j) * 4, bits 15:0 (block RAM, 1.0 after
+// configuration).
+// Off 2026-12-20 (P10): "write-only table ... Writes take effect at once (a table changed during a frame can tear it)."
+// Shadow table (P10 of docs/D9ISP_PLAN.md, 2026-12-20): two banks of all four grids. Writes go to the bank not in use;
+// the write of grid 0 node (0, 0) starts a new table there, the write of grid 3 node (31, 31) completes it, and a
+// completed table takes effect at the next frame start (STATUS bit 2 while it waits): no frame is shaded with two
+// tables. The table is written whole, in this order (the driver does). Reads return the table that is (or, waiting,
+// will be) in effect; a read in the clock of a table write returns that write's bank. STATUS bit 3 = 1: this core
+// has the shadow table (the driver then need not bypass the core during a load).
 // Settings (CELL, BLACK, BYPASS) are taken at each frame start. BYPASS (0x78) bit 0: pixels unmodified, same latency;
 // out of reset BYPASS = BYPASS_DEFAULT (1), like the other d9ISP cores. Register map: docs/ISP_LSC.md.
 //
@@ -140,12 +147,22 @@ reg        t_we;
 reg  [1:0] t_pos;
 reg  [9:0] t_addr;
 reg  [15:0] t_data;
+reg        act_bk = 1'b0;                       // bank in use (P10)
+reg        tab_pend = 1'b0;                     // a completed table waits in the other bank
+wire       tab_swap;                            // it takes effect in this clock (a frame start)
 
 always @(posedge aclk) begin
     t_we   <= wr_en && wr_idx[12];
     t_pos  <= wr_idx[11:10];
     t_addr <= wr_idx[9:0];
     t_data <= wr_data[15:0];
+    // P10: banks (no swap in a clock with a table write: tab_swap excludes it)
+    if (tab_swap) begin
+        act_bk <= !act_bk; tab_pend <= 1'b0;
+    end else if (t_we) begin
+        if (t_pos == 2'd0 && t_addr == 10'd0)    tab_pend <= 1'b0;            // a new table: not complete
+        if (t_pos == 2'd3 && t_addr == 10'd1023) tab_pend <= 1'b1;            // its last node: complete
+    end
     if (rst) begin
         c_lx <= 4'd8; c_ly <= 4'd8;
         c_black  <= BLACK_D;
@@ -170,12 +187,16 @@ always @(posedge aclk) begin
     end
 end
 
+wire [63:0] tq_b;                              // table read-back: port B of the four grids (P10)
 always @(*) begin
     rd_data = 32'd0;
-    if (!rd_idx[12]) begin
+    if (rd_idx[12]) begin
+        rd_data[15:0] = tq_b[rd_idx[11:10]*16 +: 16];
+    end else begin
         case (rd_idx[5:0])
         6'd0:  rd_data = {20'd0, c_ly, 4'd0, c_lx};
-        6'd1:  rd_data = {30'd0, st_grid, st_frame};
+        // Off 2026-12-20 (P10): 6'd1: rd_data = {30'd0, st_grid, st_frame};
+        6'd1:  rd_data = {28'd0, 1'b1, tab_pend, st_grid, st_frame};
         6'd2:  rd_data[BPC-1:0] = c_black;
         6'd3:  rd_data = {size_h, size_w};
         6'd4:  rd_data = frame_cnt;
@@ -207,19 +228,28 @@ d9isp_axis_in #(.W(IW)) u_in (
 reg  [9:0]  f_addr;
 wire [63:0] tq;                                 // read data of the four grids (two clocks after f_addr)
 
+// Off 2026-12-20 (P10): one bank, mem [0:1023], written at t_addr and read at f_addr in one process
+// Port A: the column fetch (bank act_bk). Port B: table writes (the other bank) and AXI reads (rd_idx is stable from
+// the clock it is set until RDATA is taken two clocks later: the RAM read in between is in time).
 genvar gp;
 generate
 for (gp = 0; gp < 4; gp = gp + 1) begin : g_tab
-    (* ram_style = "block" *) reg [15:0] mem [0:1023];
-    reg [15:0] q1, q2;
+    (* ram_style = "block" *) reg [15:0] mem [0:2047];
+    reg [15:0] q1, q2, qb;
     integer n;
-    initial for (n = 0; n < 1024; n = n + 1) mem[n] = ONE;
+    initial for (n = 0; n < 2048; n = n + 1) mem[n] = ONE;
+    wire       we_b = t_we && t_pos == gp;
+    wire [10:0] ab  = t_we ? {!act_bk, t_addr} : {act_bk ^ tab_pend, rd_idx[9:0]};
     always @(posedge aclk) begin
-        if (t_we && t_pos == gp) mem[t_addr] <= t_data;
-        q1 <= mem[f_addr];
+        q1 <= mem[{act_bk, f_addr}];
         q2 <= q1;
     end
-    assign tq[gp*16 +: 16] = q2;
+    always @(posedge aclk) begin
+        if (we_b) mem[ab] <= t_data;
+        qb <= mem[ab];
+    end
+    assign tq[gp*16 +: 16]   = q2;
+    assign tq_b[gp*16 +: 16] = qb;
 end
 endgenerate
 
@@ -294,6 +324,9 @@ wire        bnd = !h_sof && x_bnd;
 wire        need = h_valid && (!rdy || (h_sof && !prep_sof)) && !prepping;
 wire        room;
 assign take = h_valid && room && rdy && (!h_sof || prep_sof);
+// P10: a completed table takes effect where the frame's settings are taken (its first line is prepared next); not in
+// a clock with a table write (that write belongs to a new table, which clears tab_pend)
+assign tab_swap = tab_pend && need && h_sof && !t_we && !(wr_en && wr_idx[12]);
 assign frame_start = take && h_sof;
 
 wire [3:0]  ly_n = h_sof ? c_ly : act_ly;       // settings of the row being prepared

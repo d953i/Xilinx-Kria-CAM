@@ -33,16 +33,26 @@ wrapping to node 0 (before review R6 a seam). STATUS GRID is set then.
 | Offset | Name | Bits | |
 |---|---|---|---|
 | 0x00 | CELL | [3:0] LX, [11:8] LY | cell 2^LX x 2^LY pixels; LX 4 + log2(PPC) .. 10, LY 3 .. 10 (written values are clamped). Reset 8 / 8 |
-| 0x04 | STATUS | [0] FRAME, [1] GRID | FRAME: a frame has started. GRID: a pixel lay past node 31 (CELL too small for the frame, not counted in bypass). Write 1 to clear; an event in the clock of the write stays set |
+| 0x04 | STATUS | [0] FRAME, [1] GRID, [2] PENDING, [3] SHADOW | FRAME: a frame has started. GRID: a pixel lay past node 31 (CELL too small for the frame, not counted in bypass). Write 1 to clear (FRAME, GRID); an event in the clock of the write stays set. PENDING (read only, 2026-12-20): a completed table waits for the next frame start. SHADOW (read only, 1): the core has the shadow table (P10) |
 | 0x08 | BLACK | [9:0] | black level (reset: parameter BLACK_DEFAULT, 0) |
 | 0x0C | SIZE | [15:0] width, [31:16] rows | of the current frame so far: after a frame its size |
 | 0x10 | FRAMES | [31:0] | frames started |
 | 0x78 | BYPASS | [0] requested, [8] in effect | pixels unmodified, same latency. Reset 1 (BYPASS_DEFAULT) |
 | 0x7C | ID | | 0x4C534331 "LSC1" |
-| 0x4000 + P * 0x1000 + (i * 32 + j) * 4 | gains | [15:0] | grid P, node (i, j). Write-only (reads 0). 1.0 after configuration |
+| 0x4000 + P * 0x1000 + (i * 32 + j) * 4 | gains | [15:0] | grid P, node (i, j). 1.0 after configuration. Reads return the table in effect, or the completed one waiting (before 2026-12-20 write-only, reads 0) |
 
-CELL, BLACK and BYPASS are taken at each frame start. Gain writes take effect at once: a table written during a frame
-can tear that frame (load it in bypass or between streams).
+CELL, BLACK and BYPASS are taken at each frame start.
+Off 2026-12-20 (P10): "Gain writes take effect at once: a table written during a frame can tear that frame (load it
+in bypass or between streams)."
+Shadow table (P10 of `D9ISP_PLAN.md`, 2026-12-20): every grid has two banks (2048 x 16 instead of 1024 x 16). Writes
+go to the bank not in use; the write of grid 0 node (0, 0) starts a new table, the write of grid 3 node (31, 31)
+completes it, and a completed table takes effect at the next frame start (STATUS PENDING meanwhile). So the table is
+written whole and in order (grids 0..3, rows, columns), as the driver does; a table started and not completed never
+takes effect. No frame is shaded with two tables; the driver no longer bypasses the core during a load when SHADOW is
+set. Port B of each grid RAM serves the writes and the AXI reads (the read address is stable for the two clocks
+before RDATA). Test `shadow_table` (`test_lsc.py`): a table loaded during a slow frame leaves it on the old table,
+the next frame uses the new one, read-back, an incomplete table; the RTL before P10 gives 9597 pixels of that frame
+on the new table.
 
 ## Implementation
 

@@ -67,8 +67,14 @@ Table writes: the driver writes 32-bit words, two 16-bit entries each (entry 2i 
 1 << (IN_BPC - 1) words per table. A word is held in a one-entry buffer and written to all copies of its table
 (port A entry 2i, port B entry 2i+1) in the next clock in which no pixel is in the address stage; the AXI write
 response waits while the buffer is full. So tables can be rewritten while video runs (the driver does this for
-every gamma control change) without disturbing a pixel; a frame streaming during the rewrite sees old and new
-entries until the table is complete. Table reads over AXI return 0.
+every gamma control change) without disturbing a pixel. Table reads over AXI return 0.
+Off 2026-12-20 (P10): "a frame streaming during the rewrite sees old and new entries until the table is complete."
+Shadow tables (P10 of `D9ISP_PLAN.md`, 2026-12-20): each table RAM holds two banks (2^(IN_BPC+1) x IN_BPC, the
+bank is the top address bit). Writes go to the bank not in use; the first word of a table starts a new one there,
+its last word completes it. Completed tables take effect together at the next frame start, or at once between
+frames, once no table write came for 4096 clocks (so the three tables the driver writes one after the other switch
+in the same frame). A frame never mixes two tables. TABLES (0x7C) shows the state. Test `shadow_tables`
+(`test_gamma.py`); the RTL before P10 gives a frame with 6565 pixels on the new tables.
 
 ## Registers (AXI4-Lite, v_gamma_lut map)
 
@@ -82,6 +88,7 @@ entries until the table is complete. Table reads over AXI return 0.
 | 0x18 | HEIGHT | [15:0] lines per frame |
 | 0x20 | VIDEO_FORMAT | [15:0] stored only (the driver writes 0, RGB) |
 | 0x78 | BYPASS | own addition (the driver does not use it): [0] requested (1: no table, each component's OUT_BPC MSBs pass unchanged), [8] in effect (read only). Taken at each frame start (SOF), so a frame is never half bypassed. After configuration 0 (BYPASS_DEFAULT): the tables are used, as the driver expects. Like the tables, the request survives ap_rst_n (pulsed by the driver at stream on / off), so it can be set before streaming. |
+| 0x7C | TABLES | own addition (2026-12-20, P10), read only: [2:0] bank in use per table (LUT 0..2), [6:4] a completed table waits for the frame start |
 | 0x800 | LUT 0 (red) | 512 words (IN_BPC 10), write only |
 | 0x1000 | LUT 1 (green) | as LUT 0 |
 | 0x1800 | LUT 2 (blue) | as LUT 0 |

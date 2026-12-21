@@ -82,10 +82,12 @@ def rand_luts(rng):
     return [rng.integers(0, IMAX + 1, size=1 << IN_BPC) for _ in range(3)]
 
 
-async def load_luts(dut, luts):
+async def load_luts(dut, luts, wait=True):
     for n, lut in enumerate(luts):
         for i in range(0, len(lut), 2):
             await axil_write(dut, LUT_BASE[n] + 2 * i, (int(lut[i + 1]) << 16) | int(lut[i]))
+    if wait:                                         # P10 (2026-12-20): new tables take effect 4096 clocks after the
+        await ClockCycles(dut.ap_clk, 4200)          # last table write (at the next frame start or between frames)
 
 
 def model(img, luts):
@@ -326,6 +328,62 @@ async def table_writes_while_streaming(dut):
     await b.send_beats(b.frame_beats(img))
     await b.wait_beats(h * w // PPC)
     compare(b.take_frame(h, w), model(img, luts2), "frame after new tables")
+
+
+TABLES = 0x7C
+
+
+@cocotb.test()
+async def shadow_tables(dut):
+    """P10 (2026-12-20): new tables written while a frame streams do not touch it (they go to the other bank); they
+    take effect together at the next frame (TABLES shows the banks). A table started (word 0) but not completed
+    never takes effect. Fails without P10 (the frame mixes old and new tables; TABLES reads 0)."""
+    b = Bench(dut, gap=0, stall=0.05)
+    await b.start()
+    rng = np.random.default_rng(10)
+    A, B, C = rand_luts(rng), rand_luts(rng), rand_luts(rng)
+    await load_luts(dut, A)
+    v = await axil_read(dut, TABLES)
+    assert v == 0x07, f"TABLES {v:#x} after the first tables, want banks 1 1 1, none waiting"
+    w, h = 32 * PPC, 64
+    await configure(dut, w, h)
+    img = rand_img(h, w)
+    b.gap = 0.85                                     # a slow frame: the table load runs inside it
+    sender = cocotb.start_soon(b.send_beats(b.frame_beats(img)))
+    await ClockCycles(dut.ap_clk, 1500)
+    await load_luts(dut, B, wait=False)
+    assert len(b.beats) < h * w // PPC - 64, "the frame ended before the table load (test premise)"
+    for _ in range(20):                              # (the last word may still wait for a free RAM slot)
+        v = await axil_read(dut, TABLES)
+        if v == 0x77:
+            break
+    assert v == 0x77, f"TABLES {v:#x} with the new tables written: want all three waiting"
+    assert not sender.done(), "the frame ended before the tables were complete (test premise)"
+    await sender
+    await b.wait_beats(h * w // PPC)
+    compare(b.take_frame(h, w), model(img, A), "frame during the table load: old tables only")
+    b.gap = 0.1
+    await ClockCycles(dut.ap_clk, 4200)
+    v = await axil_read(dut, TABLES)
+    assert v == 0x00, f"TABLES {v:#x} between frames after the load: want banks 0 0 0, none waiting"
+    img = rand_img(h, w)
+    await b.send_beats(b.frame_beats(img))
+    await b.wait_beats(h * w // PPC)
+    compare(b.take_frame(h, w), model(img, B), "next frame: new tables")
+    # an incomplete table: started, not finished
+    await axil_write(dut, LUT_BASE[0], (int(C[0][1]) << 16) | int(C[0][0]))
+    await axil_write(dut, LUT_BASE[0] + 4, (int(C[0][3]) << 16) | int(C[0][2]))
+    await ClockCycles(dut.ap_clk, 4200)
+    assert await axil_read(dut, TABLES) == 0x00, "an incomplete table is waiting"
+    img = rand_img(h, w)
+    await b.send_beats(b.frame_beats(img))
+    await b.wait_beats(h * w // PPC)
+    compare(b.take_frame(h, w), model(img, B), "incomplete table: still the tables in use")
+    await load_luts(dut, C)
+    img = rand_img(h, w)
+    await b.send_beats(b.frame_beats(img))
+    await b.wait_beats(h * w // PPC)
+    compare(b.take_frame(h, w), model(img, C), "after the complete tables")
 
 
 @cocotb.test()

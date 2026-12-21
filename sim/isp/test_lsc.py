@@ -156,9 +156,12 @@ class Bench:
         self.lx, self.ly, self.black, self.bypass = lx, ly, black, bypass
 
     async def load(self, grids):
-        """write the nodes that differ from the table as it is"""
-        for p, i, j in np.argwhere(grids != self.grids):
-            await axil_write(self.dut, TABLE + int(p) * 0x1000 + (int(i) * 32 + int(j)) * 4, int(grids[p, i, j]))
+        """write the whole table in order, as the driver does (P10, 2026-12-20: the shadow table takes effect once its
+        last node is written, at the next frame start; was: only the nodes that differ)"""
+        for p in range(4):
+            for i in range(32):
+                for j in range(32):
+                    await axil_write(self.dut, TABLE + p * 0x1000 + (i * 32 + j) * 4, int(grids[p, i, j]))
         self.grids = grids.copy()
 
     async def send_frame(self, raw, dest=0x2B):
@@ -246,14 +249,17 @@ async def registers(dut):
     await b.configure(LX_MIN, 4, 64)
     assert await axil_read(dut, BLACK) == 64
     assert await axil_read(dut, BYPASS) == 0x100, "bypass stays in effect until a frame starts"
-    assert await axil_read(dut, TABLE) == 0, "table is write-only"
+    # Off 2026-12-20 (P10): assert await axil_read(dut, TABLE) == 0, "table is write-only"
+    assert await axil_read(dut, TABLE) == 4096, "table read-back: gain 1.0 after configuration"
+    assert await axil_read(dut, STATUS) == 8, "STATUS bit 3 (shadow table) not set"
     await run_frame(b, 6, 8 * PPC * 4, "identity")              # gains 1.0 after configuration: out = in
     assert await axil_read(dut, BYPASS) == 0
-    assert await axil_read(dut, STATUS) == 1
+    # Off 2026-12-20 (P10): assert await axil_read(dut, STATUS) == 1  (bit 3: shadow table)
+    assert await axil_read(dut, STATUS) == 9
     assert await axil_read(dut, FRAMES) == 1
     assert await axil_read(dut, SIZE) == 6 << 16 | 8 * PPC * 4
     await axil_write(dut, STATUS, 1)
-    assert await axil_read(dut, STATUS) == 0
+    assert await axil_read(dut, STATUS) == 8
 
 
 @cocotb.test()
@@ -315,16 +321,55 @@ async def grid_too_small(dut):
         await b.configure(lx, ly, 16)
         await b.load(shading_grids(h, w, lx, ly, "random"))      # all 32 x 32 nodes random: a wrap shows
         await run_frame(b, h, w, f"grid {n}")
-        st = await axil_read(dut, STATUS)
+        st = await axil_read(dut, STATUS) & 7                   # (& 7: bit 3 is the shadow table flag, P10)
         assert st == 3, f"grid {n}: STATUS {st:#x}, GRID not set"
         await axil_write(dut, STATUS, 2)
-        assert await axil_read(dut, STATUS) == 1, "GRID not cleared"
+        assert await axil_read(dut, STATUS) & 7 == 1, "GRID not cleared"
     for h, w in ((31 << LY_MIN, 2 << LX_MIN), (6, 31 << LX_MIN)):   # exactly covered: nodes 0 .. 31
         await run_frame(b, h, w, f"covered {h}x{w}")
-        assert await axil_read(dut, STATUS) == 1, f"GRID set by a {w}x{h} frame the grid covers"
+        assert await axil_read(dut, STATUS) & 7 == 1, f"GRID set by a {w}x{h} frame the grid covers"
     await b.configure(LX_MIN, LY_MIN, 16, bypass=1)
     await run_frame(b, 6, 34 << LX_MIN, "bypassed")
-    assert await axil_read(dut, STATUS) == 1, "GRID set while bypassed"
+    assert await axil_read(dut, STATUS) & 7 == 1, "GRID set while bypassed"
+
+
+@cocotb.test()
+async def shadow_table(dut):
+    """P10 (2026-12-20): a table loaded while a frame is shaded does not touch that frame (other bank); it takes
+    effect at the next frame start (STATUS bit 2 while it waits) and reads back; a table started but not completed
+    never takes effect. Fails without P10 (the frame mixes both tables; the table reads 0)."""
+    b = Bench(dut, gap=0.0, stall=0.0, blank=0, vblank=0)
+    await b.start()
+    h, w = 64, 4 << LX_MIN
+    await b.configure(LX_MIN, LY_MIN, 20)
+    ga = shading_grids(h, w, LX_MIN, LY_MIN, "random")
+    gb = shading_grids(h, w, LX_MIN, LY_MIN, "random")
+    await b.load(ga)
+    await run_frame(b, h, w, "table A")
+    # a slow frame with table B loaded during it
+    raw = picture(h, w)
+    b.gap = 0.95
+    sender = cocotb.start_soon(b.send_frame(raw))
+    await ClockCycles(dut.aclk, 200)
+    b.grids = ga                                                # (the model: the frame keeps table A)
+    for p in range(4):
+        for i in range(32):
+            for j in range(32):
+                await axil_write(dut, TABLE + p * 0x1000 + (i * 32 + j) * 4, int(gb[p, i, j]))
+    assert not sender.done(), "the frame ended before the table load (test premise)"
+    assert await axil_read(dut, STATUS) & 4, "STATUS: completed table not waiting"
+    for p, i, j in ((0, 0, 0), (1, 5, 7), (3, 31, 31)):
+        assert await axil_read(dut, TABLE + p * 0x1000 + (i * 32 + j) * 4) == gb[p, i, j], "read-back of the new table"
+    await sender
+    await b.check(raw, "frame during the load: table A only")
+    b.gap = 0.0
+    b.grids = gb.copy()
+    await run_frame(b, h, w, "next frame: table B")
+    assert await axil_read(dut, STATUS) & 4 == 0, "STATUS: table still waiting"
+    # started, not completed: node (0, 0) of grid 0 only
+    await axil_write(dut, TABLE, 1234)
+    await run_frame(b, h, w, "incomplete table: B stays")
+    assert await axil_read(dut, TABLE) == gb[0, 0, 0], "read-back: the table in effect"
 
 
 @cocotb.test()
