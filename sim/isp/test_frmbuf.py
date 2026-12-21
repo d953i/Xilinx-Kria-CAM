@@ -105,6 +105,8 @@ class Bench:
         self.bq = []
         self.bursts = 0
         self.taken = 0
+        self.hold = False               # AW and W not ready (memory stalled)
+        self.bresp_bad = 0              # the next n write responses SLVERR
 
     async def start(self):
         d = self.dut
@@ -173,7 +175,7 @@ class Bench:
     async def slave_aw(self):
         d = self.dut
         while True:
-            rdy = int(random.random() >= self.aw_stall)
+            rdy = int(random.random() >= self.aw_stall and not self.hold)
             d.m_axi_mm_video_AWREADY.value = rdy
             await ReadOnly()
             if rdy and int(d.m_axi_mm_video_AWVALID.value):
@@ -195,7 +197,7 @@ class Bench:
         cur = []
         self.wb = []
         while True:
-            rdy = int(random.random() >= self.w_stall)
+            rdy = int(random.random() >= self.w_stall and not self.hold)
             d.m_axi_mm_video_WREADY.value = rdy
             await ReadOnly()
             if rdy and int(d.m_axi_mm_video_WVALID.value):
@@ -227,8 +229,12 @@ class Bench:
             pend = [t - 1 for t in pend]
             due = [t for t in pend if t <= 0]
             d.m_axi_mm_video_BVALID.value = 1 if due else 0
+            d.m_axi_mm_video_BRESP.value = 0
             if due:
                 pend.remove(due[0])
+                if self.bresp_bad:
+                    d.m_axi_mm_video_BRESP.value = 2
+                    self.bresp_bad -= 1
             await RisingEdge(d.ap_clk)
 
     async def send(self, beats, timeout=100000):
@@ -679,6 +685,118 @@ async def flush_mid_frame(dut):
     assert not b.aw and not b.wb, f"after the flush: {len(b.aw)} AW, {len(b.wb)} W bursts unmatched"
     b.clear()
     await run(b, fmt, w, h, rng, "after flush")
+
+
+STATUS, LAST, COUNT, STALL = 0x70, 0x74, 0x78, 0x7C
+
+
+@cocotb.test()
+async def overflow_cut(dut):
+    """P5 (2026-12-20): memory stalled (AW / W never ready) in a frame. With STALL_MAX the writer cuts the frame once
+    the stream has waited that long: the rest of it is taken and dropped (the stream never waits for memory again in
+    that frame), ap_done once memory takes the writes; LAST / STATUS / COUNT report the cut, the lines before it are
+    written, none after; the next frame is whole and clean. STALL_MAX = 0: the old behaviour (the stream waits for
+    memory). Then the other status flags: write error (BRESP), short / long line, short frame (early SOF), long frame
+    (a line after HEIGHT). Fails on a writer without P5 (registers read 0, no cut: the stream stalls)."""
+    b = Bench(dut, gap=0.0, aw_stall=0.0, w_stall=0.0, b_lat=(1, 4))
+    await b.start()
+    rng = np.random.default_rng(20)
+    assert await b.rd(STALL) & 0xFFFF == 8192, f"STALL_MAX after reset {await b.rd(STALL) & 0xFFFF}"
+    fmt, w, h = RGBX8, 64 * PPC, 32
+    nb = w // PPC
+    stride, addrs = layout(fmt, w, h)
+    exp_len = planes_of(fmt, rand_img(fmt, 1, w, rng))[0].shape[1]
+    await b.wr(STALL, 512)
+    await b.program(fmt, w, h, stride, addrs, auto=True)
+    # ---- cut by overflow
+    img = rand_img(fmt, h, w, rng)
+    b.hold = True
+    await b.send(frame_beats(fmt, img), timeout=2000)      # every beat taken: the cut frees the stream
+    assert int(dut.fst.value) == 3, f"after the cut: not draining ({b.state()})"
+    assert await b.rd(STATUS) & 1, "STATUS: no overflow cut"
+    assert await b.rd(COUNT) & 0xFFFF == 1, f"COUNT {await b.rd(COUNT):#x}, want 1 cut"
+    assert await b.rd(STALL) >> 16 >= 512, f"longest stall {await b.rd(STALL) >> 16}"
+    b.hold = False
+    await b.wait_done(cor=False)
+    last = await b.rd(LAST)
+    n = last >> 16
+    assert last & 0x3F == 1, f"LAST flags {last & 0x3F:#x}, want overflow only"
+    assert 0 < n < h, f"LAST lines {n}"
+    e = planes_of(fmt, img)[0]
+    for y in range(n):
+        got = np.frombuffer(b.mem, dtype=np.uint8, count=exp_len, offset=addrs[0] + y * stride)
+        assert np.array_equal(got, e[y]), f"cut frame line {y} (of {n} complete)"
+    for y in range(n + 1, h):
+        assert all(v == FILL for v in b.mem[addrs[0] + y * stride:addrs[0] + (y + 1) * stride]), \
+            f"cut frame: line {y} written (cut after {n} lines)"
+    dut._log.info(f"overflow: cut after {n} lines, longest stall {await b.rd(STALL) >> 16} clocks")
+    # ---- the next frame whole
+    b.clear()
+    img = rand_img(fmt, h, w, rng)
+    await b.send(frame_beats(fmt, img))
+    await b.wait_done(cor=False)
+    b.check(fmt, img, stride, addrs, "after the cut")
+    assert await b.rd(LAST) == h << 16, f"LAST {await b.rd(LAST):#x} after a whole frame"
+    await b.wr(STATUS, 0x3F | 1 << 31)
+    assert await b.rd(STATUS) == 0, "STATUS not cleared"
+    assert await b.rd(STALL) >> 16 == 0, "longest stall not cleared"
+    # ---- STALL_MAX 0: the stream waits for memory, nothing cut
+    await b.wr(STALL, 0)
+    b.clear()
+    img = rand_img(fmt, h, w, rng)
+    b.hold = True
+    done = [False]
+
+    async def feed():
+        await b.send(frame_beats(fmt, img), timeout=100000)
+        done[0] = True
+    snd = cocotb.start_soon(feed())
+    await ClockCycles(dut.ap_clk, 6000)
+    assert not done[0] and int(dut.fst.value) == 2, f"STALL_MAX 0: the frame did not wait ({b.state()})"
+    assert await b.rd(STALL) >> 16 > 4000, f"STALL_MAX 0: longest stall {await b.rd(STALL) >> 16}"
+    b.hold = False
+    await snd
+    await b.wait_done(cor=False)
+    b.check(fmt, img, stride, addrs, "STALL_MAX 0")
+    assert await b.rd(LAST) == h << 16 and await b.rd(STATUS) == 0 and await b.rd(COUNT) & 0xFFFF == 1
+    await b.wr(COUNT, 0)
+    assert await b.rd(COUNT) == 0, "COUNT not cleared"
+    await b.wr(CTRL, 0)
+    await b.wr(STALL, 8192)
+    # ---- other flags, small frames
+    fmt, w, h = RGBX8, 16 * PPC, 4
+    nb = w // PPC
+    stride, addrs = layout(fmt, w, h)
+
+    async def frame(beats, want_last, want_status, tag):
+        await b.send(beats)
+        await b.wait_done(cor=False)
+        last, st = await b.rd(LAST), await b.rd(STATUS)
+        assert last & 0x3F == want_last, f"{tag}: LAST flags {last & 0x3F:#x}, want {want_last:#x}"
+        assert st == want_status, f"{tag}: STATUS {st:#x}, want {want_status:#x}"
+        await b.wr(STATUS, 0x3F)
+        return last >> 16
+    await b.program(fmt, w, h, stride, addrs, auto=True)
+    b.bresp_bad = 1
+    await frame(frame_beats(fmt, rand_img(fmt, h, w, rng)), 0x02, 0x02, "BRESP")
+    await frame(frame_beats(fmt, rand_img(fmt, h, w, rng), line_beats=lambda y: nb // 2 if y == 1 else nb),
+                0x10, 0x10, "short line")
+    await frame(frame_beats(fmt, rand_img(fmt, h, w, rng), line_beats=lambda y: nb + 1 if y == 2 else nb),
+                0x20, 0x20, "long line")
+    img = rand_img(fmt, h, w, rng)
+    lines = await frame(frame_beats(fmt, img)[:2 * nb + 3] + frame_beats(fmt, img), 0x04, 0x04, "short frame")
+    assert lines == 2, f"short frame: LAST lines {lines}"
+    assert await b.rd(COUNT) >> 16 == 1, f"COUNT {await b.rd(COUNT):#x}, want 1 short frame"
+    await frame(frame_beats(fmt, rand_img(fmt, h, w, rng)), 0x00, 0x00, "after the short frame")
+    img = rand_img(fmt, h + 1, w, rng)
+    await b.send(frame_beats(fmt, img))                     # a line too many: done after HEIGHT, then the extra line
+    await b.wait_done(cor=False)
+    await ClockCycles(dut.ap_clk, 20)
+    assert await b.rd(LAST) & 0x3F == 0, "long frame: LAST flags"
+    assert await b.rd(STATUS) == 0x08, f"long frame: STATUS {await b.rd(STATUS):#x}, want 0x08"
+    await b.wr(STATUS, 0x3F)
+    await frame(frame_beats(fmt, rand_img(fmt, h, w, rng)), 0x00, 0x00, "after the long frame")
+    await b.wr(CTRL, 0)
 
 
 @cocotb.test()

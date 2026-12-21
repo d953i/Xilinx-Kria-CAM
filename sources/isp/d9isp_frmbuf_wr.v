@@ -38,6 +38,20 @@
 // lets the writes in flight finish, empties its FIFOs and sets flush_done (cleared with flush). Plane addresses and
 // STRIDE must be multiples of 16 (DT xlnx,dma-align = <16>).
 //
+// Overflow and status (own additions, P5 of docs/D9ISP_PLAN.md, 2026-12-20; v_frmbuf_wr reads 0 there):
+// when memory does not take the writes, the plane FIFOs fill and the writer holds the stream. A stall longer than
+// STALL_MAX clocks inside a frame cuts the frame instead (like an early SOF: the partial line is closed, the rest of
+// the frame is taken and dropped, ap_done comes once the writes are out), so the stream upstream keeps flowing and the
+// loss is one frame the driver knows about, not lines lost somewhere upstream.
+//   0x70 STATUS  sticky, write 1 to clear: [0] overflow cut, [1] write error (BRESP SLVERR / DECERR), [2] short frame
+//                (early SOF), [3] long frame (beats after HEIGHT lines before the next SOF), [4] short line (TLAST
+//                before WIDTH), [5] long line (cut at WIDTH); write [31]: clear the longest stall
+//   0x74 LAST    the frame that ended last (latched with ap_done): [5:0] its flags (bits as STATUS, [3] always 0),
+//                [31:16] lines it completed
+//   0x78 COUNT   [15:0] frames cut by overflow, [31:16] short frames (saturating; any write clears both)
+//   0x7C STALL   [15:0] STALL_MAX (0: never cut, the stall lasts as long as memory does), [31:16] longest stall
+//                inside a frame, clocks (read only, saturating)
+//
 // AXI4 master: 128-bit data, 64-bit address, INCR bursts of up to 16 beats that do not cross 4 KB, up to MAXB bursts
 // in flight, write only (AR / R tied off). One clock (ap_clk) for everything, built for 300 MHz.
 // Addresses (2026-12-19): ADDR_W bits are used (ZynqMP HP / HPC ports: 49), kept in 16-byte units (bits
@@ -54,7 +68,10 @@ module d9isp_frmbuf_wr #
     parameter HAS_PLANAR = 1,               // YUV 4:4:4 planar
     parameter FAW        = 9,               // plane FIFO depth 2^FAW words of 16 bytes
     parameter MAXB       = 16,              // bursts in flight
-    parameter ADDR_W     = 49               // address bits used, 33..64 (the rest of the 64-bit AWADDR is 0)
+    parameter ADDR_W     = 49,              // address bits used, 33..64 (the rest of the 64-bit AWADDR is 0)
+    // STALL_MAX after reset: 8192 clocks = 25 us at 333 MHz, below what the CSI-2 receiver's line buffer (about 3
+    // lines of 10.6 us at IAS1 30 fps) absorbs; the driver may set its own
+    parameter STALL_MAX_DEFAULT = 8192
 )
 (
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 ap_clk CLK" *)
@@ -182,6 +199,15 @@ reg  [1:0]  r_fidm;
 wire        fst_idle;                       // no frame in progress
 wire        ev_start, ev_done;              // a frame started (registers latched) / finished
 wire        flush_ok;                       // the flush has drained everything
+reg  [5:0]  st_flags;                       // STATUS (P5)
+reg  [5:0]  fl_last;                        // LAST
+reg  [15:0] ln_last;
+reg  [15:0] n_ovf, n_short;                 // COUNT
+reg  [15:0] c_smax;                         // STALL_MAX
+reg  [15:0] stall_c, stall_hi;              // stall clocks now, longest
+reg  [5:0]  fl_cur;                         // flags of the frame in progress
+reg         ovf_go;                         // the stall reached STALL_MAX: cut the frame
+reg         f_norm;                         // the last frame ended after HEIGHT lines; no SOF since
 reg         rd_ctrl, rd_ctrl2;              // CTRL read: clear done / ready when RDATA is taken
 always @(posedge clk) begin
     rd_ctrl  <= !rst && s_axi_CTRL_ARVALID && s_axi_CTRL_ARREADY && s_axi_CTRL_ARADDR[6:2] == 5'd0;
@@ -248,6 +274,10 @@ always @(*) begin
     5'd20: rd_mux = {30'd0, r_fidm};
     5'd21: rd_mux = r_a2x[31:0];
     5'd22: rd_mux = r_a2x[63:32];
+    5'd28: rd_mux = {26'd0, st_flags};
+    5'd29: rd_mux = {ln_last, 10'd0, fl_last};
+    5'd30: rd_mux = {n_short, n_ovf};
+    5'd31: rd_mux = {stall_hi, c_smax};
     default: rd_mux = 32'd0;
     endcase
 end
@@ -269,7 +299,8 @@ wire        room;                           // all planes can take a beat
 wire        tv = s_axis_video_TVALID;
 wire        tu = s_axis_video_TUSER[0];
 wire        tl = s_axis_video_TLAST;
-wire        acc_run = (fst == F_RUN) && room && !gap && !r_flush;
+// Off 2026-12-20 (P5): wire acc_run = (fst == F_RUN) && room && !gap && !r_flush;
+wire        acc_run = (fst == F_RUN) && room && !gap && !r_flush && !ovf_go;   // (no beat in the clock of a cut)
 wire        sof_mid = tu && (ly != 16'd0 || lx != 16'd0);           // an SOF inside the frame
 wire        wt       = (fst == F_WAIT) || (fst == F_IDLE && r_start && !r_flush);   // waiting for an SOF
 wire        acc_wait = wt && room && !r_flush;                     // (an SOF beat is taken only while it may start)
@@ -290,7 +321,10 @@ assign ev_done  = (fst == F_DRAIN) && drained && !r_flush;
 // line without data (a beat of zero units), so the planes write its partial word and finish it; without it the units
 // stayed in the gearbox, the planes never went idle and ev_done never came: every later frame was dropped (R12,
 // review 2026-12-17)
-wire        f_end   = (fst == F_RUN) && !r_flush && (early || (ly >= f_h && !l_skip));
+// ovf: the stall reached STALL_MAX, the frame is cut like at an early SOF (P5)
+wire        ovf     = ovf_go && (fst == F_RUN) && !r_flush;
+// Off 2026-12-20 (P5): wire f_end = (fst == F_RUN) && !r_flush && (early || (ly >= f_h && !l_skip));
+wire        f_end   = (fst == F_RUN) && !r_flush && (early || ovf || (ly >= f_h && !l_skip));
 wire        close   = f_end && (lx != 16'd0) && !l_skip;
 
 // per-format layout (from the register value at the frame start)
@@ -332,8 +366,9 @@ always @(posedge clk) begin
             end
         end
         F_RUN: begin
-            if (r_flush || early) begin
-                fst <= F_DRAIN;                             // flush, or the frame was cut short
+            // Off 2026-12-20 (P5): if (r_flush || early) begin
+            if (r_flush || early || ovf) begin
+                fst <= F_DRAIN;                             // flush, or the frame was cut short (SOF, overflow)
             end else if (ly >= f_h && !l_skip) begin        // (>=: HEIGHT = 0 ends after the first beat or line)
                 fst <= F_DRAIN;
             end else if (take && acc_run) begin
@@ -361,6 +396,43 @@ end
 wire        b_in   = b_use || sof_ok;
 wire        b_last = sof_ok ? b_last0 : b_eol;
 wire [15:0] b_line = sof_ok ? 16'd0 : ly;
+
+// ------------------------------------------------------------------------------------------------ overflow, status (P5)
+// stall: a beat waits in a frame because the planes have no room (memory is slow); counted per stall
+wire        stall_now = (fst == F_RUN) && tv && !room && !r_flush;
+// the frame ends after HEIGHT lines (the F_RUN branches that go to F_DRAIN without a cut, and a 1-line frame)
+wire        h_end  = ((fst == F_RUN) && !r_flush && !early && !ovf &&
+                      ((ly >= f_h && !l_skip) ||
+                       (take && acc_run && l_skip && tl && ly == f_h) ||
+                       (take && acc_run && !l_skip && b_eol && tl && ly + 16'd1 == f_h))) ||
+                     (sof_ok && b_last0 && tl && r_height == 16'd1);
+wire        ev_bresp = m_axi_mm_video_BVALID && m_axi_mm_video_BRESP[1];   // SLVERR / DECERR (BREADY is 1)
+wire        ev_long  = take && !tu && f_norm && (fst != F_RUN) && !r_flush;
+wire        ev_sline = (b_use && tl && (lx + 16'd1 != f_nb)) || (sof_ok && tl && (f_nb_n != 16'd1));
+wire        ev_lline = (b_use && b_eol && !tl) || (sof_ok && b_last0 && !tl);
+wire [5:0]  fl_ev    = {ev_lline, ev_sline, 1'b0, early, ev_bresp, ovf};
+always @(posedge clk) begin
+    if (rst) begin
+        st_flags <= 6'd0; fl_last <= 6'd0; ln_last <= 16'd0; n_ovf <= 16'd0; n_short <= 16'd0;
+        c_smax <= STALL_MAX_DEFAULT; stall_c <= 16'd0; stall_hi <= 16'd0; fl_cur <= 6'd0; ovf_go <= 1'b0;
+        f_norm <= 1'b0;
+    end else begin
+        stall_c <= stall_now ? ((&stall_c) ? stall_c : stall_c + 16'd1) : 16'd0;
+        if (stall_c > stall_hi) stall_hi <= stall_c;
+        ovf_go  <= stall_now && (c_smax != 16'd0) && (stall_c >= c_smax);
+        fl_cur  <= (sof_ok ? 6'd0 : fl_cur) | fl_ev;      // (a frame's B responses all come before its ap_done)
+        if (ev_done) begin fl_last <= fl_cur | fl_ev; ln_last <= ly; end
+        if (ovf   && !(&n_ovf))   n_ovf   <= n_ovf + 16'd1;
+        if (early && !(&n_short)) n_short <= n_short + 16'd1;
+        if (h_end) f_norm <= 1'b1;
+        else if ((take && tu) || r_flush) f_norm <= 1'b0;
+        st_flags <= (wr_en && wr_idx == 5'd28) ? (st_flags & ~wr_data[5:0]) | fl_ev | {2'b00, ev_long, 3'b000}
+                                               : st_flags | fl_ev | {2'b00, ev_long, 3'b000};
+        if (wr_en && wr_idx == 5'd28 && wr_data[31]) stall_hi <= 16'd0;
+        if (wr_en && wr_idx == 5'd30) begin n_ovf <= 16'd0; n_short <= 16'd0; end
+        if (wr_en && wr_idx == 5'd31) c_smax <= wr_data[15:0];
+    end
+end
 // ------------------------------------------------------------------------------------------------ formatter
 // stage 1: the beat registered; stage 2: plane bytes (registered) -> gearboxes
 reg              s1_v, s1_eol, s1_even;

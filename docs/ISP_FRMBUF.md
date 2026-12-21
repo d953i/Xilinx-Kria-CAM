@@ -28,6 +28,22 @@ the KV260 2026-12-07 (`create_project.tcl` `FRMBUF own`, 14th argument of `build
   line (or its first beat). Before 2026-12-18 an SOF inside a line left the writer waiting for that line's end for
   ever: no ap_done, every later frame dropped (R12 in `D9ISP_PLAN.md`). ap_done and ISR[0] (interrupt with GIE and
   IER[0]) when the frame's last write response is in; ap_start clears unless auto-restart. ap_ready / ISR[1] at the frame start.
+- **Overflow cut and status** (P5 of `D9ISP_PLAN.md`, 2026-12-20): when the writer cannot take the stream for
+  STALL_MAX clocks in a row (memory too slow, the plane FIFO full), the rest of the frame is dropped (TREADY high,
+  beats discarded) instead of holding the stream up, which cut lines upstream; the frame ends as a short frame and
+  the next one is written whole. Own registers, not in AMD's map:
+
+| Offset | Name | Content |
+|---|---|---|
+| 0x70 | STATUS | sticky, write 1 to clear: [0] overflow cut, [1] write error (BRESP SLVERR / DECERR), [2] short frame (an SOF before HEIGHT lines), [3] long frame (more lines than HEIGHT), [4] short line, [5] long line. Writing bit 31 also clears the longest stall |
+| 0x74 | LAST | the last finished frame: [5:0] its flags (as STATUS), [31:16] lines written |
+| 0x78 | COUNT | [15:0] overflow cuts, [31:16] short frames (saturating); any write clears |
+| 0x7C | STALL | [15:0] STALL_MAX (read / write; reset STALL_MAX_DEFAULT 8192 clocks, 0 = never cut, wait as before), [31:16] longest stall seen (clocks, saturating) |
+
+  The driver returns a buffer whose frame had an overflow cut, a write error or a short frame as
+  `VB2_BUF_STATE_ERROR`, counts them (`status`: "writer status ..., errors, overflow cuts, last frame, stall limit,
+  longest"; `D9ISP_G_STATUS` fb_*), and clears STATUS / COUNT at stream start and with `CLR_ERRORS`. Test
+  `overflow_cut` (`test_frmbuf.py`).
 - **Flush** (the driver's stop: halt, flush, wait for flush_done, reset): the stream is dropped, bursts already
   issued finish, the FIFOs are emptied, flush_done is set (cleared with flush). No burst is issued while the flush
   is set, and one issued in the clock of the flush write finishes before the FIFOs are emptied (R13, 2026-12-18).
