@@ -141,7 +141,24 @@ control list:
 
 ```
 d9isp-qt [--pipeline <index|b0500000|imx519>] [--mode WxH] [--size WxH] [--start] [--tab <name>] [--font <pt>]
+         [--view nv12|rgb]
 ```
+
+Zero-copy preview (2026-12-20, "View" = NV12 video plane, the default where available): the ISP's scaler 4:2:0
+output (INFO [23]) as NV12, BT.601 full range, written by `isp_frmbuf_wr` straight into DRM dumb buffers imported
+as dma-bufs (V4L2_MEMORY_DMABUF, `bytesperline` = the dumb buffer's pitch) and scanned out by the DisplayPort
+controller's video layer (zynqmp-dpsub overlay plane, legacy SETPLANE per frame, two buffers held on screen). The
+video layer has no position or scaling: the camera image sits at the screen's top-left, and the Qt UI (fbdev at
+32 bpp, `video=1920x1080-32@60` in the Ubuntu `boot.scr`) clears the preview area to alpha 0. Per-pixel alpha
+needs `_build_scripts` kernel patch `0019-drm-xlnx-zynqmp-kms-pixel-blend-mode` (graphics plane "pixel blend mode"
+= Coverage; the app sets it while streaming, the kernel falls back to global alpha once the video plane is off).
+Without fbdev at 32 bpp, the patch, NV12 in the bitstream or on VNC the app names the reason and paints RGB24 frames
+as before. "Fit" output size (default): the largest 16:9 image in the preview area.
+
+On the KV260 (2026-12-20, plc5p, IAS1 4208x3120 at 30 fps): NV12 1008x566 and 1920x1080 at 30 fps, no frames
+dropped, the app at 1 % of one core (RGB24 at 1008x566: 95 %); framebuffer alpha 0 exactly over the image, blender
+global alpha bit off while streaming and back on after the app exits (also after `kill`); picture, UI around it and
+the overlay line checked on the monitor.
 
 Qt 5.14.2 for the board is cross-built on vmapache14 by `_component_libqt/qt5.14.x/build_qtlib_kv260_cross.sh`
 (qtbase only: linuxfb, VNC, evdev, udev, fontconfig; no OpenGL/X11): the Vitis 2025.2 aarch64 GCC 13.4 against a
