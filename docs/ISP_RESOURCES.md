@@ -91,6 +91,20 @@ WNS +0.024 ns (was +0.054; the engine's clock +0.199), WHS +0.010.
 Test bench (`zcu104_vcu/hdl/rgba2nv12/sim`, Verilator): the earlier cases and new ones for strides longer than the
 rows on both sides, short last beats, a row that starts just before a 4 KB boundary, writes that lag or are held and
 then released, slow write responses, register read-back: all pass; 15 of 15 injected faults in the changed code fail.
+
+On the KV260 (AOSP17, bitstream `plc,2026-12-22,09:50`), the same tests before and after:
+
+- `r2n_test` against the CPU reference, every Y / UV byte and the padding bytes, RGBA and BGRA: 1280x720, 1920x1080,
+  3840x2160, 4096x2160, 1080x2400, 36x8, 44x8, 200x6, 272x8, 1364x768, 68x4096 (all four last-beat lengths, strides
+  longer than the rows): 22 of 22 exact, before and after. Engine time unchanged: 720p 0.98 ms, 1080p 2.21 ms,
+  4K 8.82 ms. Loops of 2000 x 1080p, 400 x 4K and 20000 x 44x8 conversions: exact at the end.
+- Screen recording (the encoder's input goes through the engine): 20 s of 720p with the notification shade moving,
+  628 frames, the picture is right.
+- The design's other tests as before: 12 display modes with 0 underruns and 0 AXI errors, 720p60 video on an NV12
+  plane, both VCU decoders, three cameras (26.5 / 60.1 / 30.0 fps), UI frame rates; soak of 10 minutes and 30
+  start / stop cycles: 0 underruns, 0 AXI errors, 0 failed cycles. `report_cdc` as in the build before.
+- Not checked on the board: register read-back (the Android kernel has no /dev/mem; test bench only).
+
 ## IAS1 pipeline, placed and routed, 4 pixels per clock (2026-12-08)
 
 Same settings on both sides: 4 ppc, 4K-UHD, 5120-pixel lines (`ISP_MAX_COLS`), 10 bits to the writer, writer clock
