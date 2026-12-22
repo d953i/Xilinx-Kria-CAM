@@ -186,7 +186,8 @@ Every register runs free (no clock enable from back-pressure, as the other cores
   read latency 4), each tap takes its slot (two registers), PPC x 3 filters (`d9isp_scaler_fir6`, latency 8; since
   2026-12-22 the sums are in the DSPs: three tap pairs, in each the even tap's DSP makes its product (pair 0 adds the
   rounding 2048) and the odd tap's DSP, whose operands come one clock later, adds its product to it in its own
-  adder; the three pair sums are registered and added by one three-input adder (`use_dsp`: a seventh DSP), then
+  adder; the three pair sums are registered and added by one three-input adder in LUTs (not in a DSP: Vivado 2025.2
+  then loses a register; `sim/isp/fir6_net.tcl` compares the synthesized filter with the RTL), then
   clamp. Before: 6 multipliers with a fabric register each and a fabric adder tree. Same values out for every
   input, `sim/isp/tb_fir6_eq.sv` compares the two). Issue to output FIFO: 15
   clocks; 10 clocks of overhead per output line. Output FIFO with a reservation per issued beat (`d9isp_axis_out`).

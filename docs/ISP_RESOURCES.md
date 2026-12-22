@@ -109,10 +109,11 @@ On the KV260 (AOSP17, bitstream `plc,2026-12-22,09:50`), the same tests before a
 
 `Kria-TRIPLE-CAM_plc5p_333` against `_plc5p_sz3`. Three changes in one build:
 
-- `d9isp_scaler_fir6` (ISP_SCALER.md): the six taps as three DSP pairs (pre-adder inputs, the pair's sum in the
-  DSP) and one 3-operand add, instead of six multipliers and an adder tree in LUTs. Bit-exact, latency 8 as before.
+- `d9isp_scaler_fir6` (ISP_SCALER.md): the six taps as three DSP pairs (the second DSP of a pair adds its product
+  to the first one's) and one 3-operand add in LUTs, instead of six multipliers and an adder tree in LUTs.
+  Bit-exact, latency 8 as before (`_plc5p_333` had the add in a seventh DSP and wrong filters, see the end).
   The scaler alone at 2 ppc: 5712 -> 3984 LUT, 8632 -> 6496 FF, 84 -> 96 DSP. (Round 2 had left this: "needs a
-  delay line per tap, no gain". With the taps paired the delays fall into the DSP input registers.)
+  delay line per tap, no gain". With the taps paired only the odd tap's operands wait, one clock.)
 - `SCALER0 none` (the default with `KV260_PLC`): IAS0 has no PL scaler, the AP1302 scales and the writer takes the
   receiver's YUV 4:2:2 (`IN422`, ISP_FRMBUF.md).
 - All three pipelines on the 333.333 MHz writer clock (ISP_PLAN.md, Design decisions): no 400 MHz clock, no
@@ -144,7 +145,13 @@ the clock change itself is 1.9k LUT and 3.2k FF, and no CLBs (the placer spreads
 Sims (Verilator + cocotb): the old and the new filter side by side on random taps and coefficients (10 and 8 bit,
 2 M clocks) equal; scaler 58 tests, writer with `IN422` 14 of 14, d9isp_top in the new clock arrangement
 (`ISP_TOP_CFG=fb`) 4 of 4 at 2 and 4 ppc, and with the writer's register crossing taken out 3 of them fail.
-On the KV260: not installed yet (2026-12-22).
+On the KV260 (2026-12-22): `_plc5p_333` ran, with **wrong filters** in both d9ISP scalers. Frame rates, soak (10 min and
+30 start/stop cycles), compositor, rgba2nv12 and VCU passed, but the last 4 input pixels of every line were stale, and
+the whole picture was filtered with taps 2 and 3 one clock early. `use_dsp` stood on the filter module: Vivado 2025.2
+put the final add into a seventh DSP and lost the register of the middle pair. The RTL is right, so no RTL simulation
+showed it, and the frame rate tests do not look at pixels. Fix: `use_dsp` only on the products and pair sums, the final
+add kept in LUTs; `sim/isp/fir6_net.tcl` compares the synthesized filter with the RTL (fails on the old filter, passes
+on the new one at 10 and 8 bits). The numbers above are those of `_plc5p_333`; the corrected build is `_plc5p_333b`.
 
 ## IAS1 pipeline, placed and routed, 4 pixels per clock (2026-12-08)
 

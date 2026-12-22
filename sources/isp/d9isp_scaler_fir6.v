@@ -25,7 +25,11 @@
 // clamp). Stages: operand registers (1; odd taps 1 and 2), products (2; odd taps 3), even tap's P (3), pair sum P
 // (4), fabric registers (5), sum (6), overflow flags (7), clamp (8).
 
-(* use_dsp = "yes" *)
+// The sum of the three pairs must stay in the fabric (2026-12-22): with use_dsp on the whole module Vivado 2025.2 put
+// it into a seventh DSP, took the middle pair from the P cascade and lost its register f1: taps 2 and 3 were one clock
+// early in the netlist (the RTL is right). Each scaler pass then mixed in pixels of the next beat, and the last pixels
+// of every line were wrong. sim/isp/fir6_net.tcl compares the synthesized netlist with this RTL.
+// Off 2026-12-22: (* use_dsp = "yes" *) on the module
 module d9isp_scaler_fir6 #
 (
     parameter BPC = 10
@@ -75,13 +79,13 @@ for (k = 0; k < 3; k = k + 1) begin : g_pair
     // even tap: A / B registers, M, P = product (+ 2048 in pair 0)
     reg signed [BPC:0]  xe;
     reg signed [15:0]   ce;
-    reg signed [PW-1:0] me;
-    reg signed [SW-1:0] pe;
+    (* use_dsp = "yes" *) reg signed [PW-1:0] me;
+    (* use_dsp = "yes" *) reg signed [SW-1:0] pe;
     // odd tap: two A / B registers, M, P = product + the even tap's P
     reg signed [BPC:0]  xo1, xo;
     reg signed [15:0]   co1, co;
-    reg signed [PW-1:0] mo;
-    reg signed [SW-1:0] po;
+    (* use_dsp = "yes" *) reg signed [PW-1:0] mo;
+    (* use_dsp = "yes" *) reg signed [SW-1:0] po;
     always @(posedge clk) begin
         xe  <= $signed({1'b0, x[(2*k)*BPC +: BPC]});
         ce  <= $signed(c[(2*k)*16 +: 16]);
@@ -98,7 +102,8 @@ for (k = 0; k < 3; k = k + 1) begin : g_pair
 end
 endgenerate
 
-reg signed [SW-1:0] f0, f1, f2, s;      // stages 5, 6
+(* keep = "true" *) reg signed [SW-1:0] f0, f1, f2;     // stage 5
+(* use_dsp = "no" *) reg signed [SW-1:0] s;               // stage 6
 reg                 neg, ovf;           // stage 7
 reg  [BPC-1:0]      v;
 
