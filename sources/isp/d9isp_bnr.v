@@ -206,9 +206,30 @@ always @(posedge aclk) if (i_take && i_sof) dest_in <= i_dest;
 // Taken at the first window beat of a frame, valid from stage 1 on (the tables are first read in stages 2 and 6). At
 // least two rows of slots lie between the last beat of a frame and the first one of the next, more than the pipeline
 // is long, so all stages use them directly.
-reg  [7:0] a_wt [0:15];
-reg  [7:0] a_sc [0:15];
-integer u;
+// Off 2026-12-21 (size): two flip-flop tables copied at the frame's first beat; every pixel read WEIGHT through a
+// 16:1 multiplexer per neighbour (512 LUTs at 2 pixels per clock) and SCALE through one more.
+//reg  [7:0] a_wt [0:15];
+//reg  [7:0] a_sc [0:15];
+//integer u;
+// 2026-12-21: both tables twice in distributed RAM (bank a_bank is the frame's, read by the pipeline). The registers
+// are copied into the other bank all the time, one entry per clock, and a frame's first beat switches banks, so a
+// frame still has one table from its first beat to its last. A register write less than 16 clocks before that beat
+// may reach the frame after it only in part (the frame after that one has all of it); before, a frame could already
+// start between the four register writes of a table.
+// WEIGHT has one read per neighbour and pixel (16 at 2 pixels per clock): one RAM with that many read ports Vivado
+// builds from registers ("DRAM implementation is not possible", 1152 LUTs), so each neighbour has its own copy
+// (wt_m, below), all written alike.
+(* ram_style = "distributed" *) reg [7:0] a_sc [0:31];
+reg        a_bank;
+reg  [3:0] cp_i;
+wire [4:0] cp_a  = {~a_bank, cp_i};             // entry written this clock
+wire [7:0] cp_wt = c_wt[cp_i];
+always @(posedge aclk) begin
+    cp_i <= rst ? 4'd0 : cp_i + 4'd1;
+    a_sc[cp_a] <= c_sc[cp_i];
+    if (rst)                a_bank <= 1'b0;
+    else if (w_go && w_sof) a_bank <= ~a_bank;
+end
 always @(posedge aclk) begin
     if (rst) begin
         act_bypass <= (BYPASS_DEFAULT != 0);
@@ -217,12 +238,13 @@ always @(posedge aclk) begin
         act_bypass <= c_bypass;
         dest_act   <= dest_in;
     end
-    if (w_go && w_sof) begin
-        for (u = 0; u < 16; u = u + 1) begin
-            a_wt[u] <= c_wt[u];
-            a_sc[u] <= c_sc[u];
-        end
-    end
+    // Off 2026-12-21 (size, tables in distributed RAM above):
+    //if (w_go && w_sof) begin
+    //    for (u = 0; u < 16; u = u + 1) begin
+    //        a_wt[u] <= c_wt[u];
+    //        a_sc[u] <= c_sc[u];
+    //    end
+    //end
 end
 
 // ------------------------------------------------------------------ pipeline
@@ -271,7 +293,8 @@ for (g = 0; g < PPC; g = g + 1) begin : g_px
 
     // 2: SCALE of the centre's level
     reg [7:0] k2;
-    always @(posedge aclk) k2 <= a_sc[cc[1][BPC-1 -: 4]];
+    // Off 2026-12-21: always @(posedge aclk) k2 <= a_sc[cc[1][BPC-1 -: 4]];
+    always @(posedge aclk) k2 <= a_sc[{a_bank, cc[1][BPC-1 -: 4]}];
 
     wire signed [PW-1:0] p8w [0:7];
     for (i = 0; i < 8; i = i + 1) begin : g_nb
@@ -296,8 +319,11 @@ for (g = 0; g < PPC; g = g + 1) begin : g_px
         reg [7:0] w6;
         always @(posedge aclk) begin
             x5 <= (|m4[BPC+7:10]) ? 4'd15 : m4[9:6];
-            w6 <= a_wt[x5];
+            // Off 2026-12-21: w6 <= a_wt[x5];
+            w6 <= wt_m[{a_bank, x5}];
         end
+        (* ram_style = "distributed" *) reg [7:0] wt_m [0:31];     // 2026-12-21: this neighbour's copy of WEIGHT
+        always @(posedge aclk) wt_m[cp_a] <= cp_wt;
         // 7, 8: weight x difference (DSP)
         (* use_dsp = "yes" *) reg signed [PW-1:0] p7, p8;
         always @(posedge aclk) begin

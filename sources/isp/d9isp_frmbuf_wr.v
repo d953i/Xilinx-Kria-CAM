@@ -716,6 +716,21 @@ function [15:0] smask;                      // strobes of the first n bytes (n >
     end
 endfunction
 
+// 2026-12-21 (size): the strobes from the line's byte count clamped to 0..16. smask(bl) on the 19-bit count was 16
+// comparisons of 19 bits, three times per plane. The masks of the small counts (pend_u, tot) stay as they were written:
+// with them as separate byte-count wires Vivado no longer removed the gearbox registers a plane cannot use (chroma
+// planes: gb 116 -> 256, pend_d 0 -> 128 flip-flops), which cost more than the strobes saved.
+wire        bl_pos  = !bl[18] && (|bl[17:0]);
+wire        bl_ge16 = !bl[18] && (|bl[17:4]);
+wire [4:0]  bl_c    = bl_ge16 ? 5'd16 : bl_pos ? {1'b0, bl[3:0]} : 5'd0;
+function [15:0] smask5;                     // strobes of the first n bytes, n = 0..16
+    input [4:0] n;
+    integer z;
+    begin
+        for (z = 0; z < 16; z = z + 1) smask5[z] = (n > z);
+    end
+endfunction
+
 reg  [2*NU*UB-1:0] nb;                      // gb with the beat's units appended
 reg  [LU+1:0]      tot;
 always @(*) begin
@@ -734,14 +749,16 @@ always @(posedge clk) begin
         if (pend) begin                                     // the line's partial last word
             pend <= 1'b0;
             if (bl > 0) begin
-                w_v <= 1'b1; w_d <= pend_d; w_s <= smask(bl) & smask(pend_u * PPC);
+                // Off 2026-12-21 (size): w_s <= smask(bl) & smask(pend_u * PPC);
+                w_v <= 1'b1; w_d <= pend_d; w_s <= smask5(bl_c) & smask(pend_u * PPC);
             end
             l_v <= 1'b1; l_n <= wc + (bl > 0);
             wc <= 13'd0; bl <= $signed({1'b0, lb});
         end else if (in_v) begin
             if (tot >= NU) begin
                 if (bl > 0) begin
-                    w_v <= 1'b1; w_d <= nb[0 +: NU * UB]; w_s <= smask(bl);
+                    // Off 2026-12-21 (size): w_s <= smask(bl);
+                    w_v <= 1'b1; w_d <= nb[0 +: NU * UB]; w_s <= smask5(bl_c);
                 end
                 if (in_eol && tot > NU) begin               // full word now, the rest next clock
                     pend <= 1'b1; pend_d <= nb[NU * UB +: NU * UB]; pend_u <= tot - NU;
@@ -757,7 +774,8 @@ always @(posedge clk) begin
                 end
             end else if (in_eol) begin
                 if (tot != 0 && bl > 0) begin
-                    w_v <= 1'b1; w_d <= nb[0 +: NU * UB]; w_s <= smask(bl) & smask(tot * PPC);
+                    // Off 2026-12-21 (size): w_s <= smask(bl) & smask(tot * PPC);   (tot < NU here: < 16 bytes)
+                    w_v <= 1'b1; w_d <= nb[0 +: NU * UB]; w_s <= smask5(bl_c) & smask(tot * PPC);
                 end
                 l_v <= 1'b1; l_n <= wc + (tot != 0 && bl > 0);
                 wc <= 13'd0; bl <= $signed({1'b0, lb}); gf <= {(LU+1){1'b0}};

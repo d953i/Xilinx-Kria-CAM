@@ -61,7 +61,12 @@ range; following the AE's gain is a possible later step.
 | 0x78 | BYPASS | [0] BYPASS, [8] ACTIVE (RO) | 0x101 | 1: pixels leave unmodified (same latency); CHANGED keeps counting |
 | 0x7C | ID | RO | 0x424E5231 | "BNR1" |
 
-All settings, the tables included, are taken at each frame start. Out of reset the block is bypassed, like the other
+All settings, the tables included, are taken at each frame start. (Since 2026-12-21 the tables are two banks of
+distributed RAM: the registers are copied into the bank not in use, one entry per clock, and a frame's first beat
+switches banks. A frame still has one table from its first beat to its last; a table write less than 16 clocks
+before that beat may reach that frame only in part and the next one in full. Each neighbour has its own copy of
+WEIGHT: one RAM with 16 read ports Vivado builds from registers. At 2 pixels per clock, synthesis alone: 2054 ->
+1689 LUT, 2390 -> 2139 FF.) Out of reset the block is bypassed, like the other
 d9isp blocks.
 
 ## Frame end
