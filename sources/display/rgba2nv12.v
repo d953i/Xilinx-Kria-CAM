@@ -25,6 +25,9 @@
 //  0x38 CYCLES   RO clock cycles of the last run
 //  0x40 Y_RG [10:0] CY_R [26:16] CY_G    0x44 Y_B_OFF [10:0] CY_B [31:16] Y_OFF (Q8, includes the rounding 0.5)
 //  0x48 U_RG     0x4C U_B_OFF            0x50 V_RG     0x54 V_B_OFF
+//The configuration registers (0x0C..0x18, 0x20..0x34, 0x40..0x54) read back as written, from a small RAM next to
+//them (2026-12-22); ID, CTRL, STATUS and CYCLES come from the logic, every other offset reads 0. A reset without a
+//new bitstream puts the coefficients back to their defaults while their read-back keeps the last values written.
 //
 //Claude 2026-12-13
 
@@ -173,6 +176,29 @@ module rgba2nv12 #
         end
     end
 
+    //2026-12-22 (size): the configuration registers read back from a 32 x 32 distributed RAM written along with them.
+    //The multiplexer over all the registers was 180 LUTs, and address bits 63:ADDR_W were kept for it alone (now
+    //they have no load and synthesis removes them).
+    (* ram_style = "distributed" *) reg [31:0] shadow [0:31];
+    integer si;
+    initial begin
+        for (si = 0; si < 32; si = si + 1) shadow[si] = 32'd0;
+        shadow[5'h10] = {5'd0, 11'd129, 5'd0, 11'd66};      //the reset values of the coefficients
+        shadow[5'h11] = {16'h1080, 5'd0, 11'd25};
+        shadow[5'h12] = {5'd0, 11'h7B6, 5'd0, 11'h7DA};     //-74, -38
+        shadow[5'h13] = {16'h8080, 5'd0, 11'd112};
+        shadow[5'h14] = {5'd0, 11'h7A2, 5'd0, 11'd112};     //-94
+        shadow[5'h15] = {16'h8080, 5'd0, 11'h7EE};          //-18
+    end
+    always @(posedge aclk)
+        if (wr_fire && (s_axi_awaddr[15:7] == 9'd0)) shadow[s_axi_awaddr[6:2]] <= s_axi_wdata;
+
+    wire [4:0]  ra       = s_axi_araddr[6:2];
+    wire        ra_low   = (s_axi_araddr[15:7] == 9'd0);
+    wire        ra_cfg   = ra_low & (((ra >= 5'h03) & (ra <= 5'h06)) | ((ra >= 5'h08) & (ra <= 5'h0D)) |
+                                     ((ra >= 5'h10) & (ra <= 5'h15)));
+    wire [31:0] shadow_q = shadow[ra];
+
     always @(posedge aclk) begin
         if (!aresetn) begin
             rvalid_r <= 1'b0;
@@ -181,28 +207,17 @@ module rgba2nv12 #
             if (s_axi_rready) rvalid_r <= 1'b0;
             if (rd_fire) begin
                 rvalid_r <= 1'b1;
-                if (s_axi_araddr[15:8] != 8'd0) rdata_r <= 32'd0;
-                else case (s_axi_araddr[7:2])
-                    6'h00: rdata_r <= 32'h52324E01;
-                    6'h01: rdata_r <= {29'd0, swap_rb, irq_en, 1'b0};
-                    6'h02: rdata_r <= {29'd0, st_err, st_done, busy};
-                    6'h03: rdata_r <= {19'd0, width};
-                    6'h04: rdata_r <= {19'd0, height};
-                    6'h05: rdata_r <= {12'd0, src_stride};
-                    6'h06: rdata_r <= {12'd0, dst_stride};
-                    6'h08: rdata_r <= src_addr[31:0];
-                    6'h09: rdata_r <= src_addr[63:32];
-                    6'h0A: rdata_r <= dsty_addr[31:0];
-                    6'h0B: rdata_r <= dsty_addr[63:32];
-                    6'h0C: rdata_r <= dstuv_addr[31:0];
-                    6'h0D: rdata_r <= dstuv_addr[63:32];
-                    6'h0E: rdata_r <= cycles;
-                    6'h10: rdata_r <= {5'd0, cy_g, 5'd0, cy_r};
-                    6'h11: rdata_r <= {y_off, 5'd0, cy_b};
-                    6'h12: rdata_r <= {5'd0, cu_g, 5'd0, cu_r};
-                    6'h13: rdata_r <= {u_off, 5'd0, cu_b};
-                    6'h14: rdata_r <= {5'd0, cv_g, 5'd0, cv_r};
-                    6'h15: rdata_r <= {v_off, 5'd0, cv_b};
+                // Off 2026-12-22 (size): a case over every register (6'h03: {19'd0, width} ... 6'h15: {v_off, 5'd0,
+                // cv_b}); the configuration registers now come from the shadow RAM
+                //if (s_axi_araddr[15:8] != 8'd0) rdata_r <= 32'd0;
+                //else case (s_axi_araddr[7:2]) ...
+                if (ra_cfg)       rdata_r <= shadow_q;
+                else if (!ra_low) rdata_r <= 32'd0;
+                else case (ra)
+                    5'h00:   rdata_r <= 32'h52324E01;
+                    5'h01:   rdata_r <= {29'd0, swap_rb, irq_en, 1'b0};
+                    5'h02:   rdata_r <= {29'd0, st_err, st_done, busy};
+                    5'h0E:   rdata_r <= cycles;
                     default: rdata_r <= 32'd0;
                 endcase
             end
@@ -306,8 +321,11 @@ module r2n_core #
     reg [8:0]  out_beats;               //Y (= UV) beats per row, ceil(width / 16), up to 256
     reg [12:0] rows_m1;
     reg [11:0] uv_rows_m1;
-    reg [19:0] sstride, dstride;
+    // Off 2026-12-22 (size): reg [19:0] sstride, dstride;  (added to the row-base registers, which are gone)
+    reg [19:0] sgap, dgap;              //bytes from the end of a row's data to the start of the next row
+    reg [2:0]  last_sg;                 //byte strobes of a row's last output beat: bytes 15:12, 11:8, 7:4
     reg        swap;
+    wire [12:0] w_up = width + 13'd15;  //[12:4]: output beats per row
 
     //min(16, rem, beats to the next 4 KB boundary)
     function [4:0] burst_len;
@@ -324,11 +342,13 @@ module r2n_core #
 
     //---------------------------------------------------------------- R input register
     reg         r_v;
-    reg [127:0] r_d;
+    // Off 2026-12-22 (size): reg [127:0] r_d;  the alpha bytes are not used: 32 flip-flops and half a RAMB36 of the
+    // read FIFO
+    reg [95:0]  r_d;
     reg         r_err;
     always @(posedge clk) begin
         r_v   <= rvalid & ~rst;
-        r_d   <= rdata;
+        r_d   <= {rdata[119:96], rdata[87:64], rdata[55:32], rdata[23:0]};
         r_err <= rvalid & rresp[1];
     end
 
@@ -336,11 +356,16 @@ module r2n_core #
     reg              rd_active;
     reg [12:0]       rd_row;
     reg [10:0]       rd_beat;
-    reg [ADDR_W-1:0] rd_addr, rd_base;
+    // Off 2026-12-22 (size): rd_base, rd_base_next (and wy_ / wu_): a row started at base + stride, which took two
+    // more ADDR_W-bit registers and an adder per engine. Now the address runs on to the end of the row's data and the
+    // gap to the next row (stride - row bytes) is added by the address adder in two cycles (*_gap, *_gap2).
+    //reg [ADDR_W-1:0] rd_addr, rd_base;
+    reg [ADDR_W-1:0] rd_addr;
+    reg              rd_gap, rd_gap2;
     reg [10:0]       rcred;             //outstanding read beats + read FIFO occupancy
     reg [4:0]        rd_len_r;
     reg              rd_ok_r, rd_last_r;
-    reg [ADDR_W-1:0] rd_addr_inc, rd_base_next;
+    reg [ADDR_W-1:0] rd_addr_inc;
     reg [1:0]        rd_cool;
     wire             px_take;
     //Abort: no new bursts (the *_ok_r flags are a cycle late, hence the gate), read beats still on their way are
@@ -357,13 +382,13 @@ module r2n_core #
         rd_len_r     <= burst_len(in_beats - rd_beat, rd_addr[11:4]);
         rd_ok_r      <= rd_active & ~rd_issue & (rcred_n + {6'd0, rd_len_r} <= RCRED_MAX);
         rd_last_r    <= (rd_beat + {6'd0, rd_len_r} == in_beats);
-        rd_addr_inc  <= rd_addr + {rd_len_r, 4'd0};
-        rd_base_next <= rd_base + sstride;
+        // Off 2026-12-22 (size): rd_addr_inc <= rd_addr + {rd_len_r, 4'd0};  rd_base_next <= rd_base + sstride;
+        rd_addr_inc  <= rd_addr + {{(ADDR_W-20){1'b0}}, (rd_gap ? sgap : {11'd0, rd_len_r, 4'd0})};
     end
 
     //---------------------------------------------------------------- read FIFO
-    wire [127:0] rf_dout;
-    r2n_fifo #(.W(128), .AW(9)) rfifo
+    wire [95:0]  rf_dout;
+    r2n_fifo #(.W(96), .AW(9)) rfifo
     (
         .clk(clk), .rst(frst), .wr_en(r_v), .din(r_d), .rd_en(rf_pop), .dout(rf_dout), .valid(rf_valid)
     );
@@ -398,8 +423,8 @@ module r2n_core #
             s1_last <= px_last;
             s1_beat <= px_beat[9:0];
             for (i = 0; i < 4; i = i + 1)
-                s1_pix[i*24 +: 24] <= swap ? {rf_dout[i*32 +: 8], rf_dout[i*32+8 +: 8], rf_dout[i*32+16 +: 8]}
-                                           : {rf_dout[i*32+16 +: 8], rf_dout[i*32+8 +: 8], rf_dout[i*32 +: 8]};
+                s1_pix[i*24 +: 24] <= swap ? {rf_dout[i*24 +: 8], rf_dout[i*24+8 +: 8], rf_dout[i*24+16 +: 8]}
+                                           : rf_dout[i*24 +: 24];
         end
     end
     //s1_pix per pixel: [7:0] R, [15:8] G, [23:16] B
@@ -471,7 +496,7 @@ module r2n_core #
             reg  signed [8:0] r, g, b;
             reg  signed [19:0] pr, pg, pb;
             reg  signed [22:0] ys, ys_a, ys_b;
-            reg  [7:0] yc, yd, ye;
+            reg  [7:0] yc;              // Off 2026-12-22 (size): yd, ye (the Y packer takes stage 6)
             always @(posedge clk) begin
                 r  <= {1'b0, s1_pix[gi*24 +: 8]};
                 g  <= {1'b0, s1_pix[gi*24+8 +: 8]};
@@ -483,10 +508,10 @@ module r2n_core #
                 ys_b <= pb + $signed({7'd0, y_off});
                 ys <= ys_a + ys_b;
                 yc <= ys[22] ? 8'd0 : (|ys[21:16]) ? 8'hFF : ys[15:8];
-                yd <= yc;
-                ye <= yd;
+                //yd <= yc;
+                //ye <= yd;
             end
-            assign y5[gi*8 +: 8] = ye;
+            assign y5[gi*8 +: 8] = yc;
         end
     endgenerate
 
@@ -517,51 +542,69 @@ module r2n_core #
     endgenerate
 
     //---------------------------------------------------------------- packers (4 RGBA beats -> 1 output beat)
+    // Off 2026-12-22 (size): each packer put the new 4 bytes into the word in front of its FIFO (y_dn = y_acc with slot
+    // y_k replaced by y5: a 128-bit multiplexer per packer) and kept the byte strobes with the data (16 bits through
+    // the FIFOs and the W skid buffer). Now a slot is loaded with its enable alone and the word goes into the FIFO a
+    // cycle later, from the register; the strobes of a row's last beat follow from the width (last_sg, at the W
+    // output). Y is taken at stage 6 (it was delayed to stage 8 only to line it up with UV).
+    //reg  [127:0] y_acc, uv_acc;  reg [15:0] y_stb, uv_stb;  reg [1:0] y_k, uv_k;
+    //reg  [127:0] y_dn, uv_dn;    reg [15:0] y_sn, uv_sn;
+    //always @(*) begin
+    //    y_dn = y_acc;   y_sn = y_stb;   y_dn[y_k*32 +: 32] = y5;     y_sn[y_k*4 +: 4]   = 4'hF;
+    //    uv_dn = uv_acc; uv_sn = uv_stb; uv_dn[uv_k*32 +: 32] = uv5;  uv_sn[uv_k*4 +: 4] = 4'hF;
+    //end
+    //wire y_push  = s8_v & ((y_k == 2'd3) | s8_last);
+    //wire uv_push = s8_v & s8_odd & ((uv_k == 2'd3) | s8_last);
+    //always @(posedge clk) begin
+    //    if (rst | (start & ~busy)) begin
+    //        y_k <= 2'd0;  y_stb <= 16'd0;  uv_k <= 2'd0;  uv_stb <= 16'd0;
+    //    end else begin
+    //        if (s8_v) begin
+    //            if (y_push) begin y_k <= 2'd0; y_stb <= 16'd0; end
+    //            else        begin y_k <= y_k + 2'd1; y_stb <= y_sn; y_acc <= y_dn; end
+    //        end
+    //        if (s8_v & s8_odd) begin
+    //            if (uv_push) begin uv_k <= 2'd0; uv_stb <= 16'd0; end
+    //            else         begin uv_k <= uv_k + 2'd1; uv_stb <= uv_sn; uv_acc <= uv_dn; end
+    //        end
+    //    end
+    //end
     reg  [127:0] y_acc, uv_acc;
-    reg  [15:0]  y_stb, uv_stb;
     reg  [1:0]   y_k, uv_k;
-    reg  [127:0] y_dn, uv_dn;
-    reg  [15:0]  y_sn, uv_sn;
-    always @(*) begin
-        y_dn = y_acc;   y_sn = y_stb;
-        y_dn[y_k*32 +: 32] = y5;
-        y_sn[y_k*4 +: 4]   = 4'hF;
-        uv_dn = uv_acc; uv_sn = uv_stb;
-        uv_dn[uv_k*32 +: 32] = uv5;
-        uv_sn[uv_k*4 +: 4]   = 4'hF;
+    reg          y_push, uv_push;                   //the word in y_acc / uv_acc is complete: into the FIFO now
+    wire         y_in    = s6_v;                    //Y of an RGBA beat (stage 6)
+    wire         uv_in   = s8_v & s8_odd;           //U, V of an RGBA beat of an odd row (stage 8)
+    wire         y_full  = (y_k == 2'd3) | s6_last;
+    wire         uv_full = (uv_k == 2'd3) | s8_last;
+
+    //A slot written in the cycle of a push belongs to the next word: the FIFO takes the old value on that clock edge.
+    //The slots a row's short last word does not fill keep older bytes; their strobes are off.
+    always @(posedge clk) begin
+        if (y_in)  y_acc[y_k*32 +: 32]   <= y5;
+        if (uv_in) uv_acc[uv_k*32 +: 32] <= uv5;
     end
-    // Off 2026-12-19: stage 7 (DSP input, product and sum stages)
-    //wire y_push  = s5_v & ((y_k == 2'd3) | s5_last);
-    //wire uv_push = s5_v & s5_odd & ((uv_k == 2'd3) | s5_last);
-    wire y_push  = s8_v & ((y_k == 2'd3) | s8_last);
-    wire uv_push = s8_v & s8_odd & ((uv_k == 2'd3) | s8_last);
 
     always @(posedge clk) begin
         if (rst | (start & ~busy)) begin
-            y_k <= 2'd0;  y_stb <= 16'd0;  uv_k <= 2'd0;  uv_stb <= 16'd0;
+            y_k <= 2'd0;  uv_k <= 2'd0;  y_push <= 1'b0;  uv_push <= 1'b0;
         end else begin
-            if (s8_v) begin                 // 2026-12-19: was s5_v
-                if (y_push) begin y_k <= 2'd0; y_stb <= 16'd0; end
-                else        begin y_k <= y_k + 2'd1; y_stb <= y_sn; y_acc <= y_dn; end
-            end
-            if (s8_v & s8_odd) begin        // 2026-12-19: was s5_v & s5_odd
-                if (uv_push) begin uv_k <= 2'd0; uv_stb <= 16'd0; end
-                else         begin uv_k <= uv_k + 2'd1; uv_stb <= uv_sn; uv_acc <= uv_dn; end
-            end
+            y_push  <= y_in & y_full;
+            uv_push <= uv_in & uv_full;
+            if (y_in)  y_k  <= y_full  ? 2'd0 : y_k + 2'd1;
+            if (uv_in) uv_k <= uv_full ? 2'd0 : uv_k + 2'd1;
         end
     end
-
-    //---------------------------------------------------------------- output FIFOs ({strobes, data})
-    wire [143:0] yf_dout, uf_dout;
+    //---------------------------------------------------------------- output FIFOs
+    wire [127:0] yf_dout, uf_dout;
     wire         yf_valid, uf_valid;
     wire         yf_pop, uf_pop;
-    r2n_fifo #(.W(144), .AW(9)) yfifo
+    r2n_fifo #(.W(128), .AW(9)) yfifo
     (
-        .clk(clk), .rst(frst), .wr_en(y_push), .din({y_sn, y_dn}), .rd_en(yf_pop), .dout(yf_dout), .valid(yf_valid)
+        .clk(clk), .rst(frst), .wr_en(y_push), .din(y_acc), .rd_en(yf_pop), .dout(yf_dout), .valid(yf_valid)
     );
-    r2n_fifo #(.W(144), .AW(9)) uvfifo
+    r2n_fifo #(.W(128), .AW(9)) uvfifo
     (
-        .clk(clk), .rst(frst), .wr_en(uv_push), .din({uv_sn, uv_dn}), .rd_en(uf_pop), .dout(uf_dout), .valid(uf_valid)
+        .clk(clk), .rst(frst), .wr_en(uv_push), .din(uv_acc), .rd_en(uf_pop), .dout(uf_dout), .valid(uf_valid)
     );
 
     //---------------------------------------------------------------- write engine
@@ -569,31 +612,39 @@ module r2n_core #
     reg [12:0]       wy_row;
     reg [11:0]       wu_row;
     reg [8:0]        wy_beat, wu_beat;
-    reg [ADDR_W-1:0] wy_addr, wy_base, wu_addr, wu_base;
+    reg [ADDR_W-1:0] wy_addr, wu_addr;  // Off 2026-12-22 (size): wy_base, wu_base
+    reg              wy_gap, wy_gap2, wu_gap, wu_gap2;
     reg [4:0]        wy_len_r, wu_len_r;
     reg              y_ok_r, u_ok_r, wy_last_r, wu_last_r;
-    reg [ADDR_W-1:0] wy_addr_inc, wu_addr_inc, wy_base_next, wu_base_next;
+    reg [ADDR_W-1:0] wy_addr_inc, wu_addr_inc;
     reg [1:0]        w_cool;
 
     reg              w_data;            //W beats of the current burst still to come out of the FIFO
     reg              w_sel;             //0: Y, 1: UV
     reg [4:0]        w_left;
     reg              w_prio;            //UV first next time
-    reg [15:0]       bcnt;              //bursts without a B response yet
+    // Off 2026-12-22 (size): reg [15:0] bcnt;  6 bits, and no new burst while 32 or more wait for their response
+    reg [5:0]        bcnt;              //bursts without a B response yet
+    reg              w_rowlast;         //the current burst is the last one of its row
 
     wire             w_pick   = busy & ~aborting & ~w_data & ~awvalid & (w_cool == 2'd0) & (y_ok_r | u_ok_r);
     wire             w_pickuv = u_ok_r & (~y_ok_r | w_prio);
 
     //W skid buffer: registered W outputs and a registered ready towards the FIFOs
     reg          wo_v, wb_v;
-    reg  [144:0] wo_d, wb_d;            //{last, strobes, data}
+    // Off 2026-12-22 (size): 145 bits {last, 16 strobes, data}. The first 4 bytes of a beat are always written and
+    // the other three groups of 4 need one bit each: on, except in a row's last beat (last_sg).
+    //reg  [144:0] wo_d, wb_d;            //{last, strobes, data}
+    //wire [144:0] s_d     = {(w_left == 5'd1), w_sel ? uf_dout : yf_dout};
+    reg  [131:0] wo_d, wb_d;            //{last, strobes of bytes 15:12, 11:8, 7:4, data}
     wire         s_valid = w_data & (w_sel ? uf_valid : yf_valid);
-    wire [144:0] s_d     = {(w_left == 5'd1), w_sel ? uf_dout : yf_dout};
+    wire         s_last  = (w_left == 5'd1);
+    wire [131:0] s_d     = {s_last, (w_rowlast & s_last) ? last_sg : 3'b111, w_sel ? uf_dout : yf_dout};
     wire         s_fire  = s_valid & ~wb_v;
     assign wvalid = wo_v;
     assign wdata  = wo_d[127:0];
-    assign wstrb  = wo_d[143:128];
-    assign wlast  = wo_d[144];
+    assign wstrb  = {{4{wo_d[130]}}, {4{wo_d[129]}}, {4{wo_d[128]}}, 4'hF};
+    assign wlast  = wo_d[131];
     assign yf_pop = s_fire & ~w_sel;
     assign uf_pop = s_fire & w_sel;
 
@@ -616,20 +667,21 @@ module r2n_core #
     always @(posedge clk) begin
         wy_len_r     <= burst_len({2'd0, out_beats - wy_beat}, wy_addr[11:4]);
         wu_len_r     <= burst_len({2'd0, out_beats - wu_beat}, wu_addr[11:4]);
-        y_ok_r       <= wy_active & ~w_pick & (y_occ_n  >= {5'd0, wy_len_r});
-        u_ok_r       <= wu_active & ~w_pick & (uv_occ_n >= {5'd0, wu_len_r});
+        y_ok_r       <= wy_active & ~w_pick & ~bcnt[5] & (y_occ_n  >= {5'd0, wy_len_r});
+        u_ok_r       <= wu_active & ~w_pick & ~bcnt[5] & (uv_occ_n >= {5'd0, wu_len_r});
         wy_last_r    <= (wy_beat + {4'd0, wy_len_r} == out_beats);
         wu_last_r    <= (wu_beat + {4'd0, wu_len_r} == out_beats);
-        wy_addr_inc  <= wy_addr + {wy_len_r, 4'd0};
-        wu_addr_inc  <= wu_addr + {wu_len_r, 4'd0};
-        wy_base_next <= wy_base + dstride;
-        wu_base_next <= wu_base + dstride;
+        // Off 2026-12-22 (size): w?_addr_inc <= w?_addr + {w?_len_r, 4'd0};  w?_base_next <= w?_base + dstride;
+        wy_addr_inc  <= wy_addr + {{(ADDR_W-20){1'b0}}, (wy_gap ? dgap : {11'd0, wy_len_r, 4'd0})};
+        wu_addr_inc  <= wu_addr + {{(ADDR_W-20){1'b0}}, (wu_gap ? dgap : {11'd0, wu_len_r, 4'd0})};
         occ_ok_r     <= (y_occ_n < OCC_MAX) & (uv_occ_n < OCC_MAX);
     end
 
     //---------------------------------------------------------------- control
     // Off 2026-12-19: + s6_v, s7_v: wire pipe_empty = ~(s1_v | s2_v | s3_v | s4_v | s5_v);
-    wire pipe_empty = ~(s1_v | s2_v | s3_v | s4_v | s5_v | s6_v | s7_v | s8_v);
+    // 2026-12-22: + y_push, uv_push (the packers' words go into their FIFOs a cycle after the last stage; the abort's
+    // flush comes two cycles after pipe_empty and would be late enough without them)
+    wire pipe_empty = ~(s1_v | s2_v | s3_v | s4_v | s5_v | s6_v | s7_v | s8_v | y_push | uv_push);
     //Geometry check, registered (the registers are written in earlier bus cycles than START): size limits, and what
     //the engine relies on for staying inside its rows: 16-byte aligned addresses and strides, strides not shorter
     //than a row
@@ -647,7 +699,8 @@ module r2n_core #
             busy <= 1'b0; done_p <= 1'b0; err_p <= 1'b0; cycles <= 32'd0;
             rd_active <= 1'b0; px_active <= 1'b0; wy_active <= 1'b0; wu_active <= 1'b0;
             arvalid <= 1'b0; awvalid <= 1'b0; w_data <= 1'b0; w_prio <= 1'b0;
-            rcred <= 11'd0; y_occ <= 10'd0; uv_occ <= 10'd0; bcnt <= 16'd0;
+            rcred <= 11'd0; y_occ <= 10'd0; uv_occ <= 10'd0; bcnt <= 6'd0;
+            rd_gap <= 1'b0; rd_gap2 <= 1'b0; wy_gap <= 1'b0; wy_gap2 <= 1'b0; wu_gap <= 1'b0; wu_gap2 <= 1'b0;
             rd_cool <= 2'd0; w_cool <= 2'd0; idle_r <= 1'b0;
             aborting <= 1'b0; flush <= 1'b0; abort_idle_r <= 1'b0;
         end else begin
@@ -658,6 +711,16 @@ module r2n_core #
             if (rd_cool != 2'd0) rd_cool <= rd_cool - 2'd1;
             if (w_cool  != 2'd0) w_cool  <= w_cool - 2'd1;
 
+            //Row gaps (2026-12-22): in the cycle after a row's last burst the adder gives the address (the end of the
+            //row's data) + gap, a cycle later that is the address of the next row. Cool again as after a burst: the
+            //length and the checks of the first burst are worked out from the new address.
+            rd_gap2 <= rd_gap & ~rd_gap2;
+            wy_gap2 <= wy_gap & ~wy_gap2;
+            wu_gap2 <= wu_gap & ~wu_gap2;
+            if (rd_gap2) begin rd_addr <= rd_addr_inc; rd_gap <= 1'b0; rd_cool <= 2'd2; end
+            if (wy_gap2) begin wy_addr <= wy_addr_inc; wy_gap <= 1'b0; w_cool  <= 2'd2; end
+            if (wu_gap2) begin wu_addr <= wu_addr_inc; wu_gap <= 1'b0; w_cool  <= 2'd2; end
+
             if (start & ~busy) begin
                 if (geom_ok) begin
                     busy        <= 1'b1;
@@ -667,15 +730,19 @@ module r2n_core #
                     out_beats   <= (width + 13'd15) >> 4;
                     rows_m1     <= height - 13'd1;
                     uv_rows_m1  <= height[12:1] - 12'd1;
-                    sstride     <= src_stride;
-                    dstride     <= dst_stride;
+                    // Off 2026-12-22 (size): sstride <= src_stride;  dstride <= dst_stride;
+                    sgap        <= src_stride - {5'd0, width, 2'b00};
+                    dgap        <= dst_stride - {7'd0, w_up[12:4], 4'd0};
+                    last_sg     <= {width[3:2] == 2'd0, (width[3:2] == 2'd0) | (width[3:2] == 2'd3),
+                                    width[3:2] != 2'd1};
                     swap        <= swap_rb;
                     rd_cool     <= 2'd2;
                     w_cool      <= 2'd2;
-                    rd_active <= 1'b1; rd_row <= 13'd0; rd_beat <= 11'd0; rd_addr <= src_addr; rd_base <= src_addr;
+                    rd_active <= 1'b1; rd_row <= 13'd0; rd_beat <= 11'd0; rd_addr <= src_addr;
+                    rd_gap <= 1'b0; rd_gap2 <= 1'b0; wy_gap <= 1'b0; wy_gap2 <= 1'b0; wu_gap <= 1'b0; wu_gap2 <= 1'b0;
                     px_active <= 1'b1; px_row <= 13'd0; px_beat <= 11'd0;
-                    wy_active <= 1'b1; wy_row <= 13'd0; wy_beat <= 9'd0; wy_addr <= dsty_addr; wy_base <= dsty_addr;
-                    wu_active <= 1'b1; wu_row <= 12'd0; wu_beat <= 9'd0; wu_addr <= dstuv_addr; wu_base <= dstuv_addr;
+                    wy_active <= 1'b1; wy_row <= 13'd0; wy_beat <= 9'd0; wy_addr <= dsty_addr;
+                    wu_active <= 1'b1; wu_row <= 12'd0; wu_beat <= 9'd0; wu_addr <= dstuv_addr;
                 end else begin
                     done_p <= 1'b1;
                     err_p  <= 1'b1;
@@ -689,15 +756,15 @@ module r2n_core #
                 arlen   <= {3'd0, rd_len_r - 5'd1};
                 arvalid <= 1'b1;
                 rd_cool <= 2'd2;
+                rd_addr <= rd_addr_inc;
                 if (rd_last_r) begin
                     rd_beat <= 11'd0;
                     rd_row  <= rd_row + 13'd1;
-                    rd_base <= rd_base_next;
-                    rd_addr <= rd_base_next;
+                    // Off 2026-12-22 (size): rd_base <= rd_base_next;  rd_addr <= rd_base_next;
+                    rd_gap  <= 1'b1;
                     if (rd_row == rows_m1) rd_active <= 1'b0;
                 end else begin
                     rd_beat <= rd_beat + {6'd0, rd_len_r};
-                    rd_addr <= rd_addr_inc;
                 end
             end
             rcred <= rcred_n;
@@ -727,29 +794,31 @@ module r2n_core #
                     awaddr <= wu_addr;
                     awlen  <= {3'd0, wu_len_r - 5'd1};
                     w_left <= wu_len_r;
+                    w_rowlast <= wu_last_r;
+                    wu_addr <= wu_addr_inc;
                     if (wu_last_r) begin
                         wu_beat <= 9'd0;
                         wu_row  <= wu_row + 12'd1;
-                        wu_base <= wu_base_next;
-                        wu_addr <= wu_base_next;
+                        // Off 2026-12-22 (size): wu_base <= wu_base_next;  wu_addr <= wu_base_next;
+                        wu_gap  <= 1'b1;
                         if (wu_row == uv_rows_m1) wu_active <= 1'b0;
                     end else begin
                         wu_beat <= wu_beat + {4'd0, wu_len_r};
-                        wu_addr <= wu_addr_inc;
                     end
                 end else begin
                     awaddr <= wy_addr;
                     awlen  <= {3'd0, wy_len_r - 5'd1};
                     w_left <= wy_len_r;
+                    w_rowlast <= wy_last_r;
+                    wy_addr <= wy_addr_inc;
                     if (wy_last_r) begin
                         wy_beat <= 9'd0;
                         wy_row  <= wy_row + 13'd1;
-                        wy_base <= wy_base_next;
-                        wy_addr <= wy_base_next;
+                        // Off 2026-12-22 (size): wy_base <= wy_base_next;  wy_addr <= wy_base_next;
+                        wy_gap  <= 1'b1;
                         if (wy_row == rows_m1) wy_active <= 1'b0;
                     end else begin
                         wy_beat <= wy_beat + {4'd0, wy_len_r};
-                        wy_addr <= wy_addr_inc;
                     end
                 end
             end
@@ -757,12 +826,12 @@ module r2n_core #
                 w_left <= w_left - 5'd1;
                 if (w_left == 5'd1) w_data <= 1'b0;
             end
-            bcnt <= bcnt + ((awvalid & awready) ? 16'd1 : 16'd0) - (bvalid ? 16'd1 : 16'd0);
+            bcnt <= bcnt + ((awvalid & awready) ? 6'd1 : 6'd0) - (bvalid ? 6'd1 : 6'd0);
             if (bvalid & bresp[1]) err_p <= 1'b1;
 
             //done: everything read, converted, written and acknowledged (registered, 1 cycle late)
             idle_r <= busy & ~rd_active & ~px_active & ~wy_active & ~wu_active & ~w_data & ~awvalid & ~arvalid &
-                      ~wo_v & ~wb_v & (bcnt == 16'd0) & ~bvalid & pipe_empty & (rcred == 11'd0) & ~r_v &
+                      ~wo_v & ~wb_v & (bcnt == 6'd0) & ~bvalid & pipe_empty & (rcred == 11'd0) & ~r_v &
                       ~(start & ~busy) & ~abort & ~aborting;
             if (busy & idle_r & ~abort & ~aborting) begin
                 busy   <= 1'b0;
@@ -776,7 +845,7 @@ module r2n_core #
                 aborting  <= 1'b1;
                 rd_active <= 1'b0; px_active <= 1'b0; wy_active <= 1'b0; wu_active <= 1'b0;
             end
-            abort_idle_r <= aborting & ~w_data & ~awvalid & ~arvalid & ~wo_v & ~wb_v & (bcnt == 16'd0) & ~bvalid &
+            abort_idle_r <= aborting & ~w_data & ~awvalid & ~arvalid & ~wo_v & ~wb_v & (bcnt == 6'd0) & ~bvalid &
                             pipe_empty & (rcred == 11'd0) & ~r_v & ~rf_valid;
             if (aborting & abort_idle_r) begin
                 aborting     <= 1'b0;
@@ -809,35 +878,66 @@ module r2n_fifo #
 );
     (* ram_style = "block" *) reg [W-1:0] mem [0:(1<<AW)-1];
     reg [AW:0]  wp, rp;
-    reg [W-1:0] rdat, q0, q1;
-    reg         m_v, v0, v1;
+    // Off 2026-12-21 (size): a 2-entry output buffer behind the RAM, i.e. two W-bit registers with a multiplexer
+    // each per FIFO (146 LUTs and 288 flip-flops at W = 144). rd_en comes from registers alone (the core's W skid
+    // buffer registers the ready), so the two read stages below with a load enable each do the same.
+    //reg [W-1:0] rdat, q0, q1;
+    //reg         m_v, v0, v1;
+    //
+    //wire pop   = rd_en & v0;
+    //wire fetch = (wp != rp) & (({1'b0, v0} + {1'b0, v1} + {1'b0, m_v}) <= (pop ? 2'd2 : 2'd1));
+    //
+    //assign dout  = q0;
+    //assign valid = v0;
+    //
+    //always @(posedge clk) begin
+    //    if (wr_en) mem[wp[AW-1:0]] <= din;
+    //    if (fetch) rdat <= mem[rp[AW-1:0]];
+    //end
+    //
+    //always @(posedge clk) begin
+    //    if (rst) begin
+    //        wp <= 0; rp <= 0; m_v <= 1'b0; v0 <= 1'b0; v1 <= 1'b0;
+    //    end else begin
+    //        if (wr_en) wp <= wp + 1'b1;
+    //        if (fetch) rp <= rp + 1'b1;
+    //        m_v <= fetch;
+    //        case ({pop, m_v})
+    //            2'b01: if (!v0) begin q0 <= rdat; v0 <= 1'b1; end
+    //                   else     begin q1 <= rdat; v1 <= 1'b1; end
+    //            2'b10: begin q0 <= q1; v0 <= v1; v1 <= 1'b0; end
+    //            2'b11: if (v1) begin q0 <= q1; q1 <= rdat; end
+    //                   else    begin q0 <= rdat; end
+    //            default: ;
+    //        endcase
+    //    end
+    //end
+    // 2026-12-21: read stage a = the RAM's read latch, b = its output register (dout); a word moves on when the
+    // stage in front of it is free or is being read. One word per clock, the first one 3 clocks after its write.
+    reg [W-1:0] a_d, b_d;
+    reg         a_v, b_v;
+    wire        pop    = rd_en & b_v;
+    wire        load_b = a_v & (~b_v | pop);
+    wire        load_a = (wp != rp) & (~a_v | load_b);
 
-    wire pop   = rd_en & v0;
-    wire fetch = (wp != rp) & (({1'b0, v0} + {1'b0, v1} + {1'b0, m_v}) <= (pop ? 2'd2 : 2'd1));
-
-    assign dout  = q0;
-    assign valid = v0;
+    assign dout  = b_d;
+    assign valid = b_v;
 
     always @(posedge clk) begin
-        if (wr_en) mem[wp[AW-1:0]] <= din;
-        if (fetch) rdat <= mem[rp[AW-1:0]];
+        if (wr_en)  mem[wp[AW-1:0]] <= din;
+        if (load_a) a_d <= mem[rp[AW-1:0]];
+        if (load_b) b_d <= a_d;
     end
 
     always @(posedge clk) begin
         if (rst) begin
-            wp <= 0; rp <= 0; m_v <= 1'b0; v0 <= 1'b0; v1 <= 1'b0;
+            wp <= 0; rp <= 0; a_v <= 1'b0; b_v <= 1'b0;
         end else begin
             if (wr_en) wp <= wp + 1'b1;
-            if (fetch) rp <= rp + 1'b1;
-            m_v <= fetch;
-            case ({pop, m_v})
-                2'b01: if (!v0) begin q0 <= rdat; v0 <= 1'b1; end
-                       else     begin q1 <= rdat; v1 <= 1'b1; end
-                2'b10: begin q0 <= q1; v0 <= v1; v1 <= 1'b0; end
-                2'b11: if (v1) begin q0 <= q1; q1 <= rdat; end
-                       else    begin q0 <= rdat; end
-                default: ;
-            endcase
+            if (load_a) begin rp <= rp + 1'b1; a_v <= 1'b1; end
+            else if (load_b) a_v <= 1'b0;
+            if (load_b)   b_v <= 1'b1;
+            else if (pop) b_v <= 1'b0;
         end
     end
 endmodule

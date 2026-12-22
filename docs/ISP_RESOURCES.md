@@ -24,8 +24,73 @@ The whole design: 52207 LUT (45 %), 67190 FF, 35 BRAM (24 %), 25 URAM (39 %), 27
 (4 ppc, AMD IAS0 scaler) had 60137 LUT, 59 BRAM, 27 URAM, 400 DSP. AMD IP left: PS, MIPI D-PHYs, clocking, resets,
 AXI interconnect parts, one AXI4-Stream clock converter, AXI IIC, JTAG-to-AXI, slice / concat / constant glue.
 
+
 Phase 2 on top of it: `d9isp_dpc` in both raw pipelines, its `isp_lite` interconnect and the raw receivers' larger line buffer
 (`Kria-TRIPLE-CAM_dpc`, 2026-12-15, WNS +0.002 ns): 55126 LUT (47 %), 40 BRAM (28 %), 29 URAM (45 %), 280 DSP (22 %).
+
+## Size round 2 (2026-12-21): writer strobes, BNR tables, rgba2nv12 FIFOs
+
+`Kria-TRIPLE-CAM_plc5p_sz2` against `_plc5p_sz` (the same design with the smaller compositor), Vivado 2025.2.
+Where the LUTs are, from the routed `_plc5p_sz` netlist (LUT cells per block, one raw pipeline): scaler 5.8k,
+frame buffer writer 3.9k, AE 3.0k, AWB 2.1k, BNR 2.1k, sharpening 2.0k, DPC 2.0k, CSI-2 receiver 1.5k, CCM 1.2k,
+demosaic 1.2k, LSC 0.8k, gamma 0.4k; rgba2nv12 2.4k.
+
+| Module (synthesis) | LUT | FF | CARRY8 |
+|---|---|---|---|
+| d9isp IAS1 pipeline | 23370 -> 22625 | 30495 -> 30244 | 1376 -> 1289 |
+| d9isp IMX519 pipeline | 23209 -> 22453 | 29989 -> 29738 | 1369 -> 1282 |
+| d9isp_frmbuf_wr IAS0 | 2851 -> 2506 | 2623 | 180 -> 93 |
+| rgba2nv12 | 1762 -> 1555 | 3315 -> 2544 | 82 |
+
+Whole design, placed: 72939 -> 70886 LUT (60.5 %), 105453 -> 104260 FF, CARRY8 3593 -> 3332, CLB 97.85 -> 97.06 %,
+BRAM / URAM / DSP unchanged; WNS +0.054 ns (was +0.071), WHS +0.010. On the KV260 2026-12-22 (Android): the tests of
+the compositor build repeated (display modes, video plane, rgba2nv12 bit-exact, VCU, three cameras, 34 control
+cases), BNR noise falls with its strength (9.2 / 8.7 / 7.8 at 0 / 128 / 255), 10 min soak + 30 start/stop cycles
+without an underrun, CSI-2 error bit or failure.
+
+- `d9isp_frmbuf_wr`: the byte strobes of a word from the line's byte count clamped to 0..16 (they were 16
+  comparisons of the 19-bit count, three times per plane). Lesson: with the small counts (`pend_u`, `tot`) as
+  separate byte-count wires Vivado no longer removed the gearbox registers a plane cannot use and the writer grew by
+  470 LUT / 540 FF; the masks of those counts stay as they were written.
+- `d9isp_bnr`: WEIGHT / SCALE in distributed RAM (docs/ISP_BNR.md).
+- `rgba2nv12`: the two output FIFOs read through two stages with a load enable each (as the writer's plane FIFOs)
+  instead of a 2-entry output buffer; the W skid buffer already registers the ready.
+
+Looked at and left: scaler (tap selects over the ring of 8 lines and the FIR adder trees are what the filter is;
+moving the sums into the DSPs needs a delay line per tap, no gain), DPC (the sort already shares each comparison),
+register read-back multiplexers (about 1.1k LUT cells per raw pipeline over all blocks: possible with the
+configuration registers in distributed RAM, a change in every block), AE (3.0k, 40-bit control arithmetic on a
+sequential ALU already).
+
+## Size round 3 (2026-12-22): rgba2nv12
+
+`Kria-TRIPLE-CAM_plc5p_sz3` against `_plc5p_sz2`; only `rgba2nv12.v` changed. Same pixels out, same AXI behaviour,
+same throughput (0.99 RGBA beats per clock).
+
+| | LUT | FF | CARRY8 | BRAM | DSP |
+|---|---|---|---|---|---|
+| rgba2nv12 (synthesis) | 1555 -> 1233 (-21 %) | 2544 -> 2118 (-17 %) | 82 -> 67 | 7.5 -> 7 | 32 |
+| Whole design, placed | 71003 -> 70582 | 104474 -> 104256 | 3332 -> 3317 | 99 -> 98.5 | 452 |
+
+WNS +0.024 ns (was +0.054; the engine's clock +0.199), WHS +0.010.
+
+- Packers: a 4-byte slot is loaded with its enable alone and the word goes into the FIFO a cycle later, from the
+  register. Before, the new bytes were inserted in front of the FIFO: a 128-bit multiplexer per packer.
+- Byte strobes: only a row's last beat is short, and how short follows from the width. Three strobe bits are made at
+  the W output; the 16 strobes no longer travel through the FIFOs and the W skid buffer.
+- Row addresses: the address runs on to the end of a row's data and the gap to the next row (stride - row bytes) is
+  added by the same adder in two extra clocks per row. The row-base registers and their adders are gone (two
+  49-bit registers and an adder in each of the three engines).
+- Register read-back: the configuration registers read back from a 32 x 32 distributed RAM written along with them
+  (the multiplexer over all registers was 180 LUTs). They read back as written; ID, CTRL, STATUS and CYCLES come
+  from the logic. After a reset without a new bitstream the coefficients are the defaults again while their
+  read-back keeps the last values written. The Linux driver reads ID, STATUS and CYCLES only.
+- Y is packed at stage 6 (two delay stages less), the alpha bytes are dropped before the read FIFO (half a RAMB36),
+  the counter of write bursts without a response is 6 bits and the engine holds back new bursts at 32.
+
+Test bench (`zcu104_vcu/hdl/rgba2nv12/sim`, Verilator): the earlier cases and new ones for strides longer than the
+rows on both sides, short last beats, a row that starts just before a 4 KB boundary, writes that lag or are held and
+then released, slow write responses, register read-back: all pass; 15 of 15 injected faults in the changed code fail.
 ## IAS1 pipeline, placed and routed, 4 pixels per clock (2026-12-08)
 
 Same settings on both sides: 4 ppc, 4K-UHD, 5120-pixel lines (`ISP_MAX_COLS`), 10 bits to the writer, writer clock
