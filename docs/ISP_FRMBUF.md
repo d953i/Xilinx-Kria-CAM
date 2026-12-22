@@ -179,3 +179,29 @@ KV260 2026-12-07, kernel, driver and device tree unchanged: both writers probe (
   pictures, so the check is against the scaler model within one session (`model_states.py`, ISP_SCALER.md): all
   ten formats the node offers (YUYV, UYVY, NV16, NV12, RGB3, BGR3, RX24, XR24, VU24, XV32) at 1:1, 1280x720,
   1366x768 and 960x540: **240 of 240 frames exact** (the 32-bit formats' unused byte 0, as AMD's).
+
+## Driver: plane sizes and the one STRIDE (2026-12-22)
+
+The writer (like AMD's v_frmbuf_wr) has one STRIDE for all planes; the Linux capture node (xilinx-dma.c, used by
+IAS0) writes it with the bytes per line of plane 0. For the formats with one buffer per plane (NM12, NM16, ...)
+the driver sized each plane from its own bytes per line, so a request that pads plane 0 only got a chroma plane
+that was too small.
+
+- **What happened:** after boot the node's default is YUYV with 3840 bytes per line and no plane count.
+  `v4l2-ctl --set-fmt-video=...,pixelformat=NM12` clears the bytes per line of as many planes as the driver reports
+  (none), so plane 0 kept 3840 and plane 1 got 1920 bytes per line and 1920 x 540 bytes. The writer placed the 540
+  chroma lines 3840 bytes apart: 1 MB past the end of the plane with every frame. What lay there in the CMA area
+  was sometimes memory of Android processes: launcher3, Settings and system_server crashed on pointers
+  0x7f7f7f7f... (the chroma of a grey scene), 2026-12-21 20:57 and 2026-12-22 00:08.
+- **How it was found:** `memcanary` (a process that holds 1.3 GB filled with an address pattern, compares it every
+  few seconds and prints the physical address of every change) next to the test sequence after a boot. During the first
+  IAS0 stream it reported 1920-byte runs 3840 bytes apart behind two chroma planes, and later 1 MB at once.
+- **Fix:** kernel patch 0060 (`_build_scripts`): the other planes take plane 0's bytes per line (plane 1 is then
+  3840 bytes per line and 2,073,600 bytes), the buffer queue drops a buffer whose plane is too small for its lines
+  at that stride, the default format reports its plane count. The writer RTL is unchanged.
+- **Test** (`kv_canary.sh`, phase `ias0p`: NM12 with `bytesperline=3840`, 150 frames, memcanary running):
+  kernel #32 without the patch: memory changed in every run (up to 65,072 words per scan); kernel #34 with it: 0
+  changes, also for the first stream after boot. A padded frame holds the same picture in the first 1920 bytes of
+  each 3840-byte row of both planes, and the rest of each row stays untouched.
+- The d9isp driver (IAS1, IMX519) is not affected: one buffer, sized from the bytes per line for both planes. The
+  Ubuntu kernel on the SD card has the same AMD code and does not have the patch yet.
