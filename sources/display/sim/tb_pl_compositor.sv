@@ -7,6 +7,8 @@
 //Claude 2026-12-13, 8 layers 2026-12-14
 //2026-12-19: YUV layers (NV12/NV21/NV16/NV61, YUYV/YVYU/UYVY/VYUY, every CSC mode) against a bit-exact Q12 model,
 //RREADY held by the converter (the memory model keeps a beat until it is taken), NYUV < NL (YUV layer above = off)
+//2026-12-21: layer registers after reset and read back (shadow RAM), the commit copy inside the blanking, phase 6:
+//window edges (one pixel / one line layers at the screen edges, side by side) and a commit with 3 blanking lines
 
 module tb_pl_compositor #(parameter NL = 4, parameter NYUV = NL);
 
@@ -319,15 +321,71 @@ module tb_pl_compositor #(parameter NL = 4, parameter NYUV = NL);
             if (!(dut.hs0 && !hs0_d)) begin $display("ERROR VSYNC edge not at the HSYNC leading edge"); errors++; end
         end
     end
+    //2026-12-21: VSYNC length in pixel clocks where a phase sets vs_exp (phase 6: a VSYNC up to the frame's last line)
+    int vs_len = 0, vs_exp = 0, vs_seen = 0;
+    always @(posedge pclk) begin
+        if (dut.vs0) vs_len++;
+        else begin
+            if (vs0_d && dut.run && vs_exp != 0) begin
+                vs_seen++;
+                if (vs_len != vs_exp) begin $display("ERROR VSYNC %0d pixel clocks, expected %0d", vs_len, vs_exp); errors++; end
+            end
+            vs_len = 0;
+        end
+    end
     //a commit is latched only in the vertical blanking, before the line where the pixel side copies the layer set
     int latches = 0;
-    always @(posedge aclk)
-        if (dut.latch_now && dut.en) begin
-            latches++;
-            if (dut.vc < dut.p_vact || dut.vc == dut.p_vtot - 1) begin
-                $display("ERROR commit latched at line %0d", dut.vc); errors++;
-            end
+    // Off 2026-12-21 (a commit is copied layer by layer: cp_go starts it, cp_busy while it runs):
+    //always @(posedge aclk)
+    //    if (dut.latch_now && dut.en) begin
+    //        latches++;
+    //        if (dut.vc < dut.p_vact || dut.vc == dut.p_vtot - 1) begin
+    //            $display("ERROR commit latched at line %0d", dut.vc); errors++;
+    //        end
+    //    end
+    //the copy starts before the last two blanking lines (a few clocks into the first of them: the window's way
+    //across the clock domains); no line fetch runs or starts while it copies, a request then waits (holds)
+    int holds = 0;
+    reg req_hold_d = 0;
+    always @(posedge aclk) begin
+        if (dut.cp_go && dut.en) latches++;
+        if ((dut.cp_go || dut.cp_busy) && dut.en && (dut.vc < dut.p_vact || dut.vc == dut.p_vtot - 1)) begin
+            $display("ERROR commit copy at line %0d", dut.vc); errors++;
         end
+        if (dut.cp_go && dut.en && dut.vc == dut.p_vtot - 2 && dut.hc > 16) begin
+            $display("ERROR commit copy started at pixel clock %0d of the last line but one", dut.hc); errors++;
+        end
+        if (dut.cp_busy && !dut.fetch_idle) begin
+            $display("ERROR line fetch while a commit is copied"); errors++;
+        end
+        req_hold_d <= dut.req_hold;
+        if (dut.req_hold && !req_hold_d) holds++;
+        //the fetcher got idle with a commit waiting, after the window had closed (the commit waits a frame)
+        fi_d <= dut.fetch_idle;
+        if (dut.fetch_idle && !fi_d && dut.latch_req && dut.en && dut.vc >= dut.p_vtot - 2) defers++;
+    end
+    int defers = 0;
+    reg fi_d = 1;
+
+    //2026-12-21: the layer registers read back as written (shadow RAM), the plane 1 address only on the YUV layers
+    task automatic check_layer(input int n);
+        layer_t l = cfg[n];
+        reg [31:0] q, e;
+        for (int r = 0; r < 8; r++) begin
+            case (r)
+                0: e = {15'd0, 1'(l.fmt >> 3), 8'(l.alpha), 2'(l.csc), 2'(l.blend), 3'(l.fmt), l.en};
+                1: e = {3'd0, 13'(l.y), 3'd0, 13'(l.x)};
+                2: e = {3'd0, 13'(l.h), 3'd0, 13'(l.w)};
+                3: e = l.stride;
+                4: e = l.addr[31:0];
+                5: e = l.addr[63:32];
+                6: e = (n < NYUV) ? l.addr1[31:0] : 32'd0;
+                default: e = (n < NYUV) ? l.addr1[63:32] : 32'd0;
+            endcase
+            rd(16'h100 + n * 32 + r * 4, q);
+            if (q !== e) begin $display("ERROR layer %0d register %0d reads %h, written %h", n, r, q, e); errors++; end
+        end
+    endtask
 
     task automatic wait_frames(input int n);
         int f = frames;
@@ -337,6 +395,9 @@ module tb_pl_compositor #(parameter NL = 4, parameter NYUV = NL);
     //---------------------------------------------------------------- test
     reg [31:0] d;
     int unr0;
+    int f0;                     //2026-12-21, phase 6
+    bit done6;
+    layer_t old_cfg [8], new_cfg [8];
     initial begin
         repeat (20) @(posedge aclk);
         aresetn = 1'b1;
@@ -347,6 +408,41 @@ module tb_pl_compositor #(parameter NL = 4, parameter NYUV = NL);
         rd(16'h014, d);
         $display("CONFIG %h", d);
         if (d[3:0] != NL || d[7:4] != NYUV) begin $display("ERROR CONFIG NL / NYUV"); errors++; end
+
+        //2026-12-21: layer registers after reset (ALPHA 255, the rest 0), and only the bits they have
+        rd(16'h100, d);
+        if (d !== 32'h0000FF00) begin $display("ERROR layer 0 CTRL %h after reset", d); errors++; end
+        rd(16'h100 + (NL - 1) * 32, d);
+        if (d !== 32'h0000FF00) begin $display("ERROR last layer CTRL %h after reset", d); errors++; end
+        for (int r = 1; r < 8; r++) begin
+            rd(16'h100 + (NL - 1) * 32 + r * 4, d);
+            if (d !== 32'd0) begin $display("ERROR last layer register %0d = %h after reset", r, d); errors++; end
+        end
+        wr(16'h100 + (NL - 1) * 32 + 0,  32'hFFFF_FFFE);
+        wr(16'h100 + (NL - 1) * 32 + 4,  32'hFFFF_FFFF);
+        wr(16'h100 + (NL - 1) * 32 + 12, 32'hFFFF_FFFF);
+        wr(16'h100 + (NL - 1) * 32 + 20, 32'hA5A5_5A5A);
+        rd(16'h100 + (NL - 1) * 32 + 0, d);
+        if (d !== 32'h0001_FFFE) begin $display("ERROR CTRL bits %h", d); errors++; end
+        rd(16'h100 + (NL - 1) * 32 + 4, d);
+        if (d !== 32'h1FFF_1FFF) begin $display("ERROR POS bits %h", d); errors++; end
+        rd(16'h100 + (NL - 1) * 32 + 12, d);
+        if (d !== 32'h000F_FFFF) begin $display("ERROR STRIDE bits %h", d); errors++; end
+        rd(16'h100 + (NL - 1) * 32 + 20, d);
+        if (d !== 32'hA5A5_5A5A) begin $display("ERROR ADDR_HI %h", d); errors++; end
+        if (NYUV < NL) begin                    //no plane 1 address on a layer without YUV formats
+            wr(16'h100 + NYUV * 32 + 24, 32'hDEAD_BEE0);
+            wr(16'h100 + NYUV * 32 + 28, 32'h0000_0001);
+            rd(16'h100 + NYUV * 32 + 24, d);
+            if (d !== 32'd0) begin $display("ERROR ADDR1 of layer %0d = %h", NYUV, d); errors++; end
+            rd(16'h100 + NYUV * 32 + 28, d);
+            if (d !== 32'd0) begin $display("ERROR ADDR1_HI of layer %0d = %h", NYUV, d); errors++; end
+        end
+        if (NL < 8) begin                       //no layer behind the last one
+            wr(16'h100 + NL * 32 + 4, 32'h0123_0456);
+            rd(16'h100 + NL * 32 + 4, d);
+            if (d !== 32'd0) begin $display("ERROR register of layer %0d = %h", NL, d); errors++; end
+        end
 
         wr(16'h020, {3'd0, 13'(HT), 3'd0, 13'(HA)});
         wr(16'h024, {3'd0, 13'(HSE), 3'd0, 13'(HSB)});
@@ -371,6 +467,7 @@ module tb_pl_compositor #(parameter NL = 4, parameter NYUV = NL);
         cfg[7] = L(1, 2, 1, 255, 47, 18, 3,  3,  16,  64'h1080_000C);
         fill(cfg[4], 0); fill(cfg[5], 0); fill(cfg[6], 0); fill(cfg[7], 1);
         for (int n = 0; n < NL; n++) prog_layer(n);
+        for (int n = 0; n < NL; n++) check_layer(n);    //2026-12-21
         wr(16'h004, 32'h4);                     //COMMIT while disabled: immediate
         rd(16'h004, d);
         if (d[2]) begin $display("ERROR commit still pending while disabled"); errors++; end
@@ -462,8 +559,14 @@ module tb_pl_compositor #(parameter NL = 4, parameter NYUV = NL);
         wr(16'h02C, {3'd0, 13'd12, 3'd0, 13'd11});
         //cfg[0] = L(1, 1, 0, 255, 0,    0, 4096, 10, 16384, 64'h2000_0000);   // 2026-12-19: NV12 BT.709 full
         cfg[0] = L(1, 6, 0, 255, 0,    0, 4096, 10, 8192,  64'h2000_0000, 3, 64'h2008_0000);
-        cfg[1] = L(1, 0, 1, 255, 90,   0, 4000, 10, 16384, 64'h2010_0004);
-        cfg[2] = L(1, 4, 1, 160, 0,    2, 4096, 6,  8192,  64'h2020_0006);
+        // Off 2026-12-21 (a 16-bit RGB row now takes two clocks per beat like packed YUV, 1024 clocks for the 4096
+        // pixels of layer 2: with 4000 pixels here the four rows were 3600 clocks of the line's 3500):
+        //cfg[1] = L(1, 0, 1, 255, 90,   0, 4000, 10, 16384, 64'h2010_0004);
+        cfg[1] = L(1, 0, 1, 255, 90,   0, 2000, 10, 16384, 64'h2010_0004);
+        // Off 2026-12-21 (16-bit rows are 32 bits per pixel in the line buffer now: width + the 3 start pixels must
+        // fit its 4096, as the driver has always checked):
+        //cfg[2] = L(1, 4, 1, 160, 0,    2, 4096, 6,  8192,  64'h2020_0006);
+        cfg[2] = L(1, 4, 1, 160, 0,    2, 4093, 6,  8192,  64'h2020_0006);
         cfg[3] = L(1, 2, 2, 255, 3000, 1, 1000, 4,  4096,  64'h2030_0008);
         fill(cfg[0], 0); fill(cfg[1], 1); fill(cfg[2], 0); fill(cfg[3], 0);
         //small windows on top (pointer / dialog sized): the fetch per line stays within the line time
@@ -484,6 +587,111 @@ module tb_pl_compositor #(parameter NL = 4, parameter NYUV = NL);
         if (d != unr0) begin $display("ERROR %0d underruns in the wide mode", d - unr0); errors++; end
         $display("phase 5 (4096 wide, 300 MHz): %0d pixels checked, %0d mismatches", checked, mism);
         $display("RREADY low with RVALID: %0d cycles", rready_low);
+
+        //2026-12-21, phase 6: window flags and the commit window. The small mode with 3 blanking lines (the least
+        //the commit window takes); layers one pixel wide at the first and the last column, one line high at the
+        //last line, side by side, across the right edge, 16-bit formats from odd start pixels. Then a commit
+        //while running (columns swapped, the one-line layer at the first line, two layers overlapping by a pixel):
+        //it must be latched within two frames.
+        check_from = 1 << 30;
+        wr(16'h004, 32'h0);
+        repeat (200) @(posedge aclk);
+        pclk_half = 6.7;
+        ha = HA; va = VA;
+        wr(16'h020, {3'd0, 13'(HT), 3'd0, 13'(HA)});
+        wr(16'h024, {3'd0, 13'(HSE), 3'd0, 13'(HSB)});
+        wr(16'h028, {3'd0, 13'(VA + 3), 3'd0, 13'(VA)});
+        //VSYNC in lines VA + 1 and VA + 2, i.e. to the end of the frame: its end line is 0 (as the driver writes it)
+        wr(16'h02C, {3'd0, 13'd0, 3'd0, 13'(VA + 1)});
+        vs_exp = 2 * HT;
+        //layer 0: every pixel alpha times a plane alpha that has no factor in common with 255 (the rounding of
+        //the product shows)
+        cfg[0] = L(1, 0,  2, 199, 0,  0,  HA, VA, 448, 64'h3000_0000);
+        cfg[1] = L(1, 0,  1, 255, 0,  0,  1,  VA, 16,  64'h3010_0000);
+        cfg[2] = L(1, 2,  2, 200, 95, 0,  1,  VA, 16,  64'h3020_000C);
+        cfg[3] = L(1, 4,  1, 255, 10, 39, 30, 1,  64,  64'h3030_0002);
+        cfg[4] = L(1, 5,  0, 128, 40, 10, 20, 10, 48,  64'h3040_000E);
+        //XBGR / XRGB with the blends that use the pixel alpha: it is 255 whatever the memory holds
+        cfg[5] = L(1, 1,  1, 255, 60, 10, 20, 10, 96,  64'h3050_0008);
+        cfg[6] = L(1, 3,  2, 200, 90, 20, 20, 5,  96,  64'h3060_0004);
+        cfg[7] = L(1, 10, 0, 255, 0,  30, HA, 3,  192, 64'h3070_0000, 1);
+        fill(cfg[0], 0); fill(cfg[1], 1); fill(cfg[2], 0); fill(cfg[3], 0);
+        fill(cfg[4], 0); fill(cfg[5], 0); fill(cfg[6], 0); fill(cfg[7], 0);
+        for (int n = 0; n < NL; n++) prog_layer(n);
+        wr(16'h004, 32'h4);
+        wr(16'h008, 32'hF);
+        wr(16'h004, 32'hB);
+        check_from = frames + 1;
+        wait_frames(3);
+        $display("phase 6 (window edges, 3 blanking lines): %0d pixels checked, %0d mismatches", checked, mism);
+        check_from = 1 << 30;
+        cfg[1].x = 95; cfg[2].x = 0;
+        cfg[3].y = 0;
+        cfg[5].x = 59;
+        cfg[6].en = 0;
+        for (int n = 0; n < NL; n++) prog_layer(n);
+        wr(16'h008, 32'h3);
+        f0 = frames;
+        wr(16'h004, 32'hF);
+        done6 = 0;
+        while (frames < f0 + 3 && !done6) begin
+            rd(16'h008, d);
+            done6 = d[1];
+        end
+        if (!done6) begin $display("ERROR commit not latched with 3 blanking lines"); errors++; end
+        wr(16'h008, 32'h3);
+        check_from = frames + 1;
+        wait_frames(3);
+        $display("phase 6 (after the commit): %0d pixels checked, %0d mismatches", checked, mism);
+        if (vs_seen < 5) begin $display("ERROR only %0d VSYNC pulses measured in phase 6", vs_seen); errors++; end
+
+        //a commit written in the last blanking line but one is too late for the next frame: that frame still
+        //shows the old layer set, the one after it the new one
+        check_from = 1 << 30;
+        old_cfg = cfg;
+        cfg[1].x = 40; cfg[4].en = 0; cfg[5].y = 25;
+        for (int n = 0; n < NL; n++) prog_layer(n);
+        new_cfg = cfg;
+        cfg = old_cfg;
+        wr(16'h008, 32'h3);
+        while (!(dut.vc == dut.p_vtot - 2 && dut.hc == 30)) @(posedge pclk);
+        f0 = latches;
+        wr(16'h004, 32'hF);
+        check_from = frames;
+        while (dut.vc != 2) @(posedge pclk);
+        if (latches != f0) begin $display("ERROR late commit taken in the same blanking"); errors++; end
+        wait_frames(1);
+        cfg = new_cfg;
+        if (latches != f0 + 1) begin $display("ERROR late commit not taken in the next blanking"); errors++; end
+        wait_frames(2);
+        $display("phase 6 (late commit): %0d pixels checked, %0d mismatches", checked, mism);
+
+        //the fetcher busy into the blanking (read latency of a fraction of a line to several lines, from the last
+        //lines of a frame on) with a commit pending: when it gets idle after the window has closed, the commit
+        //waits for the next frame; a line request that arrives while a commit is copied waits for the copy.
+        //Both must have happened; the monitors above check the copy's place and that no fetch runs during it.
+        check_from = 1 << 30;
+        for (int r = 200; r <= 2600; r += 100) begin
+            while (!(dut.vc == dut.p_vact - 4 && dut.hc == 0)) @(posedge pclk);
+            rd_lat = r;
+            wr(16'h004, 32'hF);
+            while (dut.vc != 1) @(posedge pclk);
+            rd_lat = 24;
+            wait_frames(2);
+        end
+        $display("line requests held by a commit copy: %0d, commits deferred by a busy fetcher: %0d", holds, defers);
+        if (holds == 0 || defers == 0) begin $display("ERROR busy fetcher cases not reached"); errors++; end
+        wait_frames(1);
+        rd(16'h008, d);
+        if (d[8]) begin $display("ERROR commit still pending after the latency sweep"); errors++; end
+        cfg[1].x = 70; cfg[2].x = 3;
+        for (int n = 0; n < NL; n++) prog_layer(n);
+        wr(16'h008, 32'hF);
+        wr(16'h004, 32'hF);
+        wait_frames(2);
+        check_from = frames + 1;
+        wait_frames(2);
+        $display("phase 6 (after the latency sweep): %0d pixels checked, %0d mismatches", checked, mism);
 
         errors += mism;        if (checked < 3 * HA * VA) begin $display("ERROR only %0d pixels checked", checked); errors++; end
         if (vs_edges < 10 || latches < 2) begin

@@ -152,6 +152,31 @@ Against the 2026-12-15 reference (all but ~2 % of the intervals under 25 ms): 10
 or more (a second run: 1 of 1267), and 720p60 on the YUV plane is steady at 16-17 ms. The VCU decoder process takes
 about 200 ms CPU/s in both; the player app itself about 800 ms/s.
 
+**Compositor size, 2026-12-21** (in the ZCU104 and KV260 designs and on both boards since 2026-12-21). Same registers and same
+pixels out; out of context for the ZCU104 part, 8 layers / 8 YUV layers, 333 MHz aclk / 300 MHz pclk, placed and
+routed: 5695 -> 3194 LUT, 6884 -> 3359 FF, 344 -> 139 CARRY8, 61 -> 77 DSP, BRAM unchanged (62); WNS +0.116 ns
+(was +0.212). What changed:
+
+- layer registers in distributed RAM (shadow set as written, active set as its readers need it); a commit copies
+  them layer by layer (11 aclk per layer, register accesses wait meanwhile);
+- the fetcher unpacks every format, the line buffers always hold A, B, G, R: no format multiplexer per layer on the
+  pixel side; RGB565 / BGR565 beats take two clocks like packed YUV (the driver's line budget counts them as 2x);
+- window test per layer by start / end flags and a pixel counter, the lines worked out one layer per pixel clock;
+- alpha product and its rounding in a DSP per layer, the YUV sums in DSP post-adders (`plc_mac`).
+
+For software: the commit window closes one line earlier, so a mode needs 3 or more blanking lines (driver:
+`MODE_VBLANK_NARROW`); a VSYNC that ends with the frame is programmed with end line 0. Test: `tb_pl_compositor.sv`
+phase 6 (window edges, 3 blanking lines, late commit, read-latency sweep), layer register read-back; Verilator
+8/8, 8/4, 4/4, 5/5 PASS, 13 of 13 injected faults fail. ZCU104 full build: WNS +0.268 ns (was +0.139), 10.8k LUT (was
+13.2k); on the board 12 display modes without underrun, video and UI frame rates as before.
+
+KV260, 2026-12-21, build `Kria-TRIPLE-CAM_plc5p_sz` (plc5p_rv4 with this compositor, 5 planes): WNS +0.071 ns (rv4
++0.063), WHS +0.002; LUT 72.9k (62.3 %, -1.7k), FF 105.5k (-2.4k), DSP 452 (+13), BRAM 99, CLB 97.9 %; the compositor
+alone 4292 -> 2738 LUT, 4749 -> 2652 FF (synthesis). On the board under Android, the same tests before and after: 12
+display modes without underrun, 720p60 video on an NV12 plane, rgba2nv12 bit-exact to 4K, VCU decoder AVC 1080p 32.4 /
+HEVC 720p 64.6 fps, IAS0 30 / IMX519 60 / IAS1 30 fps, 35 d9ISP control cases; 10 min with the three cameras and video
+together plus 30 start/stop cycles: 0 underruns, 0 AXI errors, no CSI-2 error bits, 0 failures.
+
 9. **RTL**: NV12 (and NV16, YUYV / UYVY) layers, on a subset of the 8 layers (e.g. 2 video layers, a parameter
    `NYUV`), to keep DSP / LUT use down:
    - fetch: plane 0 row + plane 1 row (4:2:0: the chroma row of line y / 2, fetched on every line or kept for two);
