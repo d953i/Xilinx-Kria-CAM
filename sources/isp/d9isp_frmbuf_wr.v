@@ -22,6 +22,11 @@
 //   18 Y_UV8 (NV16: Y plane, U V plane)   19 Y_UV8_420 (NV12: Y plane, U V plane from the even lines)   (HAS_SEMI)
 //   42 Y_U_V8 (YUV 4:4:4 planar: Y, U, V planes)   (HAS_PLANAR)
 // (Y8 is left out: it needs a mono stream, which no scaler of this design produces.)
+// IN422 = 1 (2026-12-22, the IAS0 pipeline without a scaler: the CSI-2 receiver's AP1302 stream goes straight in):
+// the stream is YUV 4:2:2 only, TDATA_W = 2 * PPC * BPC bits (rounded up to bytes), and only its four memory formats
+// are built: YUYV8, UYVY8, NV16, NV12 (NV12 takes the chroma of the even lines, the odd lines' chroma is dropped).
+// Any other VIDEO_FORMAT value is written as YUYV8 (the register reads back what was written). No third plane.
+// TDEST_W: the width of the (ignored) TDEST input, 10 for a CSI-2 receiver's stream.
 //
 // Registers (AXI4-Lite, 7 address bits, v_frmbuf_wr map):
 //   0x00 CTRL  [0] ap_start, [1] ap_done (clear on read), [2] ap_idle, [3] ap_ready (clear on read), [5] flush,
@@ -62,7 +67,10 @@ module d9isp_frmbuf_wr #
 (
     parameter PPC        = 4,               // pixels per beat: 2 or 4
     parameter BPC        = 10,              // bits per component: 8 or 10
-    parameter TDATA_W    = ((3 * PPC * BPC + 7) / 8) * 8,
+    // Off 2026-12-22 (IN422): parameter TDATA_W    = ((3 * PPC * BPC + 7) / 8) * 8,
+    parameter IN422      = 0,               // 1: YUV 4:2:2 stream only (YUYV8, UYVY8, NV16, NV12), see the header
+    parameter TDATA_W    = (((IN422 ? 2 : 3) * PPC * BPC + 7) / 8) * 8,
+    parameter TDEST_W    = 1,               // width of the TDEST input (ignored)
     parameter HAS_RGBX10 = 1,
     parameter HAS_SEMI   = 1,               // NV16 / NV12
     parameter HAS_PLANAR = 1,               // YUV 4:4:4 planar
@@ -107,7 +115,8 @@ module d9isp_frmbuf_wr #
     input  wire [TDATA_W/8-1:0] s_axis_video_TSTRB,
     input  wire [0:0]           s_axis_video_TUSER,
     input  wire [0:0]           s_axis_video_TID,
-    input  wire [0:0]           s_axis_video_TDEST,
+    // Off 2026-12-22 (TDEST_W): input  wire [0:0]           s_axis_video_TDEST,
+    input  wire [TDEST_W-1:0]   s_axis_video_TDEST,
     input  wire                 s_axis_video_TLAST,
     input  wire                 s_axis_video_TVALID,
     output wire                 s_axis_video_TREADY,
@@ -149,7 +158,9 @@ module d9isp_frmbuf_wr #
     output wire                 m_axi_mm_video_RREADY
 );
 
-localparam NP  = 1 + ((HAS_SEMI || HAS_PLANAR) ? 1 : 0) + (HAS_PLANAR ? 1 : 0);   // planes built
+// Off 2026-12-22 (IN422): localparam NP  = 1 + ((HAS_SEMI || HAS_PLANAR) ? 1 : 0) + (HAS_PLANAR ? 1 : 0);
+localparam PLANAR = (HAS_PLANAR != 0 && IN422 == 0) ? 1 : 0;        // YUV 4:4:4 planar built (not from a 4:2:2 stream)
+localparam NP  = 1 + ((HAS_SEMI || PLANAR) ? 1 : 0) + (PLANAR ? 1 : 0);           // planes built
 localparam UB  = 8 * PPC;                   // gearbox unit: one byte per pixel of a beat
 localparam F_RGB8 = 6'd20, F_BGR8 = 6'd29, F_RGBX8 = 6'd10, F_BGRX8 = 6'd27, F_RGBX10 = 6'd15, F_YUV8 = 6'd21,
            F_YUVX8 = 6'd11, F_YUYV8 = 6'd12, F_UYVY8 = 6'd28, F_NV16 = 6'd18, F_NV12 = 6'd19, F_YUV444P = 6'd42;
@@ -336,12 +347,18 @@ function [2:0] k0_of;  input [5:0] f;
     default:                k0_of = 3'd4;           // RGBX8, BGRX8, RGBX10, YUVX8
     endcase
 endfunction
-wire [5:0]  nf = r_fmt;
-wire        n_p1  = (HAS_SEMI && (nf == F_NV16 || nf == F_NV12)) || (HAS_PLANAR && nf == F_YUV444P);
-wire        n_p2  = HAS_PLANAR && nf == F_YUV444P;
+// Off 2026-12-22 (IN422): wire [5:0]  nf = r_fmt;
+// Off 2026-12-22 (IN422): wire        n_p1  = (HAS_SEMI && (nf == F_NV16 || nf == F_NV12)) || (HAS_PLANAR && nf == F_YUV444P);
+// Off 2026-12-22 (IN422): wire        n_p2  = HAS_PLANAR && nf == F_YUV444P;
+// the format in use: IN422 knows its four, anything else is YUYV8
+wire        r_422 = (r_fmt == F_YUYV8 || r_fmt == F_UYVY8 || r_fmt == F_NV16 || r_fmt == F_NV12);
+wire [5:0]  nf    = (IN422 && !r_422) ? F_YUYV8 : r_fmt;
+wire        n_p1  = (HAS_SEMI && (nf == F_NV16 || nf == F_NV12)) || (PLANAR && nf == F_YUV444P);
+wire        n_p2  = PLANAR && nf == F_YUV444P;
 wire        n_l2  = (nf == F_YUYV8 || nf == F_UYVY8 || nf == F_NV16 || nf == F_NV12);
 reg  [17:0] lb0_m;                          // width * bytes per pixel, computed ahead
-always @(posedge clk) lb0_m <= r_width * k0_of(r_fmt);
+// Off 2026-12-22 (IN422): always @(posedge clk) lb0_m <= r_width * k0_of(r_fmt);
+always @(posedge clk) lb0_m <= r_width * k0_of(nf);
 
 always @(posedge clk) begin
     if (rst) begin
@@ -353,8 +370,10 @@ always @(posedge clk) begin
             if (fst == F_WAIT && (!r_start || r_flush)) fst <= F_IDLE;
             else if (!sof_ok && fst == F_IDLE && r_start && !r_flush) fst <= F_WAIT;
             else if (sof_ok) begin                          // the SOF beat is the frame's line 0, beat 0
-                f_w <= r_width; f_h <= r_height; f_stride <= r_stride; f_fmt <= r_fmt; f_nb <= f_nb_n;
-                f_k0 <= k0_of(r_fmt); f_p1 <= n_p1; f_p2 <= n_p2; f_420 <= (r_fmt == F_NV12); f_l2 <= n_l2;
+                // Off 2026-12-22 (IN422: nf): f_w <= r_width; f_h <= r_height; f_stride <= r_stride; f_fmt <= r_fmt; f_nb <= f_nb_n;
+                // Off 2026-12-22 (IN422: nf): f_k0 <= k0_of(r_fmt); f_p1 <= n_p1; f_p2 <= n_p2; f_420 <= (r_fmt == F_NV12); f_l2 <= n_l2;
+                f_w <= r_width; f_h <= r_height; f_stride <= r_stride; f_fmt <= nf; f_nb <= f_nb_n;
+                f_k0 <= k0_of(nf); f_p1 <= n_p1; f_p2 <= n_p2; f_420 <= (nf == F_NV12); f_l2 <= n_l2;
                 f_lb0 <= lb0_m; f_lb1 <= {2'b00, r_width};
                 if (b_last0) begin
                     ly <= 16'd1; lx <= 16'd0; l_skip <= !tl; gap <= 1'b1;
@@ -447,24 +466,38 @@ always @(posedge clk) begin
     s1_d    <= s_axis_video_TDATA;
     s1_eol  <= b_last || close;
     s1_even <= !b_line[0];
-    s1_fmt  <= sof_ok ? r_fmt : f_fmt;
-    s1_k0   <= close ? 3'd0 : sof_ok ? k0_of(r_fmt) : f_k0;
+    // Off 2026-12-22 (IN422: nf): s1_fmt  <= sof_ok ? r_fmt : f_fmt;
+    // Off 2026-12-22 (IN422: nf): s1_k0   <= close ? 3'd0 : sof_ok ? k0_of(r_fmt) : f_k0;
+    s1_fmt  <= sof_ok ? nf : f_fmt;
+    s1_k0   <= close ? 3'd0 : sof_ok ? k0_of(nf) : f_k0;
     s1_p1   <= sof_ok ? n_p1 : f_p1;
     s1_p2   <= sof_ok ? n_p2 : f_p2;
     s1_l2   <= sof_ok ? n_l2 : f_l2;
-    s1_420  <= sof_ok ? (r_fmt == F_NV12) : f_420;
+    // Off 2026-12-22 (IN422: nf): s1_420  <= sof_ok ? (r_fmt == F_NV12) : f_420;
+    s1_420  <= sof_ok ? (nf == F_NV12) : f_420;
 end
 
 reg [32*PPC-1:0] q0;                        // plane 0: 4 bytes per pixel, packed by k0 below
 reg [8*PPC-1:0]  q1, q2;                    // planes 1, 2: 1 byte per pixel
 reg [31:0]       px4 [0:PPC-1];             // pixel k's 4 bytes (byte 0 low)
 reg [9:0]        c0, c1, c2, cy, cc;
+// 2026-12-22 (IN422): the beat at the 3-component width (a narrower 4:2:2 bus is zero extended, wider ones cut)
+wire [3*PPC*BPC-1:0] s1_x = s1_d;
 always @(*) begin
     for (i = 0; i < PPC; i = i + 1) begin
-        c0 = s1_d[(3*i)*BPC +: BPC];   c1 = s1_d[(3*i+1)*BPC +: BPC];   c2 = s1_d[(3*i+2)*BPC +: BPC];
-        cy = s1_d[(2*i)*BPC +: BPC];   cc = s1_d[(2*i+1)*BPC +: BPC];
+        // Off 2026-12-22 (IN422): c0 = s1_d[(3*i)*BPC +: BPC];   c1 = s1_d[(3*i+1)*BPC +: BPC];   c2 = s1_d[(3*i+2)*BPC +: BPC];
+        // Off 2026-12-22 (IN422): cy = s1_d[(2*i)*BPC +: BPC];   cc = s1_d[(2*i+1)*BPC +: BPC];
+        c0 = s1_x[(3*i)*BPC +: BPC];   c1 = s1_x[(3*i+1)*BPC +: BPC];   c2 = s1_x[(3*i+2)*BPC +: BPC];
+        cy = s1_x[(2*i)*BPC +: BPC];   cc = s1_x[(2*i+1)*BPC +: BPC];
         if (BPC == 8) begin c0 = c0 << 2; c1 = c1 << 2; c2 = c2 << 2; cy = cy << 2; cc = cc << 2; end
         // 8-bit: [9:2] of the 10-bit view
+        if (IN422) begin                    // s1_fmt is one of four
+            case (s1_fmt)
+            F_UYVY8:  px4[i] = {16'd0, cy[9:2], cc[9:2]};                   // C Y
+            F_NV16, F_NV12: px4[i] = {24'd0, cy[9:2]};                     // Y
+            default:  px4[i] = {16'd0, cc[9:2], cy[9:2]};                   // YUYV8: Y C
+            endcase
+        end else
         case (s1_fmt)
         F_RGB8:   px4[i] = {8'd0, c1[9:2], c0[9:2], c2[9:2]};               // R G B
         F_BGR8:   px4[i] = {8'd0, c2[9:2], c0[9:2], c1[9:2]};               // B G R
@@ -477,8 +510,10 @@ always @(*) begin
         F_NV16, F_NV12: px4[i] = {24'd0, cy[9:2]};                         // Y
         default:  px4[i] = {8'd0, c1[9:2], c0[9:2], c2[9:2]};               // RGBX8: R G B 0
         endcase
-        q1[8*i +: 8] = (s1_fmt == F_YUV444P) ? c1[9:2] : cc[9:2];           // U, or the 4:2:2 chroma
-        q2[8*i +: 8] = c2[9:2];                                             // V
+        // Off 2026-12-22 (IN422): q1[8*i +: 8] = (s1_fmt == F_YUV444P) ? c1[9:2] : cc[9:2];
+        // Off 2026-12-22 (IN422): q2[8*i +: 8] = c2[9:2];
+        q1[8*i +: 8] = (!IN422 && s1_fmt == F_YUV444P) ? c1[9:2] : cc[9:2]; // U, or the 4:2:2 chroma
+        q2[8*i +: 8] = IN422 ? 8'd0 : c2[9:2];                              // V
     end
     q0 = {(32*PPC){1'b0}};
     for (i = 0; i < PPC; i = i + 1)

@@ -48,6 +48,8 @@ TLAST end of line). `HAS_FRMBUF 0` sends the scaler's output to `m_axis_video_*`
 - **MEM_ASYNC**: `mem_clk` is not `isp_clk`. An asynchronous stream FIFO (`d9isp_axis_cdc`) sits in front of the writer.
 - **MEM_LITE_ASYNC**: `mem_clk` is not `s_axi_aclk`. The writer's registers get their own AXI4-Lite crossing.
 - With all three 0 the three clocks are one net.
+- ISP_ASYNC and MEM_LITE_ASYNC 1 with MEM_ASYNC 0: `isp_clk` and `mem_clk` are one net, the register port has its
+  own clock (the KV260 design since 2026-12-22: registers 200 MHz, pipeline and writer 333.333 MHz).
 
 `constraints/d9isp_top.tcl` constrains the crossings: max delay, datapath only, the shorter of the two periods. Add it
 as an implementation-only Tcl constraint file. The receiver's own crossings are in `constraints/kria_isp_csi2rx.tcl`.
@@ -119,6 +121,8 @@ Top information, read-only. The decode is 8 bits wide, so the four words repeat 
 
 `ISP_TOP=d9isp_top python run_sim.py` in `sim/isp` (Verilator + cocotb, `test_top.py`). `ISP_TOP_CFG` selects:
 - `async`: three clocks, ISP_ASYNC, MEM_ASYNC and MEM_LITE_ASYNC set;
+- `fb` (2026-12-22): two clocks, the register port at 200 MHz, `isp_clk` = `mem_clk` at 333 MHz (ISP_ASYNC and
+  MEM_LITE_ASYNC set, MEM_ASYNC 0), through a generated wrapper that ties `mem_clk` to `isp_clk`;
 - `sync`: one clock, through a generated wrapper;
 - `min`: no receiver, DPC, LSC, BNR, sharpening or writer.
 
@@ -133,7 +137,9 @@ Top information, read-only. The decode is 8 bits wide, so the four words repeat 
   bit 3 in sync, from its crossing in async). Finally (async) a read waiting in the crossing is cut by `isp_aresetn`:
   SLVERR within 38 ns. With the old decoder and crossing the first write hangs (no BVALID).
 
-All six combinations (async / sync / min at 2 and 4 ppc) pass.
+All six combinations (async / sync / min at 2 and 4 ppc) pass, and `fb` at 2 and 4 ppc (2026-12-22, 4 tests each).
+Fault check of `fb`: with MEM_LITE_ASYNC 0 (the writer's registers straight from the other clock) frames,
+nv12_frames and reg_timeout fail ("write 0xa0010: no BVALID").
 
 ## This design (KV260, create_project.tcl `D9ISP_TOP`)
 
@@ -150,6 +156,10 @@ exists. `d9isp_top_replace` does the swap:
 |---|---|---|---|
 | IAS1 (AR1335) | 0xB0400000 | ISP_ASYNC, MEM_ASYNC, MEM_LITE_ASYNC: AXI 200, ISP 400, writer 333.333 MHz (own MMCM `fb_clk`; 300 MHz on cpu_clk before 2026-12-17) | PPC 2, 4 lanes, GRBG |
 | RPi (IMX519) | 0xB0500000 | one clock, AXI 200 MHz | PPC 2, 2 lanes, RGGB, AE 3715 / 1000 / 0x4000 |
+
+Since 2026-12-22 (defaults `ISP_CLK_MHZ` = `FRMBUF_CLK_MHZ`, `PIPE_CLK fb`) both run with ISP_ASYNC and
+MEM_LITE_ASYNC 1, MEM_ASYNC 0: register port on the AXI clock (200 MHz), `isp_clk` = `mem_clk` = `fb_clk`
+(333.333 MHz), ISP and writer resets from `fb_reset`. The table above is `ISP_CLK_MHZ 400` / `PIPE_CLK axi`.
 
 The ISP clock domain runs on its static reset, so EMIO 0 (the old receiver video reset) is not connected and the
 device tree has no `video-reset-gpios`.

@@ -39,6 +39,13 @@ receiver's 32 bits in the low part of the 48-bit bus); since then the scaler's i
 (`S_TDATA_W` 32, `S_TDEST_W` 10) and takes the receiver's stream directly, so that AMD core is gone from the IAS0
 pipeline too (it stays in front of the VPSS with `SCALER0 amd`).
 
+`SCALER0 none` (2026-12-22, the default with `KV260_PLC`) builds the IAS0 pipeline without a scaler: the AP1302
+scales to the size asked for (its output pad takes 24..4224 x 16..4092) and the frame buffer writer takes the
+receiver's YUV 4:2:2 stream (`d9isp_frmbuf_wr` `IN422`, docs/ISP_FRMBUF.md). Lost: RGB / YUV 4:4:4 from IAS0, sizes
+the AP1302 cannot make, the [1 2 1] chroma filter of the 4:2:0 output (NV12 takes the chroma of the even lines).
+No cell at 0xA00C0000, EMIO GPIO 11 unused, one master less on `vpss_interconnect`. The device tree has no scaler
+node: the video node links to the receiver.
+
 Parameters, set by create_project.tcl:
 
 | Parameter | Value (4K-UHD build) | Meaning |
@@ -176,8 +183,12 @@ Every register runs free (no clock enable from back-pressure, as the other cores
 - Output side, per output line: position, phase and needed line (i + 3, clamped), wait until that line is complete
   (or the input frame ended), slot of each tap (clamped line mod 8) and the line's coefficients (LUTRAM, read
   once per line), then one beat per clock: all 8 slots read at the same address (port addresses registered, RAM
-  read latency 4), each tap takes its slot (two registers), PPC x 3 filters (`d9isp_scaler_fir6`: 6 DSP
-  multipliers, a fabric register after each, adder tree, round, clamp; latency 8). Issue to output FIFO: 15
+  read latency 4), each tap takes its slot (two registers), PPC x 3 filters (`d9isp_scaler_fir6`, latency 8; since
+  2026-12-22 the sums are in the DSPs: three tap pairs, in each the even tap's DSP makes its product (pair 0 adds the
+  rounding 2048) and the odd tap's DSP, whose operands come one clock later, adds its product to it in its own
+  adder; the three pair sums are registered and added by one three-input adder (`use_dsp`: a seventh DSP), then
+  clamp. Before: 6 multipliers with a fabric register each and a fabric adder tree. Same values out for every
+  input, `sim/isp/tb_fir6_eq.sv` compares the two). Issue to output FIFO: 15
   clocks; 10 clocks of overhead per output line. Output FIFO with a reservation per issued beat (`d9isp_axis_out`).
   The flags the input side needs every clock (line below the ring limit, column within the line, last line) are
   registers computed from the next values of their operands.

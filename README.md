@@ -48,8 +48,8 @@ Every video core of the AR1335 pipelines is ours by default (since 2026-12-08), 
 one it replaced (`amd` in create_project.tcl): CSI-2 receiver (`CSI_RX`, [docs/ISP_CSI2RX.md](docs/ISP_CSI2RX.md)),
 demosaic (`DEMOSAIC`, [docs/ISP_DEMOSAIC.md](docs/ISP_DEMOSAIC.md)), gamma LUT (`GAMMA`,
 [docs/ISP_GAMMA.md](docs/ISP_GAMMA.md)), scalers of IAS1 and IAS0 (`SCALER`, `SCALER0`,
-[docs/ISP_SCALER.md](docs/ISP_SCALER.md)) and frame buffer writers (`FRMBUF`, [docs/ISP_FRMBUF.md](docs/ISP_FRMBUF.md)).
-The IAS1 pipeline runs at 400 MHz with 2 pixels per clock (`ISP_PPC`; 4 with the AMD cores).
+[docs/ISP_SCALER.md](docs/ISP_SCALER.md); `SCALER0 none` leaves the IAS0 one out, the AP1302 scales) and frame buffer writers (`FRMBUF`, [docs/ISP_FRMBUF.md](docs/ISP_FRMBUF.md)).
+All three pipelines run on the 333.333 MHz frame buffer writer clock with 2 pixels per clock (since 2026-12-22; `ISP_CLK_MHZ`, `PIPE_CLK`, `ISP_PPC`; before: IAS1 at 400 MHz, RPi and IAS0 at 200 MHz; 4 pixels per clock with the AMD cores).
 Resources against the AMD cores: [docs/ISP_RESOURCES.md](docs/ISP_RESOURCES.md); modules of other open ISPs and
 what to add next: [docs/ISP_PLAN.md](docs/ISP_PLAN.md).
 

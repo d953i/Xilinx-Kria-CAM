@@ -69,6 +69,14 @@ the KV260 2026-12-07 (`create_project.tcl` `FRMBUF own`, 14th argument of `build
   design produces. Plane addresses and STRIDE must be multiples of 16 bytes (`xlnx,dma-align = <16>` in the device
   tree, as now).
 
+  **`IN422` 1** (2026-12-22, the IAS0 writer without a scaler in front, `SCALER0 none`): the stream is YUV 4:2:2
+  only, pixel k = {C, Y} in `TDATA[2k*BPC +: 2*BPC]` (`TDATA_W` = 2 x PPC x BPC rounded up to bytes: 32 for the
+  CSI-2 receiver's bus; `TDEST_W` 10 for its VC + data type, ignored), Cb on the even pixels. Formats: 12 YUYV8,
+  28 UYVY8, 18 NV16, 19 NV12 (chroma of the even lines, not filtered). Any other VIDEO_FORMAT is written as YUYV8
+  (the register reads back as written). No third plane, no RGB / 4:4:4 paths: the formatter and gearbox for them
+  are not built. Linux: `xlnx,vid-formats = "uyvy", "yuyv", "nv12", "nv16"`; the video node needs
+  `aosp,dma-420-from-422` to offer NV12 on the receiver's UYVY8_1X16 bus (kernel patch 0061 of the Android tree).
+
   Address width (2026-12-19): parameter `ADDR_W` (default 49, the ZynqMP HP / HPC port width; `d9isp_top`
   `MEM_ADDR_W`) is the number of address bits used; AWADDR stays 64 bits with the bits from `ADDR_W` on 0. Inside,
   addresses are kept in 16-byte units (bits [ADDR_W-1:4]). The plane address registers keep the same bits: bits

@@ -38,7 +38,8 @@
 # A twelfth sets the clock of the IAS1 frame buffer writer and HPC0 (FRMBUF_CLK_MHZ, create_project.tcl, default 300;
 # the AXI clock's value puts them back on the AXI clock):
 #   vivado -mode batch -source .../build_project.tcl -tclargs DUAL-AR1335 4K-UHD _fb200 400 own own 200 4 own own isp 200
-# A thirteenth selects the IAS0 scaler (SCALER0 amd | own, create_project.tcl):
+# A thirteenth selects the IAS0 scaler (SCALER0 amd | own | none, create_project.tcl; none = no PL scaler, the
+# AP1302 scales and the writer takes the receiver's YUV 4:2:2, the default with KV260_PLC):
 #   vivado -mode batch -source .../build_project.tcl -tclargs DUAL-AR1335 4K-UHD _scl0 400 own own 200 4 own own isp 300 own
 # A fourteenth selects the frame buffer writers (FRMBUF amd | own, create_project.tcl):
 #   vivado -mode batch -source .../build_project.tcl -tclargs DUAL-AR1335 4K-UHD _fbw 400 own own 200 4 own own isp 300 amd own

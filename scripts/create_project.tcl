@@ -79,7 +79,7 @@ if {![info exists ISP_8BIT_AT]} { set ISP_8BIT_AT writer }
 #     (except the IAS1 writer, fb_interconnect and HPC0: FRMBUF_CLK_MHZ below, 300 MHz by default);
 #   ISP_CLK_MHZ: the own IAS1 cores from the CSI-2 receiver's video side up to the first AMD video core (own CSI-2
 #     receiver required), followed by one AXI4-Stream clock crossing. Equal values: one clock for everything.
-if {![info exists ISP_CLK_MHZ]} { set ISP_CLK_MHZ 400 }
+# Off 2026-12-22 (the default follows FRMBUF_CLK_MHZ, see "ISP clock default" below it): if {![info exists ISP_CLK_MHZ]} { set ISP_CLK_MHZ 400 }
 if {![info exists AXI_CLK_MHZ]} { set AXI_CLK_MHZ 200 }
 
 # IAS1 pipeline (IAS-AR1335, DUAL-AR1335): pixels per clock of every core from the CSI-2 receiver to the frame
@@ -122,7 +122,14 @@ if {![info exists SCALER_CLK]} { set SCALER_CLK isp }
 # Scaler of the IAS0 pipeline (DUAL-AR1335: AP1302 YUV 4:2:2): amd = AMD VPSS (v_proc_ss scaler-only with CSC); own =
 # sources/isp/d9isp_scaler.v with YUV 4:2:2 in (IN422, YUV -> RGB, 4:2:2 / 4:2:0 out), bit-exact with that VPSS
 # (docs/ISP_SCALER.md), under its cell name and address (same Linux driver and device tree), on the AXI clock.
-if {![info exists SCALER0]} { set SCALER0 own }
+# none (2026-12-22, size: -4.6k LUT, -7.1k FF, -68 DSP, -5 URAM) = no scaler: the CSI-2 receiver's YUV 4:2:2 stream
+# goes straight into the frame buffer writer (d9isp_frmbuf_wr IN422: YUYV / UYVY / NV16 / NV12, NV12 from the even
+# lines' chroma; needs FRMBUF own). The AP1302 scales to the size asked for, so the sizes stay; RGB from IAS0 and
+# sizes the AP1302 cannot make are gone. No scaler node in the device tree (the video node links to the receiver).
+# Default: none with KV260_PLC (the fullest design; Android's kv260_plc device trees take the overlay without the
+# IAS0 scaler, zynqmp-kv260-vcu-nosc.dtso), else own (Linux device trees and kv260_vcu describe the scaler).
+# Off 2026-12-22 (SCALER0 none): if {![info exists SCALER0]} { set SCALER0 own }
+if {![info exists SCALER0]} { set SCALER0 [expr {[info exists KV260_PLC] && $KV260_PLC ? "none" : "own"}] }
 
 # IAS1 frame buffer writer (v_frmbuf_wr_0, 256-bit AXI to HPC0): burst length in beats (2..256) and write
 # transactions in flight (2..32). The IP's defaults (16, 4: 2 KB in flight) held 10-bit RGB (4 bytes/pixel) at
@@ -164,6 +171,31 @@ if {![info exists KV260_VCU]} { set KV260_VCU 0 }
 # the RPi's (pl_ps_irq1[4], SPI 108); the build log prints them ("PLC IRQ"). Constraints: constraints/kv260_plc.xdc.
 if {![info exists KV260_PLC]} { set KV260_PLC 0 }
 if {$KV260_PLC && !$KV260_VCU} { error "KV260_PLC needs KV260_VCU 1 (its clock, HPC1 port and register bus)" }
+
+# ISP clock default (2026-12-22, user: "switch all isp to 333 clock"): the writer clock FRMBUF_CLK_MHZ when there is
+# one, else 400. Equal to FRMBUF_CLK_MHZ = the IAS1 pipeline runs on the writer clock itself (the MMCM fb_clk): no
+# third cpu_clk output, no stream clock crossing in front of the writer (d9isp_top MEM_ASYNC 0). At 333.333 MHz and
+# 2 pixels per clock that is 667 Mpixel/s against the AR1335's 398 Mpixel/s peak (442 link maximum), and 0.5 ns more
+# per path than at 400 MHz. ISP_CLK_MHZ 400 = as until 2026-12-22 (cpu_clk clk_out3, crossing in front of the writer).
+if {![info exists ISP_CLK_MHZ]} {
+    set ISP_CLK_MHZ [expr {$FRMBUF_CLK_MHZ ne "" && $FRMBUF_CLK_MHZ != $AXI_CLK_MHZ ? $FRMBUF_CLK_MHZ : 400}]
+}
+# Clock of the other two pipelines (2026-12-22): the RPi pipeline of TRIPLE-CAM (as d9isp_top: D9ISP_TOP rpi) and
+# IAS0 (CSI-2 receiver's video side, scaler if any, writer; needs CSI_RX own and FRMBUF own, SCALER0 own or none).
+#   fb  = the writer clock (FRMBUF_CLK_MHZ): their HPC0 ports need no AXI clock converter in fb_interconnect (396 LUT /
+#         1138 FF each in Kria-TRIPLE-CAM_plc5p_sz3); the register ports stay on the AXI clock and cross inside
+#         d9isp_top (ISP_ASYNC, MEM_LITE_ASYNC). A pipeline that does not meet the conditions stays on the AXI clock.
+#   axi = the AXI clock (as until 2026-12-22)
+if {![info exists PIPE_CLK]} { set PIPE_CLK fb }
+# Register port of the IAS0 writer (d9isp_frmbuf_wr has one clock for data and registers):
+#   fpd = 0xA00A0000 on vpss_interconnect (HPM0_FPD), which crosses to the writer's clock itself;
+#   lpd = 0x80120000 on the 333.333 MHz register bus of KV260_PLC (vcu_lite_ic M03, HPM0_LPD): no crossing with
+#         PIPE_CLK fb. With D9ISP_TOP ias1 rpi it was vpss_interconnect's last port: the interconnect (width
+#         converter + protocol converter, about 1.2k LUT) goes and HPM0_FPD is switched off. Needs KV260_PLC and
+#         PIPE_CLK fb. Device tree: the writer node's address (_build_scripts zynqmp-kv260-vcu-nosc.dtso).
+# Default auto: lpd with KV260_PLC when IAS0 is on the writer clock, else fpd (the Linux device trees and kv260_vcu
+# keep 0xA00A0000).
+if {![info exists IAS0_REG]} { set IAS0_REG auto }
 
 # Frame buffer writers of the AR1335 pipelines (IAS-AR1335, DUAL-AR1335: v_frmbuf_wr_0, and v_frmbuf_wr_ias0 of
 # IAS0): amd = AMD v_frmbuf_wr; own = sources/isp/d9isp_frmbuf_wr.v (docs/ISP_FRMBUF.md) under their cell names and
@@ -673,6 +705,10 @@ set own_scaler [expr {$::SCALER eq "own" && $::IAS_PIPE}]
 set own_scaler0 [expr {$::SCALER0 eq "own" && $::DUAL_AP1302}]
 set own_frmbuf  [expr {$::FRMBUF eq "own" && $::IAS_PIPE && $::ISP_PPC >= 2}]
 set own_frmbuf0 [expr {$::FRMBUF eq "own" && $::DUAL_AP1302}]
+set no_scaler0  [expr {$::SCALER0 eq "none" && $::DUAL_AP1302}]
+if {$no_scaler0 && !($own_frmbuf0 && $own_csi)} {
+    error "SCALER0 none needs FRMBUF own and CSI_RX own (the writer takes the receiver's 32-bit YUV 4:2:2 stream)"
+}
 if {$::FRMBUF eq "own" && $::IAS_PIPE && !$own_frmbuf} { puts "WARNING: FRMBUF own needs ISP_PPC 2 or 4: IAS1 writer stays AMD" }
 # names of the writers' AXI master address spaces (module reference or AMD IP)
 set fbw_as   [expr {$own_frmbuf ? "m_axi_mm_video" : "Data_m_axi_mm_video"}]
@@ -684,6 +720,16 @@ set isp_split [expr {$::ISP_CLK_MHZ != $::AXI_CLK_MHZ && $own_csi}]
 set isp_fast_dmsc [expr {$isp_split && $own_dmsc}]
 # own clock of the IAS1 frame buffer writer and HPC0 (FRMBUF_CLK_MHZ)
 set fb_split [expr {$::FRMBUF_CLK_MHZ ne "" && $::FRMBUF_CLK_MHZ != $::AXI_CLK_MHZ}]
+# 2026-12-22: the IAS1 ISP clock is the writer clock (ISP_CLK_MHZ equal to FRMBUF_CLK_MHZ); the RPi pipeline and IAS0
+# on the writer clock (PIPE_CLK fb, where the pipeline can); the IAS0 writer's registers on vcu_lite_ic (IAS0_REG lpd)
+set isp_on_fb [expr {$isp_split && $fb_split && abs($::ISP_CLK_MHZ - $::FRMBUF_CLK_MHZ) < 0.01}]
+set rpi_on_fb [expr {$::PIPE_CLK eq "fb" && $fb_split && $::RPI_PIPE && "rpi" in $::D9ISP_TOP}]
+set ias0_on_fb [expr {$::PIPE_CLK eq "fb" && $fb_split && $::DUAL_AP1302 && $own_csi && $own_frmbuf0 &&
+                      ($no_scaler0 || $own_scaler0)}]
+set ias0_lpd [expr {$::DUAL_AP1302 && ($::IAS0_REG eq "lpd" || ($::IAS0_REG eq "auto" && $::KV260_PLC && $ias0_on_fb))}]
+if {$ias0_lpd && !($::KV260_PLC && $ias0_on_fb)} {
+    error "IAS0_REG lpd needs KV260_PLC and IAS0 on the writer clock (PIPE_CLK fb, CSI_RX own, FRMBUF own); else set IAS0_REG fpd"
+}
 
 # axis_subset_converter TDATA_REMAP that keeps the upper 8 bits of each of n 10-bit components
 proc remap_10to8 {n} {
@@ -1102,7 +1148,10 @@ if {$::DUAL_AP1302} {
     connect_ps2pl MASTER mipi_csi2_rx_subsyst_1 csirxss_s_axi
 
     # Scaler with CSC: YUV422 in, RGB (or YUV) out at the display size
-    if {$own_scaler0} {
+    # Off 2026-12-22 (SCALER0 none): the chain started with "if {$own_scaler0}"
+    if {$no_scaler0} {
+        # no scaler: the receiver's stream goes straight into the frame buffer writer (below)
+    } elseif {$own_scaler0} {
         # d9isp_scaler with YUV 4:2:2 in under the VPSS's name and pin names; AP1302 lines up to 4096 pixels, 4:2:0
         # output lines up to 8192 (the VPSS's maximum). Derived parameters set explicitly. It takes the receiver's
         # 32-bit YUV422 bus (TDEST 10 bits) as it is: no width converter in between.
@@ -1129,10 +1178,19 @@ if {$::DUAL_AP1302} {
             CONFIG.C_MAX_ROWS {4320} CONFIG.C_COLORSPACE_SUPPORT {0} CONFIG.C_SCALER_ALGORITHM {2}] [get_bd_cells v_proc_ss_ias0]
         connect_bd_intf_net [get_bd_intf_pins axis_subset_conv_ias0/M_AXIS] [get_bd_intf_pins v_proc_ss_ias0/s_axis]
     }
-    connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins v_proc_ss_ias0/aclk_axis]
-    connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins v_proc_ss_ias0/aclk_ctrl]
+    # Off 2026-12-22 (SCALER0 none): connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins v_proc_ss_ias0/aclk_axis]
+    # Off 2026-12-22 (SCALER0 none): connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins v_proc_ss_ias0/aclk_ctrl]
+    if {!$no_scaler0} {
+        connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins v_proc_ss_ias0/aclk_axis]
+        connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins v_proc_ss_ias0/aclk_ctrl]
+    }
 
-    if {$own_frmbuf0} {
+    if {$no_scaler0} {
+        # the 4:2:2-only writer on the receiver's bus: 32 bits ({C, Y} pixels, 2 per beat), TDEST 10 bits
+        create_bd_cell -type module -reference d9isp_frmbuf_wr v_frmbuf_wr_ias0
+        set_property -dict [list CONFIG.PPC 2 CONFIG.BPC 8 CONFIG.HAS_RGBX10 0 CONFIG.IN422 1 CONFIG.TDATA_W 32 \
+            CONFIG.TDEST_W 10] [get_bd_cells v_frmbuf_wr_ias0]
+    } elseif {$own_frmbuf0} {
         create_bd_cell -type module -reference d9isp_frmbuf_wr v_frmbuf_wr_ias0
         set_property -dict [list CONFIG.PPC 2 CONFIG.BPC 8 CONFIG.HAS_RGBX10 0 CONFIG.TDATA_W 48] \
             [get_bd_cells v_frmbuf_wr_ias0]
@@ -1144,13 +1202,22 @@ if {$::DUAL_AP1302} {
         set_property -dict [list CONFIG.AXIMM_ADDR_WIDTH {64} CONFIG.SAMPLES_PER_CLOCK {2} CONFIG.MAX_COLS {8192} \
             CONFIG.MAX_ROWS {4320}] [get_bd_cells v_frmbuf_wr_ias0]
     }
-    connect_bd_intf_net [get_bd_intf_pins v_proc_ss_ias0/m_axis] [get_bd_intf_pins v_frmbuf_wr_ias0/s_axis_video]
+    # Off 2026-12-22 (SCALER0 none): connect_bd_intf_net [get_bd_intf_pins v_proc_ss_ias0/m_axis] [get_bd_intf_pins v_frmbuf_wr_ias0/s_axis_video]
+    if {$no_scaler0} {
+        connect_bd_intf_net [get_bd_intf_pins mipi_csi2_rx_subsyst_1/video_out] [get_bd_intf_pins v_frmbuf_wr_ias0/s_axis_video]
+    } else {
+        connect_bd_intf_net [get_bd_intf_pins v_proc_ss_ias0/m_axis] [get_bd_intf_pins v_frmbuf_wr_ias0/s_axis_video]
+    }
     connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins v_frmbuf_wr_ias0/ap_clk]
 
     # AXI-Lite of the scaler and the frame buffer on vpss_interconnect (300 MHz), frames to HPC0
     set isp0_mi [get_property CONFIG.NUM_MI [get_bd_cells vpss_interconnect]]
-    set_property CONFIG.NUM_MI [expr {$isp0_mi + 2}] [get_bd_cells vpss_interconnect]
-    foreach {isp0_cell isp0_port} {v_frmbuf_wr_ias0 s_axi_CTRL v_proc_ss_ias0 s_axi_ctrl} {
+    # Off 2026-12-22 (SCALER0 none): set_property CONFIG.NUM_MI [expr {$isp0_mi + 2}] [get_bd_cells vpss_interconnect]
+    # Off 2026-12-22 (SCALER0 none): the loop was over the fixed list {v_frmbuf_wr_ias0 s_axi_CTRL v_proc_ss_ias0 s_axi_ctrl}
+    set isp0_lite {v_frmbuf_wr_ias0 s_axi_CTRL}
+    if {!$no_scaler0} { lappend isp0_lite v_proc_ss_ias0 s_axi_ctrl }
+    set_property CONFIG.NUM_MI [expr {$isp0_mi + [llength $isp0_lite] / 2}] [get_bd_cells vpss_interconnect]
+    foreach {isp0_cell isp0_port} $isp0_lite {
         set isp0_m M[format %02u $isp0_mi]
         connect_bd_intf_net -boundary_type upper [get_bd_intf_pins vpss_interconnect/${isp0_m}_AXI] [get_bd_intf_pins $isp0_cell/$isp0_port]
         connect_bd_net [get_bd_pins cpu_clk/clk_out2] [get_bd_pins vpss_interconnect/${isp0_m}_ACLK]
@@ -1168,7 +1235,10 @@ if {$::DUAL_AP1302} {
     connect_irq2ps v_frmbuf_wr_ias0 interrupt 0
 
     # EMIO GPIO 7, 8, 10, 11: AP1302 reset and standby (pins), frame buffer / scaler resets
-    foreach {isp0_bit isp0_name} {7 IAS0_RST 8 IAS0_STDBY 10 ap_rst_n 11 aresetn_ctrl} {
+    # Off 2026-12-22 (SCALER0 none: GPIO 11 unused): the loop was over the fixed list {7 IAS0_RST 8 IAS0_STDBY 10 ap_rst_n 11 aresetn_ctrl}
+    set isp0_gpio {7 IAS0_RST 8 IAS0_STDBY 10 ap_rst_n}
+    if {!$no_scaler0} { lappend isp0_gpio 11 aresetn_ctrl }
+    foreach {isp0_bit isp0_name} $isp0_gpio {
         set isp0_slice xlslice_ias0_$isp0_bit
         create_bd_cell -type ip -vlnv xilinx.com:ip:xlslice:1.0 $isp0_slice
         set_property -dict [list CONFIG.DIN_WIDTH {95} CONFIG.DIN_FROM $isp0_bit CONFIG.DIN_TO $isp0_bit] [get_bd_cells $isp0_slice]
@@ -1180,9 +1250,12 @@ if {$::DUAL_AP1302} {
         connect_bd_net [get_bd_pins xlslice_ias0_$isp0_bit/Dout] [get_bd_ports $isp0_port]
     }
     connect_bd_net [get_bd_pins xlslice_ias0_10/Dout] [get_bd_pins v_frmbuf_wr_ias0/ap_rst_n]
-    connect_bd_net [get_bd_pins xlslice_ias0_11/Dout] [get_bd_pins v_proc_ss_ias0/aresetn_ctrl]
+    # Off 2026-12-22 (SCALER0 none): connect_bd_net [get_bd_pins xlslice_ias0_11/Dout] [get_bd_pins v_proc_ss_ias0/aresetn_ctrl]
+    if {!$no_scaler0} { connect_bd_net [get_bd_pins xlslice_ias0_11/Dout] [get_bd_pins v_proc_ss_ias0/aresetn_ctrl] }
 
-    lappend isp0_cells [get_bd_cells mipi_csi2_rx_subsyst_1] [get_bd_cells v_proc_ss_ias0] [get_bd_cells v_frmbuf_wr_ias0]
+    # Off 2026-12-22 (SCALER0 none): lappend isp0_cells [get_bd_cells mipi_csi2_rx_subsyst_1] [get_bd_cells v_proc_ss_ias0] [get_bd_cells v_frmbuf_wr_ias0]
+    lappend isp0_cells [get_bd_cells mipi_csi2_rx_subsyst_1] [get_bd_cells v_frmbuf_wr_ias0]
+    if {!$no_scaler0} { lappend isp0_cells [get_bd_cells v_proc_ss_ias0] }
 
     regenerate_bd_layout
     save_bd_design
@@ -1380,14 +1453,83 @@ puts stdout "AXI CLOCK $::AXI_CLK_MHZ MHz (was pl_clk0): [join [lsort $axi_moved
 # isp_fast_dmsc above) move to clk_out3 and to a reset synchronised to it (isp_hs_reset). Their AXI-Lite ports get
 # an asynchronous AXI clock converter each (<cell>_cc); the interconnects stay on the AXI clock. After the last of
 # them an AXI4-Stream clock converter (isp_cdc) takes the stream back to the AXI clock.
+#
+# 2026-12-22: with ISP_CLK_MHZ equal to FRMBUF_CLK_MHZ (isp_on_fb) the ISP clock is the writer clock: no clk_out3 and
+# no isp_hs_reset (the writer clock's fb_reset serves), and no isp_cdc when the last ISP core feeds the writer. The
+# writer clock is therefore made first ("Frame buffer writer clock" below, first half), the moves onto it come after
+# this block (second half).
 set isp_extra_cells {}
 set isp_video_rst ISP/isp_reset/peripheral_aresetn
-if {$isp_split} {
+if {$isp_split && !$isp_on_fb} {
     set_property -dict [list CONFIG.NUM_OUT_CLKS {3} CONFIG.CLKOUT3_USED {true} \
         CONFIG.CLKOUT3_REQUESTED_OUT_FREQ $::ISP_CLK_MHZ] [get_bd_cells cpu_clk]
-    create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:5.0 isp_hs_reset
-    connect_bd_net [get_bd_pins cpu_clk/clk_out3] [get_bd_pins isp_hs_reset/slowest_sync_clk]
-    connect_bd_net [get_bd_pins cpu/pl_resetn0] [get_bd_pins isp_hs_reset/ext_reset_in]
+}
+
+# Frame buffer writer clock (fb_split, FRMBUF_CLK_MHZ), first half: the clock and its reset (the comment of the
+# second half below describes what moves to it)
+if {$fb_split} {
+    set fb_out [expr {$isp_split && !$isp_on_fb ? 4 : 3}]
+    set_property -dict [list CONFIG.NUM_OUT_CLKS $fb_out CONFIG.CLKOUT${fb_out}_USED {true} \
+        CONFIG.CLKOUT${fb_out}_REQUESTED_OUT_FREQ $::FRMBUF_CLK_MHZ] [get_bd_cells cpu_clk]
+    # Does one VCO (800..1600 MHz, 100 MHz in, integer multiplier) give every cpu_clk output with an integer divider
+    # (0.1 %)? (The block design's FREQ_HZ shows the wizard's result only after validation, so it is worked out here.)
+    set fb_freqs [list 200 $::AXI_CLK_MHZ $::FRMBUF_CLK_MHZ]
+    if {$isp_split && !$isp_on_fb} { lappend fb_freqs $::ISP_CLK_MHZ }
+    # isp_on_fb: always the own MMCM. cpu_clk could make 200 and 333.333 MHz from one VCO (1000 MHz), but its outputs
+    # are synchronous to each other (200 against 333.333: edges 1 ns apart), and the VCU block takes its 333.333 /
+    # 33.333 / 100 MHz from fb_clk: the ISP pipelines, HPC0 and the VCU side stay one clock, asynchronous to the AXI
+    # clock, as the writer clock was with ISP_CLK_MHZ 400.
+    set fb_own 1
+    for {set m 8} {$m <= 16 && $fb_own && !$isp_on_fb} {incr m} {
+        set ok 1
+        foreach f $fb_freqs {
+            set d [expr {round(100.0 * $m / $f)}]
+            if {$d < 1 || abs(100.0 * $m / $d - $f) > 0.001 * $f} { set ok 0 }
+        }
+        if {$ok} { set fb_own 0 }
+    }
+    if {$fb_own} {
+        # cpu_clk's VCO (shared with the D-PHY, AXI and ISP clocks) has no divider for it (333.333 MHz next to 400 and
+        # 200 gives 320): an MMCM of its own on pl_clk0 (fb_clk, VCO 1000 MHz for 333.333). The writer clock domain
+        # crosses asynchronously everywhere (isp_cdc / fb_cdc, the interconnects' converters, d9isp_top MEM_ASYNC).
+        set_property -dict [list CONFIG.NUM_OUT_CLKS [expr {$fb_out - 1}] CONFIG.CLKOUT${fb_out}_USED {false}] [get_bd_cells cpu_clk]
+        create_bd_cell -type ip -vlnv xilinx.com:ip:clk_wiz:6.0 fb_clk
+        set_property -dict [list CONFIG.USE_LOCKED {true} CONFIG.USE_RESET {false} CONFIG.NUM_OUT_CLKS {1} \
+            CONFIG.CLKOUT1_USED {true} CONFIG.CLKOUT1_REQUESTED_OUT_FREQ $::FRMBUF_CLK_MHZ] [get_bd_cells fb_clk]
+        connect_bd_net [get_bd_pins cpu/pl_clk0] [get_bd_pins fb_clk/clk_in1]
+        set clk_fb [get_bd_pins fb_clk/clk_out1]
+        puts stdout "FRAME BUFFER WRITER CLOCK: [expr {$isp_on_fb ? "ISP clock = writer clock" : "no cpu_clk VCO for {$fb_freqs} MHz"}]: own MMCM fb_clk"
+    } else {
+        set clk_fb [get_bd_pins cpu_clk/clk_out$fb_out]
+    }
+    create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:5.0 fb_reset
+    connect_bd_net $clk_fb [get_bd_pins fb_reset/slowest_sync_clk]
+    connect_bd_net [get_bd_pins cpu/pl_resetn0] [get_bd_pins fb_reset/ext_reset_in]
+    if {$fb_own} { connect_bd_net [get_bd_pins fb_clk/locked] [get_bd_pins fb_reset/dcm_locked] }
+    set rst_fb_ic [get_bd_pins fb_reset/interconnect_aresetn]
+    set rst_fb [get_bd_pins fb_reset/peripheral_aresetn]
+}
+
+# the stream of the last ISP core goes straight into the writer (isp_on_fb, set in the ISP block)
+set fb_direct 0
+if {$isp_split} {
+    # Off 2026-12-22 (isp_on_fb; the clk_out3 setting moved above the writer clock's first half):
+    #set_property -dict [list CONFIG.NUM_OUT_CLKS 3 CONFIG.CLKOUT3_USED true CONFIG.CLKOUT3_REQUESTED_OUT_FREQ $::ISP_CLK_MHZ] [get_bd_cells cpu_clk]
+    #create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:5.0 isp_hs_reset
+    #connect_bd_net [get_bd_pins cpu_clk/clk_out3] [get_bd_pins isp_hs_reset/slowest_sync_clk]
+    #connect_bd_net [get_bd_pins cpu/pl_resetn0] [get_bd_pins isp_hs_reset/ext_reset_in]
+    if {$isp_on_fb} {
+        set clk_isp $clk_fb
+        set rst_isp $rst_fb
+        set rst_isp_ic $rst_fb_ic
+    } else {
+        create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:5.0 isp_hs_reset
+        connect_bd_net [get_bd_pins cpu_clk/clk_out3] [get_bd_pins isp_hs_reset/slowest_sync_clk]
+        connect_bd_net [get_bd_pins cpu/pl_resetn0] [get_bd_pins isp_hs_reset/ext_reset_in]
+        set clk_isp [get_bd_pins cpu_clk/clk_out3]
+        set rst_isp [get_bd_pins isp_hs_reset/peripheral_aresetn]
+        set rst_isp_ic [get_bd_pins isp_hs_reset/interconnect_aresetn]
+    }
 
     # cells of the ISP clock domain (stream order) and the stream output of the last one
     set fast {}
@@ -1421,11 +1563,13 @@ if {$isp_split} {
             set drivers [get_bd_pins -quiet -of_objects $net -filter {DIR == O}]
             if {$clk_axi in $drivers} {
                 disconnect_bd_net $net $pin
-                connect_bd_net [get_bd_pins cpu_clk/clk_out3] $pin
+                # Off 2026-12-22 (isp_on_fb): connect_bd_net [get_bd_pins cpu_clk/clk_out3] $pin
+                connect_bd_net $clk_isp $pin
                 lappend isp_moved [string trimleft $pin /]
             } elseif {$rst_axi in $drivers} {
                 disconnect_bd_net $net $pin
-                connect_bd_net [get_bd_pins isp_hs_reset/peripheral_aresetn] $pin
+                # Off 2026-12-22 (isp_on_fb): connect_bd_net [get_bd_pins isp_hs_reset/peripheral_aresetn] $pin
+                connect_bd_net $rst_isp $pin
             }
         }
         # AXI-Lite port of this cell: its interconnect master port stays on the AXI clock, an AXI clock converter
@@ -1444,8 +1588,10 @@ if {$isp_split} {
                 connect_bd_intf_net [get_bd_intf_pins $cc/M_AXI] [get_bd_intf_pins $ip]
                 connect_bd_net $clk_axi [get_bd_pins $cc/s_axi_aclk]
                 connect_bd_net [get_bd_pins isp_reset/interconnect_aresetn] [get_bd_pins $cc/s_axi_aresetn]
-                connect_bd_net [get_bd_pins cpu_clk/clk_out3] [get_bd_pins $cc/m_axi_aclk]
-                connect_bd_net [get_bd_pins isp_hs_reset/interconnect_aresetn] [get_bd_pins $cc/m_axi_aresetn]
+                # Off 2026-12-22 (isp_on_fb): connect_bd_net [get_bd_pins cpu_clk/clk_out3] [get_bd_pins $cc/m_axi_aclk]
+                # Off 2026-12-22 (isp_on_fb): connect_bd_net [get_bd_pins isp_hs_reset/interconnect_aresetn] [get_bd_pins $cc/m_axi_aresetn]
+                connect_bd_net $clk_isp [get_bd_pins $cc/m_axi_aclk]
+                connect_bd_net $rst_isp_ic [get_bd_pins $cc/m_axi_aresetn]
                 lappend isp_extra_cells [get_bd_cells $cc]
                 lappend isp_moved "$cc ($ic/${m}_AXI)"
                 break
@@ -1455,18 +1601,33 @@ if {$isp_split} {
     # stream back to the AXI clock
     set net [get_bd_intf_nets -of_objects [get_bd_intf_pins $cross_from]]
     set cross_to [lsearch -inline -not -exact [get_bd_intf_pins -of_objects $net] /$cross_from]
-    delete_bd_objs $net
-    create_bd_cell -type ip -vlnv xilinx.com:ip:axis_clock_converter:1.1 isp_cdc
-    connect_bd_intf_net [get_bd_intf_pins $cross_from] [get_bd_intf_pins isp_cdc/S_AXIS]
-    connect_bd_intf_net [get_bd_intf_pins isp_cdc/M_AXIS] $cross_to
-    connect_bd_net [get_bd_pins cpu_clk/clk_out3] [get_bd_pins isp_cdc/s_axis_aclk]
-    connect_bd_net [get_bd_pins isp_hs_reset/peripheral_aresetn] [get_bd_pins isp_cdc/s_axis_aresetn]
-    connect_bd_net $clk_axi [get_bd_pins isp_cdc/m_axis_aclk]
-    connect_bd_net $rst_axi [get_bd_pins isp_cdc/m_axis_aresetn]
-    puts stdout "ISP CLOCK $::ISP_CLK_MHZ MHz: [join [lsort $isp_moved] {, }]; back to $::AXI_CLK_MHZ MHz after $cross_from"
-    lappend isp_extra_cells [get_bd_cells isp_hs_reset] [get_bd_cells isp_cdc]
+    # Off 2026-12-22 (isp_on_fb): the lines from "delete_bd_objs $net" to the isp_cdc reset connections ran always, with
+    # cpu_clk/clk_out3 and isp_hs_reset/peripheral_aresetn on the isp_cdc slave side
+    if {$isp_on_fb && [string match /v_frmbuf_wr_0/* $cross_to]} {
+        # ISP clock = writer clock and the last ISP core feeds the writer: no crossing at all
+        set fb_direct 1
+        puts stdout "ISP CLOCK $::ISP_CLK_MHZ MHz = writer clock: [join [lsort $isp_moved] {, }]; $cross_from feeds the writer directly"
+    } else {
+        delete_bd_objs $net
+        create_bd_cell -type ip -vlnv xilinx.com:ip:axis_clock_converter:1.1 isp_cdc
+        connect_bd_intf_net [get_bd_intf_pins $cross_from] [get_bd_intf_pins isp_cdc/S_AXIS]
+        connect_bd_intf_net [get_bd_intf_pins isp_cdc/M_AXIS] $cross_to
+        connect_bd_net $clk_isp [get_bd_pins isp_cdc/s_axis_aclk]
+        connect_bd_net $rst_isp [get_bd_pins isp_cdc/s_axis_aresetn]
+        connect_bd_net $clk_axi [get_bd_pins isp_cdc/m_axis_aclk]
+        connect_bd_net $rst_axi [get_bd_pins isp_cdc/m_axis_aresetn]
+        puts stdout "ISP CLOCK $::ISP_CLK_MHZ MHz: [join [lsort $isp_moved] {, }]; back to $::AXI_CLK_MHZ MHz after $cross_from"
+        lappend isp_extra_cells [get_bd_cells isp_cdc]
+    }
+    # Off 2026-12-22 (isp_on_fb): lappend isp_extra_cells [get_bd_cells isp_hs_reset] [get_bd_cells isp_cdc]
     # video reset of the IAS1 CSI-2 receiver (DUAL section): synchronous to the ISP clock
-    set isp_video_rst ISP/isp_hs_reset/peripheral_aresetn
+    # Off 2026-12-22 (isp_on_fb): set isp_video_rst ISP/isp_hs_reset/peripheral_aresetn
+    if {$isp_on_fb} {
+        set isp_video_rst ISP/fb_reset/peripheral_aresetn
+    } else {
+        lappend isp_extra_cells [get_bd_cells isp_hs_reset]
+        set isp_video_rst ISP/isp_hs_reset/peripheral_aresetn
+    }
     regenerate_bd_layout
     save_bd_design
 }
@@ -1477,44 +1638,11 @@ if {$isp_split} {
 # the clocks). The IAS0 writer stays on the AXI clock (fb_interconnect S01 crosses it); the writer's own reset
 # stays on its GPIO (xlslice_1). The stream into the writer crosses in isp_cdc when that feeds it (ISP clock ->
 # writer clock), else in a clock converter of its own (fb_cdc, AXI clock -> writer clock).
+#
+# 2026-12-22: this is the second half; the clock (clk_fb: fb_clk or a cpu_clk output) and fb_reset are made in the
+# first half, above the ISP clock block. With isp_on_fb and the last ISP core feeding the writer (fb_direct) the
+# stream needs no crossing. PIPE_CLK fb: the RPi pipeline and IAS0 move to the writer clock too (below).
 if {$fb_split} {
-    set fb_out [expr {$isp_split ? 4 : 3}]
-    set_property -dict [list CONFIG.NUM_OUT_CLKS $fb_out CONFIG.CLKOUT${fb_out}_USED {true} \
-        CONFIG.CLKOUT${fb_out}_REQUESTED_OUT_FREQ $::FRMBUF_CLK_MHZ] [get_bd_cells cpu_clk]
-    # Does one VCO (800..1600 MHz, 100 MHz in, integer multiplier) give every cpu_clk output with an integer divider
-    # (0.1 %)? (The block design's FREQ_HZ shows the wizard's result only after validation, so it is worked out here.)
-    set fb_freqs [list 200 $::AXI_CLK_MHZ $::FRMBUF_CLK_MHZ]
-    if {$isp_split} { lappend fb_freqs $::ISP_CLK_MHZ }
-    set fb_own 1
-    for {set m 8} {$m <= 16 && $fb_own} {incr m} {
-        set ok 1
-        foreach f $fb_freqs {
-            set d [expr {round(100.0 * $m / $f)}]
-            if {$d < 1 || abs(100.0 * $m / $d - $f) > 0.001 * $f} { set ok 0 }
-        }
-        if {$ok} { set fb_own 0 }
-    }
-    if {$fb_own} {
-        # cpu_clk's VCO (shared with the D-PHY, AXI and ISP clocks) has no divider for it (333.333 MHz next to 400 and
-        # 200 gives 320): an MMCM of its own on pl_clk0 (fb_clk, VCO 1000 MHz for 333.333). The writer clock domain
-        # crosses asynchronously everywhere (isp_cdc / fb_cdc, the interconnects' converters, d9isp_top MEM_ASYNC).
-        set_property -dict [list CONFIG.NUM_OUT_CLKS [expr {$fb_out - 1}] CONFIG.CLKOUT${fb_out}_USED {false}] [get_bd_cells cpu_clk]
-        create_bd_cell -type ip -vlnv xilinx.com:ip:clk_wiz:6.0 fb_clk
-        set_property -dict [list CONFIG.USE_LOCKED {true} CONFIG.USE_RESET {false} CONFIG.NUM_OUT_CLKS {1} \
-            CONFIG.CLKOUT1_USED {true} CONFIG.CLKOUT1_REQUESTED_OUT_FREQ $::FRMBUF_CLK_MHZ] [get_bd_cells fb_clk]
-        connect_bd_net [get_bd_pins cpu/pl_clk0] [get_bd_pins fb_clk/clk_in1]
-        set clk_fb [get_bd_pins fb_clk/clk_out1]
-        puts stdout "FRAME BUFFER WRITER CLOCK: no cpu_clk VCO for {$fb_freqs} MHz: own MMCM fb_clk"
-    } else {
-        set clk_fb [get_bd_pins cpu_clk/clk_out$fb_out]
-    }
-    create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:5.0 fb_reset
-    connect_bd_net $clk_fb [get_bd_pins fb_reset/slowest_sync_clk]
-    connect_bd_net [get_bd_pins cpu/pl_resetn0] [get_bd_pins fb_reset/ext_reset_in]
-    if {$fb_own} { connect_bd_net [get_bd_pins fb_clk/locked] [get_bd_pins fb_reset/dcm_locked] }
-    set rst_fb_ic [get_bd_pins fb_reset/interconnect_aresetn]
-    set rst_fb [get_bd_pins fb_reset/peripheral_aresetn]
-
     set fb_moves [list v_frmbuf_wr_0/ap_clk $clk_fb cpu/saxihpc0_fpd_aclk $clk_fb \
         fb_interconnect/ACLK $clk_fb fb_interconnect/S00_ACLK $clk_fb fb_interconnect/M00_ACLK $clk_fb \
         fb_interconnect/ARESETN $rst_fb_ic fb_interconnect/S00_ARESETN $rst_fb_ic fb_interconnect/M00_ARESETN $rst_fb_ic]
@@ -1530,6 +1658,8 @@ if {$fb_split} {
     set fb_src [lsearch -inline -not -exact [get_bd_intf_pins -of_objects $fb_net] $fb_in]
     if {$fb_src eq "/isp_cdc/M_AXIS"} {
         lappend fb_moves isp_cdc/m_axis_aclk $clk_fb isp_cdc/m_axis_aresetn $rst_fb
+    } elseif {$fb_direct} {
+        # ISP clock = writer clock: $fb_src is the last ISP core, already on clk_fb
     } else {
         delete_bd_objs $fb_net
         create_bd_cell -type ip -vlnv xilinx.com:ip:axis_clock_converter:1.1 fb_cdc
@@ -1549,9 +1679,61 @@ if {$fb_split} {
         connect_bd_net $src $pin
         if {[string match -nocase *clk* $p]} { lappend fb_moved $p }
     }
+    # (2026-12-22, fb_direct: the text in brackets had two cases, isp_cdc or fb_cdc)
     puts stdout "FRAME BUFFER WRITER CLOCK $::FRMBUF_CLK_MHZ MHz ([string trimleft $clk_fb /]): [join [lsort $fb_moved] {, }]\
-        ([expr {$fb_src eq "/isp_cdc/M_AXIS" ? "isp_cdc" : "fb_cdc after $fb_src"}])"
+        ([expr {$fb_src eq "/isp_cdc/M_AXIS" ? "isp_cdc" : $fb_direct ? "no crossing after $fb_src" : "fb_cdc after $fb_src"}])"
     lappend isp_extra_cells [get_bd_cells fb_reset]
+
+    # PIPE_CLK fb (2026-12-22): the other pipelines on the writer clock, each with its fb_interconnect slave port
+    # (same clock as the crossbar: no AXI clock converter in that coupler).
+    #   RPi (rpi_on_fb): the pipeline becomes one d9isp_top in the D9ISP_TOP section, which takes isp_clk from the
+    #     receiver hierarchy's video_aclk and mem_clk from the writer's ap_clk: those two pins move here (the single
+    #     cores in between go there; d9isp_top gets ISP_ASYNC / MEM_LITE_ASYNC 1 and fb_reset).
+    #   IAS0 (ias0_on_fb): the receiver's video side (clock and reset), the scaler if there is one, the writer; the
+    #     vpss_interconnect ports of the scaler and the writer go with them (the interconnect crosses the clocks;
+    #     with IAS0_REG lpd the writer's port moves to vcu_lite_ic in the KV260_PLC block). The writer's reset stays
+    #     on its GPIO. (SCALER0 own on the writer clock is not built yet: Kria-TRIPLE-CAM_plc5p_333 has SCALER0 none.)
+    set pipe_moves {}
+    set pipe_fbw {}
+    if {$rpi_on_fb} {
+        lappend pipe_moves mipi_csi2_rx_subsyst_2/video_aclk $clk_fb v_frmbuf_wr_rpi/ap_clk $clk_fb
+        lappend pipe_fbw v_frmbuf_wr_rpi
+    }
+    if {$ias0_on_fb} {
+        lappend pipe_moves mipi_csi2_rx_subsyst_1/video_aclk $clk_fb mipi_csi2_rx_subsyst_1/video_aresetn $rst_fb \
+            v_frmbuf_wr_ias0/ap_clk $clk_fb
+        lappend pipe_fbw v_frmbuf_wr_ias0
+        set pipe_lite {v_frmbuf_wr_ias0/s_axi_CTRL}
+        if {!$no_scaler0} {
+            lappend pipe_moves v_proc_ss_ias0/aclk_axis $clk_fb v_proc_ss_ias0/aclk_ctrl $clk_fb
+            lappend pipe_lite v_proc_ss_ias0/s_axi_ctrl
+        }
+        foreach ip $pipe_lite {
+            foreach peer [get_bd_intf_pins -quiet -of_objects [get_bd_intf_nets -of_objects [get_bd_intf_pins $ip]]] {
+                if {[regexp {^/vpss_interconnect/(M\d\d)_AXI$} $peer -> m]} {
+                    lappend pipe_moves vpss_interconnect/${m}_ACLK $clk_fb vpss_interconnect/${m}_ARESETN $rst_fb_ic
+                }
+            }
+        }
+    }
+    foreach w $pipe_fbw {
+        foreach peer [get_bd_intf_pins -quiet -of_objects [get_bd_intf_nets -of_objects [get_bd_intf_pins $w/m_axi_mm_video]]] {
+            if {[regexp {^/fb_interconnect/(S\d\d)_AXI$} $peer -> s]} {
+                lappend pipe_moves fb_interconnect/${s}_ACLK $clk_fb fb_interconnect/${s}_ARESETN $rst_fb_ic
+            }
+        }
+    }
+    set pipe_moved {}
+    foreach {p src} $pipe_moves {
+        set pin [get_bd_pins $p]
+        set net [get_bd_nets -quiet -of_objects $pin]
+        if {[llength $net]} { disconnect_bd_net $net $pin }
+        connect_bd_net $src $pin
+        if {[string match -nocase *clk* $p]} { lappend pipe_moved $p }
+    }
+    if {[llength $pipe_moved]} {
+        puts stdout "PIPE CLOCK fb ([string trimleft $clk_fb /]): [join [lsort $pipe_moved] {, }]"
+    }
     regenerate_bd_layout
     save_bd_design
 }
@@ -1777,6 +1959,15 @@ if {$::KV260_PLC} {
     set_property CONFIG.M00_HAS_REGSLICE {1} [get_bd_cells fb_interconnect]
     connect_bd_intf_net [get_bd_intf_pins vcu_lite_ic/M01_AXI] [get_bd_intf_pins rgba2nv12/s_axi]
     connect_bd_intf_net [get_bd_intf_pins vcu_lite_ic/M02_AXI] [get_bd_intf_pins plc/s_axi]
+    # 2026-12-22 (IAS0_REG lpd): the IAS0 writer's register port on vcu_lite_ic M03. The writer runs on this bus's
+    # clock (PIPE_CLK fb), so nothing crosses. Its vpss_interconnect port is left open: the D9ISP_TOP section frees it
+    # (d9_compact_ic) and removes the interconnect when it was the last one.
+    if {$ias0_lpd} {
+        delete_bd_objs [get_bd_intf_nets -of_objects [get_bd_intf_pins v_frmbuf_wr_ias0/s_axi_CTRL]]
+        set_property CONFIG.NUM_MI {4} [get_bd_cells vcu_lite_ic]
+        connect_bd_intf_net [get_bd_intf_pins vcu_lite_ic/M03_AXI] [get_bd_intf_pins v_frmbuf_wr_ias0/s_axi_CTRL]
+        puts stdout "PLC: IAS0 writer registers -> vcu_lite_ic/M03_AXI (HPM0_LPD, 0x80120000)"
+    }
 
     # compositor pixel side: PS video reference clock in, DisplayPort live video out (the DPSUB only transmits)
     connect_bd_net [get_bd_pins cpu/dp_video_ref_clk] [get_bd_pins plc/pclk]
@@ -2303,7 +2494,8 @@ if {$top_ias1 || $top_rpi} {
 }
 if {$top_ias1} {
     # clocks: AXI (clk_out2), ISP (clk_out3 with isp_split), writer (FRMBUF_CLK_MHZ with fb_split)
-    set mem_ne_isp [expr {$fb_split || $isp_split}]
+    # Off 2026-12-22 (isp_on_fb: ISP clock = writer clock): set mem_ne_isp [expr {$fb_split || $isp_split}]
+    set mem_ne_isp [expr {($fb_split || $isp_split) && !$isp_on_fb}]
     set ias1_cfg [list CONFIG.PPC $::ISP_PPC CONFIG.LANES [expr {$::RAW_RPI ? 2 : 4}] CONFIG.OBPC $gam_obpc \
         CONFIG.MAX_COLS $::ISP_MAX_COLS CONFIG.URAM 1 CONFIG.CSI_AW 12 CONFIG.HAS_CSI2RX 1 CONFIG.HAS_DPC $::DPC \
         CONFIG.HAS_LSC $::LSC CONFIG.HAS_BNR $::BNR CONFIG.HAS_SHARP $::SHARP CONFIG.HAS_FRMBUF 1 \
@@ -2323,33 +2515,49 @@ if {$top_ias1} {
     foreach {k c} {dpc isp_dpc_0 lsc isp_lsc_0 bnr isp_bnr_0 sharp isp_sharp_0} {
         if {[llength [get_bd_cells -quiet ISP/$c]]} { dict set ias1_cells $k $c }
     }
-    set ias1_isp_rst [expr {$isp_split ? "ISP/isp_hs_reset/peripheral_aresetn" : "ISP/isp_reset/peripheral_aresetn"}]
+    # Off 2026-12-22 (isp_on_fb): set ias1_isp_rst [expr {$isp_split ? "ISP/isp_hs_reset/peripheral_aresetn" : "ISP/isp_reset/peripheral_aresetn"}]
+    set ias1_isp_rst [expr {$isp_on_fb ? "ISP/fb_reset/peripheral_aresetn" : $isp_split ?
+        "ISP/isp_hs_reset/peripheral_aresetn" : "ISP/isp_reset/peripheral_aresetn"}]
     set ias1_mem_rst [expr {$fb_split ? "ISP/fb_reset/peripheral_aresetn" : "ISP/isp_reset/peripheral_aresetn"}]
     d9isp_top_replace ISP ISP/mipi_csi2_rx_subsyst_0 $ias1_cells $ias1_cfg $ias1_isp_rst $ias1_mem_rst \
         [expr {$::RAW_RPI ? 2 : 4}]
 }
 if {$top_rpi} {
     # one clock: the AXI clock (2 ppc)
+    # 2026-12-22 (rpi_on_fb, PIPE_CLK fb): isp_clk = mem_clk = the writer clock (moved in "CLOCKS"), the register port
+    # stays on the AXI clock: ISP_ASYNC and MEM_LITE_ASYNC 1, MEM_ASYNC 0, resets from fb_reset
+    # Off 2026-12-22 (rpi_on_fb): the list had CONFIG.ISP_ASYNC 0 and CONFIG.MEM_LITE_ASYNC 0
     set rpi_cfg [list CONFIG.PPC 2 CONFIG.LANES 2 CONFIG.OBPC 10 CONFIG.MAX_COLS $::ISP_MAX_COLS CONFIG.URAM 1 \
         CONFIG.CSI_AW 12 CONFIG.HAS_CSI2RX 1 CONFIG.HAS_DPC $::DPC CONFIG.HAS_LSC $::LSC CONFIG.HAS_BNR $::BNR \
-        CONFIG.HAS_SHARP $::SHARP CONFIG.HAS_FRMBUF 1 CONFIG.HAS_RGBX10 1 CONFIG.ISP_ASYNC 0 CONFIG.MEM_ASYNC 0 \
-        CONFIG.MEM_LITE_ASYNC 0 CONFIG.BAYER_DEFAULT 0 CONFIG.AE_LINES_MAX_DEFAULT 3715 CONFIG.AE_LINES_DEFAULT 1000 \
+        CONFIG.HAS_SHARP $::SHARP CONFIG.HAS_FRMBUF 1 CONFIG.HAS_RGBX10 1 CONFIG.ISP_ASYNC $rpi_on_fb CONFIG.MEM_ASYNC 0 \
+        CONFIG.MEM_LITE_ASYNC $rpi_on_fb CONFIG.BAYER_DEFAULT 0 CONFIG.AE_LINES_MAX_DEFAULT 3715 CONFIG.AE_LINES_DEFAULT 1000 \
         CONFIG.AE_AGAIN_MAX_DEFAULT 0x4000 CONFIG.RTW 24 CONFIG.OTW 64]
+    set rpi_rst [expr {$rpi_on_fb ? "ISP/fb_reset/peripheral_aresetn" : "ISP/isp_reset/peripheral_aresetn"}]
     set rpi_cells [dict create awb isp_awb_rpi ae isp_ae_rpi dmsc v_demosaic_rpi ccm isp_ccm_rpi gamma v_gamma_lut_rpi \
         scaler v_proc_ss_rpi fb v_frmbuf_wr_rpi]
     foreach {k c} {dpc isp_dpc_rpi lsc isp_lsc_rpi bnr isp_bnr_rpi sharp isp_sharp_rpi} {
         if {[llength [get_bd_cells -quiet ISP2/$c]]} { dict set rpi_cells $k $c }
     }
-    d9isp_top_replace ISP2 ISP2/mipi_csi2_rx_subsyst_2 $rpi_cells $rpi_cfg ISP/isp_reset/peripheral_aresetn \
-        ISP/isp_reset/peripheral_aresetn 2
+    # Off 2026-12-22 (rpi_on_fb): both resets were ISP/isp_reset/peripheral_aresetn
+    d9isp_top_replace ISP2 ISP2/mipi_csi2_rx_subsyst_2 $rpi_cells $rpi_cfg $rpi_rst $rpi_rst 2
 }
-if {$top_ias1 || $top_rpi} {
+# Off 2026-12-22 (IAS0_REG lpd leaves a vpss_interconnect port open too): if {$top_ias1 || $top_rpi} ...
+if {$top_ias1 || $top_rpi || $ias0_lpd} {
     d9_prune_groups
     # interconnect ports of the cores that went (vpss_interconnect, isp_lite, and ps2pl's port of isp_lite)
     foreach ic {ISP/isp_lite ISP/vpss_interconnect} {
         if {[llength [get_bd_cells -quiet $ic]] && [d9_compact_ic $ic] == 0} {
             puts stdout "D9ISP_TOP: $ic has no master port left, removed"
             delete_bd_objs [get_bd_cells $ic]
+            # 2026-12-22: vpss_interconnect was all there is on HPM0_FPD: the PS port is switched off (left on, it
+            # would be an AXI master without a slave)
+            if {$ic eq "ISP/vpss_interconnect"} {
+                set hp [get_bd_pins -quiet cpu/maxihpm0_fpd_aclk]
+                set hn [get_bd_nets -quiet -of_objects $hp]
+                if {[llength $hn]} { disconnect_bd_net $hn $hp }
+                set_property CONFIG.PSU__USE__M_AXI_GP0 {0} [get_bd_cells cpu]
+                puts stdout "D9ISP_TOP: M_AXI_HPM0_FPD unused, switched off"
+            }
         }
     }
     d9_prune_groups
@@ -2434,12 +2642,18 @@ if { ($::CAMERA == "RPI-IMX219") || $::IAS_PIPE} {
         } else {
             assign_bd_address -offset 0xB0020000 -target_address_space /cpu/Data [get_bd_addr_segs ISP0/mipi_csi2_rx_subsyst_1/csirxss_s_axi/Reg] -force
         }
-        if {$own_frmbuf0} {
+        if {$ias0_lpd} {
+            # 2026-12-22 (IAS0_REG lpd): on vcu_lite_ic (HPM0_LPD), after rgba2nv12 0x80100000 and the compositor 0x80110000
+            assign_bd_address -offset 0x80120000 -range 64K -target_address_space /cpu/Data [get_bd_addr_segs ISP0/v_frmbuf_wr_ias0/s_axi_CTRL/reg0] -force
+        } elseif {$own_frmbuf0} {
             assign_bd_address -offset 0xA00A0000 -range 64K -target_address_space /cpu/Data [get_bd_addr_segs ISP0/v_frmbuf_wr_ias0/s_axi_CTRL/reg0] -force
         } else {
             assign_bd_address -offset 0xA00A0000 -target_address_space /cpu/Data [get_bd_addr_segs ISP0/v_frmbuf_wr_ias0/s_axi_CTRL/Reg] -force
         }
-        if {$own_scaler0} {
+        # Off 2026-12-22 (SCALER0 none): the chain started with "if {$own_scaler0}"
+        if {$no_scaler0} {
+            # no scaler: 0xA00C0000 is free
+        } elseif {$own_scaler0} {
             assign_bd_address -offset 0xA00C0000 -range 256K -target_address_space /cpu/Data [get_bd_addr_segs ISP0/v_proc_ss_ias0/s_axi_ctrl/reg0] -force
         } else {
             assign_bd_address -offset 0xA00C0000 -target_address_space /cpu/Data [get_bd_addr_segs ISP0/v_proc_ss_ias0/s_axi_ctrl/Reg] -force

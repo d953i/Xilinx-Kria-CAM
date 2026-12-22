@@ -48,6 +48,17 @@ resolution. Phase 2 does not touch the IAS0 pipeline (the AP1302 is its ISP).
   - 333.333 MHz (`FRMBUF_CLK_MHZ` default since 2026-12-17, the PS-PL port maximum, as the VCU designs use): the
     same writer path on its own MMCM `fb_clk` (cpu_clk has no VCO for 400 / 200 / 333.333). With `KV260_VCU 1` the
     VCU's AXI masters run on it too ([KV260_VCU.md](KV260_VCU.md)).
+  - **All three pipelines on the 333.333 MHz writer clock** (2026-12-22, user: "switch all isp to 333 clock"; the
+    defaults now): `ISP_CLK_MHZ` follows `FRMBUF_CLK_MHZ`, so IAS1 runs on `fb_clk` itself (no 400 MHz clock, no
+    stream crossing in front of the writer: d9isp_top `MEM_ASYNC` 0), and `PIPE_CLK fb` puts the RPi d9isp_top and
+    IAS0 (receiver video side, writer) there too, so their HPC0 ports need no AXI clock converter. The register
+    ports of the two d9isp_top stay at 200 MHz and cross inside (`ISP_ASYNC`, `MEM_LITE_ASYNC` 1). 2 pixels per
+    clock x 333.333 MHz = 667 Mpixel/s: 1.67x IAS1's 398 Mpixel/s peak (1.5x the link maximum 442), 4.1x the RPi,
+    3.0x IAS0. The thin case is upscaling the full 13 MP frame above the sensor size at 30 fps (4800x3600:
+    about 520 Mpixel/s out of the scaler), which the memory write path limits anyway (ISP_SCALER.md, Board
+    results). `ISP_CLK_MHZ 400` and `PIPE_CLK axi` give the 400 / 200 / 333 arrangement back. With `KV260_PLC` the
+    IAS0 writer's registers move to the 333.333 MHz register bus (`IAS0_REG lpd`: `vcu_lite_ic` M03, 0x80120000),
+    which leaves nothing on HPM0_FPD: `vpss_interconnect` goes and the PS port is switched off.
 - **Pixels per clock per pipeline, not 4 everywhere.** 4 pixels per clock doubles the datapath of every core (DSPs,
   LUTs, line buffer width; the AMD scaler about doubles), and three pipelines share one K26. Rule: pixels per clock
   x clock >= 1.5 x the pipeline's peak pixel rate. All cores support 1, 2 and 4.

@@ -19,6 +19,13 @@ decoder under AOSP 17.
 
 Without `FRMBUF_CLK_MHZ 333.333` the VCU gets its own MMCM `vcu_clk`.
 
+With `KV260_PLC` (display compositor and RGBA -> NV12 converter for Android) HPM0_LPD runs at 333.333 MHz into the
+SmartConnect `vcu_lite_ic`: M00 the VCU at 0x80000000 (through `vcu_cc`, a clock converter to its 100 MHz), M01
+rgba2nv12 0x80100000, M02 compositor 0x80110000, and since 2026-12-22 M03 the IAS0 frame buffer writer at
+0x80120000 (`IAS0_REG lpd`; it was at 0xA00A0000 on HPM0_FPD). The camera pipelines then run on `fb_clk` too
+(`ISP_CLK_MHZ` = `FRMBUF_CLK_MHZ`, `PIPE_CLK fb`, ISP_PLAN.md "Design decisions"), nothing is left on HPM0_FPD,
+and the PS port is off.
+
 Build `Kria-TRIPLE-CAM_vcu` (with `D9ISP_TOP {ias1 rpi}`): WNS +0.147 ns on the 333 MHz clock, WHS +0.010 ns.
 
 ## Linux (Ubuntu, linux-xlnx 6.18)
@@ -80,7 +87,7 @@ v4l2src device=/dev/video1 num-buffers=300 ! video/x-raw,format=NV12,width=1920,
 
 | What | Why |
 |---|---|
-| NV12 from the camera | the encoder takes NV12 only. The IAS0 scaler (`SCALER0 own`, `IN422`) writes YUV 4:2:0: its source pad set to `MEDIA_BUS_FMT_VYYUYY8_1X24` (0x2100, `v4l2-ctl --set-subdev-fmt`; media-ctl has no name for it), then the writer offers NV12. The d9ISP scalers of IAS1 and RPi output RGB / YUV 4:4:4 only, and GStreamer has no format for the writer's VU24 / XV32: RGB plus `videoconvert` on the CPU, about 4.7 fps at 1080p (the CPU reads the frames from uncached DMA memory) |
+| NV12 from the camera | the encoder takes NV12 only. The IAS0 scaler (`SCALER0 own`, `IN422`) writes YUV 4:2:0: its source pad set to `MEDIA_BUS_FMT_VYYUYY8_1X24` (0x2100, `v4l2-ctl --set-subdev-fmt`; media-ctl has no name for it), then the writer offers NV12. (With `SCALER0 none`, the default of `KV260_PLC` builds since 2026-12-22, there is no IAS0 scaler: the AP1302 scales, the writer takes the receiver's YUV 4:2:2 and writes NV12 from the chroma of the even lines; the video node then needs `aosp,dma-420-from-422`, a property of the Android kernel's xilinx-dma patch 0061, to offer NV12. A Linux build keeps `SCALER0 own`.) The d9ISP scalers of IAS1 and RPi output RGB / YUV 4:4:4 only, and GStreamer has no format for the writer's VU24 / XV32: RGB plus `videoconvert` on the CPU, about 4.7 fps at 1080p (the CPU reads the frames from uncached DMA memory) |
 | `framerate` in the caps | v4l2src reports no rate and GStreamer took 120/1; the encoder's rate control shares the bitrate over that rate |
 | `frame_level_rate_control_enable=1` | without it allegro-dvt encodes at constant QP 30 and ignores `video_bitrate` (0.6 Mbit/s whatever was asked) |
 | `h264timestamper` | the encoder's buffers reach mp4mux without PTS otherwise ("Buffer has no PTS") |

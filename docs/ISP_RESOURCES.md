@@ -57,7 +57,7 @@ without an underrun, CSI-2 error bit or failure.
   instead of a 2-entry output buffer; the W skid buffer already registers the ready.
 
 Looked at and left: scaler (tap selects over the ring of 8 lines and the FIR adder trees are what the filter is;
-moving the sums into the DSPs needs a delay line per tap, no gain), DPC (the sort already shares each comparison),
+moving the sums into the DSPs needs a delay line per tap, no gain; done after all in round 4 with paired taps), DPC (the sort already shares each comparison),
 register read-back multiplexers (about 1.1k LUT cells per raw pipeline over all blocks: possible with the
 configuration registers in distributed RAM, a change in every block), AE (3.0k, 40-bit control arithmetic on a
 sequential ALU already).
@@ -104,6 +104,47 @@ On the KV260 (AOSP17, bitstream `plc,2026-12-22,09:50`), the same tests before a
   plane, both VCU decoders, three cameras (26.5 / 60.1 / 30.0 fps), UI frame rates; soak of 10 minutes and 30
   start / stop cycles: 0 underruns, 0 AXI errors, 0 failed cycles. `report_cdc` as in the build before.
 - Not checked on the board: register read-back (the Android kernel has no /dev/mem; test bench only).
+
+## Size round 4 (2026-12-22): scaler filters in DSPs, IAS0 without the PL scaler, one 333 MHz clock
+
+`Kria-TRIPLE-CAM_plc5p_333` against `_plc5p_sz3`. Three changes in one build:
+
+- `d9isp_scaler_fir6` (ISP_SCALER.md): the six taps as three DSP pairs (pre-adder inputs, the pair's sum in the
+  DSP) and one 3-operand add, instead of six multipliers and an adder tree in LUTs. Bit-exact, latency 8 as before.
+  The scaler alone at 2 ppc: 5712 -> 3984 LUT, 8632 -> 6496 FF, 84 -> 96 DSP. (Round 2 had left this: "needs a
+  delay line per tap, no gain". With the taps paired the delays fall into the DSP input registers.)
+- `SCALER0 none` (the default with `KV260_PLC`): IAS0 has no PL scaler, the AP1302 scales and the writer takes the
+  receiver's YUV 4:2:2 (`IN422`, ISP_FRMBUF.md).
+- All three pipelines on the 333.333 MHz writer clock (ISP_PLAN.md, Design decisions): no 400 MHz clock, no
+  stream crossing in front of the IAS1 writer, no AXI clock converters on HPC0, the IAS0 writer's registers on
+  `vcu_lite_ic`; `vpss_interconnect` and HPM0_FPD are gone.
+
+| Module (synthesis) | LUT | FF | CARRY8 | DSP |
+|---|---|---|---|---|
+| d9isp IAS1 pipeline | 22625 -> 20820 | 30244 -> 27979 | 1289 -> 1012 | 148 -> 160 |
+| d9isp IMX519 pipeline | 22453 -> 20799 | 29738 -> 27915 | 1282 -> 1012 | 148 -> 160 |
+| d9isp_frmbuf_wr IAS0 (`IN422`) | 2506 -> 1735 | 2623 -> 1960 | 93 -> 63 | 0 |
+| IAS0 scaler, `vpss_interconnect`, two HPC0 clock converters | gone | | | 68 -> 0 |
+
+| Whole design, routed | `_sz3` | `_333` | |
+|---|---|---|---|
+| LUT | 70582 (60.3 %) | 59622 (50.9 %) | -10960 |
+| FF | 104256 | 88231 | -16025 |
+| CARRY8 | 3317 | 2370 | -947 |
+| CLB | 14070 (96.1 %) | 12875 (87.9 %) | -1195 |
+| BRAM tiles | 98.5 | 95.5 | -3 |
+| URAM | 43 | 38 | -5 |
+| DSP | 452 | 408 | -44 |
+
+Timing: WNS +0.022 ns on the 333.333 MHz clock (238142 endpoints, no extra uncertainty on this clock), +0.863 ns
+on the 200 MHz register clock, 333 -> 200 MHz crossings +0.948 ns, WHS +0.010 ns; 0 critical warnings. The
+cancelled intermediate build `_plc5p_sz4` (the first two changes, clocks as before) placed at 61329 LUT / 91239 FF:
+the clock change itself is 1.9k LUT and 3.2k FF, and no CLBs (the placer spreads).
+
+Sims (Verilator + cocotb): the old and the new filter side by side on random taps and coefficients (10 and 8 bit,
+2 M clocks) equal; scaler 58 tests, writer with `IN422` 14 of 14, d9isp_top in the new clock arrangement
+(`ISP_TOP_CFG=fb`) 4 of 4 at 2 and 4 ppc, and with the writer's register crossing taken out 3 of them fail.
+On the KV260: not installed yet (2026-12-22).
 
 ## IAS1 pipeline, placed and routed, 4 pixels per clock (2026-12-08)
 

@@ -17,7 +17,9 @@ receiver, the bypassed raw blocks, the demosaic, the identity CCM, the gamma LUT
 (an AXI4 slave model, XR30) or out of m_axis_video; every pixel is compared with the demosaic model (test_demosaic.py).
 
 ISP_TOP_CFG (run_sim.py sets the parameters): sync (one clock), async (AXI 200, ISP 400, memory 300 MHz, the three
-crossings), min (no receiver, DPC, LSC, BNR, sharpening, writer). ISP_PPC 2 or 4. sync and min run in run_sim.py's
+crossings), fb (AXI 200 MHz, ISP and memory on one 333 MHz clock: ISP_ASYNC and MEM_LITE_ASYNC 1, MEM_ASYNC 0, the
+block design since 2026-12-22; run_sim.py's wrapper tb_d9isp_top_fbclk ties mem_clk to isp_clk), min (no receiver,
+DPC, LSC, BNR, sharpening, writer). ISP_PPC 2 or 4. sync and min run in run_sim.py's
 one-clock wrapper (tb_d9isp_top_1clk), as three cocotb clocks with the same edges would race in Verilator.
 """
 import os
@@ -35,6 +37,7 @@ from test_csi2rx import GatedClock
 PPC = int(os.environ.get("ISP_PPC", "2"))
 CFG = os.environ.get("ISP_TOP_CFG", "async")
 FULL = CFG != "min"
+ASYNC = CFG in ("async", "fb")                      # the register port has a clock of its own
 BPC = 10
 PMAX = (1 << BPC) - 1
 OKAY, SLVERR, DECERR = 0, 2, 3
@@ -43,6 +46,8 @@ TO_LIMIT = 1 << (REG_TO_W + 3)                      # register port clocks an ac
 BCLK_PS = 7246
 if CFG == "async":
     AXI_PS, ISP_PS, MEM_PS = 5000, 2500, 3334
+elif CFG == "fb":
+    AXI_PS, ISP_PS, MEM_PS = 5000, 3000, 3000
 else:
     AXI_PS = ISP_PS = MEM_PS = 5000
 
@@ -95,8 +100,9 @@ class Top:
     def __init__(self, dut, seed=1, stall=0.2):
         self.dut, self.stall = dut, stall
         # one clock net outside async (run_sim.py's tb_d9isp_top_1clk wrapper)
-        self.isp_clk = dut.isp_clk if CFG == "async" else dut.s_axi_aclk
-        self.mem_clk = dut.mem_clk if CFG == "async" else dut.s_axi_aclk
+        # (fb: the tb_d9isp_top_fbclk wrapper has isp_clk, which is mem_clk too)
+        self.isp_clk = dut.isp_clk if ASYNC else dut.s_axi_aclk
+        self.mem_clk = dut.mem_clk if CFG == "async" else dut.isp_clk if CFG == "fb" else dut.s_axi_aclk
         self.rng = random.Random(seed)
         self.bclk = GatedClock(dut.rxbyteclkhs, BCLK_PS)
         self.dphy = {}
@@ -111,8 +117,9 @@ class Top:
         d = self.dut
         cocotb.start_soon(self.bclk.run())
         cocotb.start_soon(Clock(d.s_axi_aclk, AXI_PS, unit="ps").start())
-        if CFG == "async":
+        if ASYNC:
             cocotb.start_soon(Clock(self.isp_clk, ISP_PS, unit="ps").start())
+        if CFG == "async":
             cocotb.start_soon(Clock(self.mem_clk, MEM_PS, unit="ps").start())
         cocotb.start_soon(Clock(d.dphy_clk, 5000, unit="ps").start())
         for n in ("s_axi_awvalid", "s_axi_wvalid", "s_axi_arvalid", "s_axi_bready", "s_axi_rready",
@@ -463,7 +470,8 @@ async def regs(dut):
     assert cfg & 0xF == PPC and (cfg >> 8) & 0xF == 10
     assert bool(cfg >> 16 & 1) == FULL and bool(cfg >> 21 & 1) == FULL
     assert cfg >> 23 & 1, "HAS_SUB_OUT (4:2:2 / 4:2:0 out) not reported"
-    assert (cfg >> 24) & 7 == (7 if CFG == "async" else 0)
+    # [26] MEM_LITE_ASYNC, [25] MEM_ASYNC, [24] ISP_ASYNC
+    assert (cfg >> 24) & 7 == {"async": 7, "fb": 5}.get(CFG, 0)
     assert cfg >> 27 & 1, "limited range CSC_MATRIX 3 / 4 (2026-12-20) not reported"
     v, r = await t.rd(INFO + 0x10, resp=True)
     assert (v, r) == (0, OKAY), "register port timeouts set"
@@ -659,7 +667,7 @@ async def reg_timeout(dut):
         dut.dmsc_resetn.value = 1
 
     seen = {OKAY: 0, SLVERR: 0}
-    for off in range(24 if CFG == "async" else 12):
+    for off in range(24 if ASYNC else 12):
         for write in (True, False):
             await RisingEdge(dut.s_axi_aclk)
             p = cocotb.start_soon(pulse(off))
@@ -687,11 +695,11 @@ async def reg_timeout(dut):
         assert await t.rd(FB + 0x10) == 640
     to = await t.rd(INFO + 0x10)
     dut._log.info(f"register port timeouts {to:#x}")
-    assert to == (8 if FULL and CFG != "async" else 0), f"register port timeouts {to:#x}"
+    assert to == (8 if FULL and not ASYNC else 0), f"register port timeouts {to:#x}"
 
     # 4. async: an access waiting in the crossing (the demosaic in reset) cut by the ISP side's reset: answered by the
     # crossing at once, not after the pixel block decoder's timeout
-    if CFG == "async":
+    if ASYNC:
         dut.dmsc_resetn.value = 0
         await ClockCycles(t.isp_clk, 8)
         rd = cocotb.start_soon(t.rd(DMSC + 0x10, resp=True, limit=TO_LIMIT))

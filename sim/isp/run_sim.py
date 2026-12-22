@@ -33,9 +33,11 @@
                                                # RGB in, 4:2:2 / 4:2:0 out too (OUT422, the IAS1 / RPi scalers with
                                                # d9isp_top HAS_SUB_OUT; test_scaler_out422.py): ISP_PPC=2/4
     ISP_TOP=d9isp_frmbuf_wr python run_sim.py  # frame buffer writer (test_frmbuf.py): ISP_PPC=4 ISP_BPC=10 (IAS1),
-                                               # 2 / 8 (IAS0)
+                                               # 2 / 8 (IAS0); ISP_IN422=1: the 4:2:2-only writer (IAS0 without
+                                               # a scaler: 32-bit stream, TDEST 10)
     ISP_TOP=d9isp_top python run_sim.py        # the whole pipeline behind one register port (test_top.py):
-                                               # ISP_TOP_CFG=async (3 clocks, default), sync (1 clock), min (no
+                                               # ISP_TOP_CFG=async (3 clocks, default), fb (2 clocks: registers,
+                                               # ISP = writer), sync (1 clock), min (no
                                                # receiver / DPC / LSC / BNR / sharpening / writer); ISP_PPC=2/4
 
 Needs cocotb >= 2.0, numpy and Verilator >= 5.036 on PATH.
@@ -55,6 +57,9 @@ TESTS = {"tb_d9isp": "test_isp", "tb_d9isp_ccm": "test_ccm", "d9isp_csi2rx": "te
          "d9isp_frmbuf_wr": "test_frmbuf", "d9isp_dpc": "test_dpc", "d9isp_lsc": "test_lsc", "d9isp_bnr": "test_bnr",
          "d9isp_sharp": "test_sharp", "tb_raw_chain": "test_raw_chain", "d9isp_top": "test_top"}
 TOP_CFGS = {"async": {"ISP_ASYNC": 1, "MEM_ASYNC": 1, "MEM_LITE_ASYNC": 1},
+            # fb (2026-12-22): ISP and writer on one clock, the register port on another (the block design with
+            # ISP_CLK_MHZ = FRMBUF_CLK_MHZ / PIPE_CLK fb: registers 200 MHz, pipeline 333.333 MHz)
+            "fb": {"ISP_ASYNC": 1, "MEM_ASYNC": 0, "MEM_LITE_ASYNC": 1},
             "sync": {},
             "min": {"HAS_CSI2RX": 0, "HAS_DPC": 0, "HAS_LSC": 0, "HAS_BNR": 0, "HAS_SHARP": 0, "HAS_FRMBUF": 0}}
 
@@ -74,6 +79,20 @@ def one_clock_wrapper():
     inst = ", ".join(f".{p}({p})" for p in params if p not in ("RTW", "OTW"))
     return (f"{head});\nwire isp_clk = s_axi_aclk;\nwire mem_clk = s_axi_aclk;\n"
             f"d9isp_top #({inst}) u_top (.*);\nendmodule\n")
+
+
+def fb_clock_wrapper():
+    """d9isp_top with mem_clk tied to isp_clk (ISP_TOP_CFG fb: ISP and writer on one clock net, the register port on
+    its own), for the same reason as one_clock_wrapper: the wrapper has d9isp_top's ports but mem_clk."""
+    src = (RTL / "d9isp_top.v").read_text()
+    src = re.sub(r"//[^\n]*", "", src)
+    head = src[src.index("module d9isp_top"):src.index(");", src.index("input  wire"))]
+    params = re.findall(r"parameter\s+(\w+)\s*=", head)
+    head = re.sub(r"\(\*[^*]*\*\)", "", head)
+    head = re.sub(r"\n\s*input\s+wire\s+mem_clk,", "", head)
+    head = head.replace("module d9isp_top", "module tb_d9isp_top_fbclk", 1)
+    inst = ", ".join(f".{p}({p})" for p in params if p not in ("RTW", "OTW"))
+    return f"{head});\nwire mem_clk = isp_clk;\nd9isp_top #({inst}) u_top (.*);\nendmodule\n"
 
 
 def main():
@@ -98,7 +117,9 @@ def main():
         cfg = os.environ.get("ISP_TOP_CFG", "async")
         params.update({"MAX_COLS": 1024, "BAYER_DEFAULT": 1, **TOP_CFGS[cfg]})
         tag = f"{top}_ppc{ppc}_{cfg}"
-        if cfg != "async":
+        if cfg == "fb":
+            top = "tb_d9isp_top_fbclk"          # two clock nets: s_axi_aclk, and isp_clk also as mem_clk
+        elif cfg != "async":
             top = "tb_d9isp_top_1clk"           # one clock net: s_axi_aclk also as isp_clk and mem_clk
     elif top != "tb_d9isp":
         params["BPC"] = bpc
@@ -106,6 +127,10 @@ def main():
         if top == "d9isp_frmbuf_wr" and os.environ.get("ISP_ADDR_W"):    # writer address bits (default 49)
             params["ADDR_W"] = int(os.environ["ISP_ADDR_W"])
             tag += f"_aw{params['ADDR_W']}"
+        if top == "d9isp_frmbuf_wr" and os.environ.get("ISP_IN422", "0") == "1":
+            # the 4:2:2-only writer behind a CSI-2 receiver (IAS0 without a scaler, 2026-12-22)
+            params.update({"IN422": 1, "TDATA_W": ((2 * ppc * bpc + 7) // 8) * 8, "TDEST_W": 10})
+            tag += "_422"
     if top == "tb_d9isp_ccm" and os.environ.get("ISP_CCM_CAL", "0") == "1":
         # a calibrated set with offsets, processing on (create_project.tcl passes the IAS1 matrix the same way)
         params.update({"BYPASS_DEFAULT": 0, "M_DEFAULT": "144'h0B78F9FAFE8EFE73070BFE820024F97A0A63",
@@ -125,10 +150,10 @@ def main():
         tag += f"_s{params['S_TDATA_W']}"
     build_dir = HERE / f"sim_build_{tag}" if top != "tb_d9isp" else HERE / f"sim_build_ppc{ppc}"
     tb = HERE / f"{top}.v"
-    if top == "tb_d9isp_top_1clk":
+    if top in ("tb_d9isp_top_1clk", "tb_d9isp_top_fbclk"):
         build_dir.mkdir(exist_ok=True)
         tb = build_dir / f"{top}.sv"
-        tb.write_text(one_clock_wrapper())
+        tb.write_text(one_clock_wrapper() if top == "tb_d9isp_top_1clk" else fb_clock_wrapper())
     runner = get_runner("verilator")
     runner.build(
         sources=sorted(RTL.glob("*.v")) + ([tb] if tb.exists() else []),
@@ -144,14 +169,15 @@ def main():
         #                            TESTS.get(top, "test_top" if top == "tb_d9isp_top_1clk" else "test_isp")),
         test_module=os.environ.get("ISP_TEST_MODULE", "test_scaler422" if in422 else
                                    "test_scaler_out422" if out422 else
-                                   TESTS.get(top, "test_top" if top == "tb_d9isp_top_1clk" else "test_isp")),
+                                   TESTS.get(top, "test_top" if top.startswith("tb_d9isp_top_") else "test_isp")),
         test_dir=HERE,
         build_dir=build_dir,
         testcase=sys.argv[1:] or None,
         extra_env={"ISP_PPC": str(ppc), "ISP_BPC": str(bpc), "ISP_DT": hex(dt), "ISP_LANES": str(lanes),
                    "ISP_OBPC": str(obpc), "ISP_CHAIN": os.environ.get("ISP_CHAIN", "ias1"),
                    "ISP_TOP_CFG": os.environ.get("ISP_TOP_CFG", "async"),
-                   "ISP_CCM_CAL": os.environ.get("ISP_CCM_CAL", "0")},
+                   "ISP_CCM_CAL": os.environ.get("ISP_CCM_CAL", "0"),
+                   "ISP_IN422": os.environ.get("ISP_IN422", "0")},
         results_xml=str(build_dir / "results.xml"),
     )
 

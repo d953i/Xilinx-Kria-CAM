@@ -34,6 +34,17 @@ RGB8, BGR8, RGBX8, BGRX8, RGBX10, YUV8, YUVX8, YUYV8, UYVY8, NV16, NV12, YUV444P
     28, 18, 19, 42
 FORMATS = [RGB8, BGR8, RGBX8, BGRX8, RGBX10, YUV8, YUVX8, YUYV8, UYVY8, NV16, NV12, YUV444P]
 TWO_COMP = (YUYV8, UYVY8, NV16, NV12)
+# ISP_IN422=1 (2026-12-22): the 4:2:2-only writer (parameter IN422, TDATA_W = 2 * PPC * BPC bits). Every test runs
+# with a 4:2:2 format in place of its RGB / 4:4:4 one; in422_other_formats writes the real ids of those.
+IN422 = os.environ.get("ISP_IN422", "0") == "1"
+OTHER_IDS = (20, 29, 10, 27, 15, 21, 11, 42, 0, 63)
+if IN422:
+    TDW = ((2 * PPC * BPC + 7) // 8) * 8
+    RGB8 = BGR8 = YUV8 = NV12
+    RGBX8 = BGRX8 = YUVX8 = YUYV8
+    RGBX10 = UYVY8
+    YUV444P = NV16
+    FORMATS = [YUYV8, UYVY8, NV16, NV12]
 FILL = 0xA5
 MEM = 1 << 22
 
@@ -452,6 +463,31 @@ async def all_formats(dut):
             await run(b, fmt, w, h, rng, f"{w}x{h}")
 
 
+@cocotb.test(skip=not IN422)
+async def in422_other_formats(dut):
+    """IN422: a VIDEO_FORMAT that is none of its four is written as YUYV8 (one plane, 2 bytes per pixel, nothing in
+    the other planes' buffers) and reads back as written; NV12 after it takes the chroma of the even lines of a stream
+    whose odd lines carry other chroma (rand_img: every line random)"""
+    b = Bench(dut)
+    await b.start()
+    rng = np.random.default_rng(22)
+    w, h = 12 * PPC, 5
+    for fid in OTHER_IDS:
+        b.clear()
+        stride, addrs = layout(YUYV8, w, h)
+        img = rand_img(YUYV8, h, w, rng)
+        await b.program(fid, w, h, stride, addrs)
+        assert await b.rd(FMT) == fid, f"VIDEO_FORMAT {fid} reads back {await b.rd(FMT)}"
+        await b.send(frame_beats(YUYV8, img))
+        await b.wait_done()
+        b.check(YUYV8, img, stride, addrs, f"id {fid} as YUYV8")
+        for a in addrs[1:]:
+            assert all(x == FILL for x in b.mem[a:a + stride * h]), f"id {fid}: plane at {a:#x} written"
+    b.clear()
+    img = await run(b, NV12, w, 6, rng, "NV12 after")
+    assert not np.array_equal(img[1][0::2], img[1][1::2]), "even and odd chroma lines equal: nothing shown"
+
+
 @cocotb.test()
 async def partial_last_beat(dut):
     """widths that leave a partial last beat (1366 = 341.5 beats at PPC 4, 1365 odd), every 32- and 24-bit format"""
@@ -525,7 +561,7 @@ async def stream_irregular(dut):
     await b.wait_done()
     exp = planes_of(fmt, img2)[0]
     for y in range(h):
-        n = (nb // 2) * PPC * 4 if y == 2 else exp.shape[1]
+        n = (nb // 2) * PPC * bpp(fmt) if y == 2 else exp.shape[1]
         got = bytes(b.mem[addrs[0] + y * stride:addrs[0] + y * stride + n])
         assert got == exp[y][:n].tobytes(), f"line {y} (long / short lines)"
     # a frame cut short at line 3 by the next SOF, then a whole frame
@@ -600,8 +636,9 @@ async def early_sof_mid_line(dut):
     await b.program(fmt, w, 0, stride, addrs)
     await b.send(frame_beats(fmt, img))
     await b.wait_done()
-    assert bytes(b.mem[addrs[0]:addrs[0] + PPC * 4]) == planes_of(fmt, img)[0][0][:PPC * 4].tobytes()
-    assert all(v == FILL for v in b.mem[addrs[0] + PPC * 4:addrs[0] + 2 * stride]), "HEIGHT 0: more than a beat"
+    nb1 = PPC * bpp(fmt)                                    # bytes of one beat
+    assert bytes(b.mem[addrs[0]:addrs[0] + nb1]) == planes_of(fmt, img)[0][0][:nb1].tobytes()
+    assert all(v == FILL for v in b.mem[addrs[0] + nb1:addrs[0] + 2 * stride]), "HEIGHT 0: more than a beat"
     b.clear()
     await run(b, fmt, w, h, rng, "after HEIGHT 0")
 
@@ -624,7 +661,7 @@ async def flush_at_burst_issue(dut):
                        "planes reset by a flush under a burst issued in the clock of the flush write")
     fmt, w, h = RGBX8, 64 * PPC, 4
     stride, addrs = layout(fmt, w, h)
-    n1 = 16 * 16 // (4 * PPC)                               # beats of the first 16-word burst
+    n1 = 16 * 16 // (bpp(fmt) * PPC)                        # beats of the first 16-word burst
     for i in range(32):
         img = rand_img(fmt, h, w, rng)
         beats = frame_beats(fmt, img)
