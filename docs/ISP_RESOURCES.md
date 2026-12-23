@@ -107,7 +107,7 @@ On the KV260 (AOSP17, bitstream `plc,2026-12-22,09:50`), the same tests before a
 
 ## Size round 4 (2026-12-22): scaler filters in DSPs, IAS0 without the PL scaler, one 333 MHz clock
 
-`Kria-TRIPLE-CAM_plc5p_333` against `_plc5p_sz3`. Three changes in one build:
+`Kria-TRIPLE-CAM_plc5p_333b` against `_plc5p_sz3`. Three changes in one build:
 
 - `d9isp_scaler_fir6` (ISP_SCALER.md): the six taps as three DSP pairs (the second DSP of a pair adds its product
   to the first one's) and one 3-operand add in LUTs, instead of six multipliers and an adder tree in LUTs.
@@ -120,25 +120,25 @@ On the KV260 (AOSP17, bitstream `plc,2026-12-22,09:50`), the same tests before a
   stream crossing in front of the IAS1 writer, no AXI clock converters on HPC0, the IAS0 writer's registers on
   `vcu_lite_ic`; `vpss_interconnect` and HPM0_FPD are gone.
 
-| Module (synthesis) | LUT | FF | CARRY8 | DSP |
+| Module (synthesis, d9isp of `_plc5p_333`) | LUT | FF | CARRY8 | DSP |
 |---|---|---|---|---|
 | d9isp IAS1 pipeline | 22625 -> 20820 | 30244 -> 27979 | 1289 -> 1012 | 148 -> 160 |
 | d9isp IMX519 pipeline | 22453 -> 20799 | 29738 -> 27915 | 1282 -> 1012 | 148 -> 160 |
 | d9isp_frmbuf_wr IAS0 (`IN422`) | 2506 -> 1735 | 2623 -> 1960 | 93 -> 63 | 0 |
 | IAS0 scaler, `vpss_interconnect`, two HPC0 clock converters | gone | | | 68 -> 0 |
 
-| Whole design, routed | `_sz3` | `_333` | |
-|---|---|---|---|
-| LUT | 70582 (60.3 %) | 59622 (50.9 %) | -10960 |
-| FF | 104256 | 88231 | -16025 |
-| CARRY8 | 3317 | 2370 | -947 |
-| CLB | 14070 (96.1 %) | 12875 (87.9 %) | -1195 |
-| BRAM tiles | 98.5 | 95.5 | -3 |
-| URAM | 43 | 38 | -5 |
-| DSP | 452 | 408 | -44 |
+| Whole design, placed | `_sz3` | `_333` (wrong filters) | `_333b` | `_333b` - `_sz3` |
+|---|---|---|---|---|
+| LUT | 70458 (60.2 %) | 59422 (50.7 %) | 60136 (51.4 %) | -10322 |
+| FF | 103782 | 88013 | 90657 | -13125 |
+| CARRY8 | 3317 | 2370 | 2466 | -851 |
+| CLB | 14063 (96.1 %) | 12864 (87.9 %) | 13042 (89.1 %) | -1021 |
+| BRAM tiles | 98.5 | 95.5 | 95.5 | -3 |
+| URAM | 43 | 38 | 38 | -5 |
+| DSP | 452 | 408 | 384 | -68 |
 
-Timing: WNS +0.022 ns on the 333.333 MHz clock (238142 endpoints, no extra uncertainty on this clock), +0.863 ns
-on the 200 MHz register clock, 333 -> 200 MHz crossings +0.948 ns, WHS +0.010 ns; 0 critical warnings. The
+Timing of `_333b`: WNS +0.007 ns on the 333.333 MHz clock (no extra uncertainty on this clock), +0.729 ns on the
+200 MHz register clock, WHS +0.010 ns, no failing endpoint; 0 critical warnings (`_333`: +0.022 ns). The
 cancelled intermediate build `_plc5p_sz4` (the first two changes, clocks as before) placed at 61329 LUT / 91239 FF:
 the clock change itself is 1.9k LUT and 3.2k FF, and no CLBs (the placer spreads).
 
@@ -151,7 +151,18 @@ the whole picture was filtered with taps 2 and 3 one clock early. `use_dsp` stoo
 put the final add into a seventh DSP and lost the register of the middle pair. The RTL is right, so no RTL simulation
 showed it, and the frame rate tests do not look at pixels. Fix: `use_dsp` only on the products and pair sums, the final
 add kept in LUTs; `sim/isp/fir6_net.tcl` compares the synthesized filter with the RTL (fails on the old filter, passes
-on the new one at 10 and 8 bits). The numbers above are those of `_plc5p_333`; the corrected build is `_plc5p_333b`.
+on the new one at 10 and 8 bits).
+
+`_plc5p_333b` (corrected, 2026-12-22, kernel #37): all 24 filters in the netlist have 6 DSPs and their three sum
+registers. IMX519 test patterns with every block but the scaler bypassed: colour bars and noise at 1280x720 (RGB, NV12),
+1440x1080 and 1920x1080 are the same in every byte as on `_sz3`. At 3840x2160 `_333b` equals the scaler model within
+the rounding of the 8-bit reference frame (largest difference 1.5 of 255 over the whole noise frame; the old filter
+fault would differ in 97 % of the pixels), and `_sz3` does not: its RPi scaler had 2 ppc x 200 MHz = 400 Mpixel/s, 4K
+at 60 fps needs about 500, so it lost source lines (from line 46 of the frame on) while still delivering 60 frames/s.
+At 333 MHz it has 667 Mpixel/s. So before this build the RPi camera's 3840x2160 at 60 fps was not a right picture.
+No stale pixels at the right edge of either camera. Soak (10 min, three cameras + video playback): IAS1 17992 / RPi
+36037 / IAS0 17964 frames, 30.01 / 60.07 / 30.00 fps, 0 underruns, 0 AXI errors; 30 start/stop cycles, 0 failed. 13 MP
+IAS1 29.9 fps, stray-write check (memcanary) 0 events, rgba2nv12 22 of 22, all display modes and the VCU decoder pass.
 
 ## IAS1 pipeline, placed and routed, 4 pixels per clock (2026-12-08)
 

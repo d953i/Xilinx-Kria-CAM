@@ -1692,7 +1692,7 @@ if {$fb_split} {
     #   IAS0 (ias0_on_fb): the receiver's video side (clock and reset), the scaler if there is one, the writer; the
     #     vpss_interconnect ports of the scaler and the writer go with them (the interconnect crosses the clocks;
     #     with IAS0_REG lpd the writer's port moves to vcu_lite_ic in the KV260_PLC block). The writer's reset stays
-    #     on its GPIO. (SCALER0 own on the writer clock is not built yet: Kria-TRIPLE-CAM_plc5p_333 has SCALER0 none.)
+    #     on its GPIO. (SCALER0 own on the writer clock is not built yet: Kria-TRIPLE-CAM_plc5p_333b has SCALER0 none.)
     set pipe_moves {}
     set pipe_fbw {}
     if {$rpi_on_fb} {
