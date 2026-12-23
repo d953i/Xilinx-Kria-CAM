@@ -10,7 +10,7 @@ decoder under AOSP 17.
 | Part | Setting |
 |---|---|
 | VCU | `vcu:1.2`, encoder and decoder, `ENC_BUFFER_EN FALSE` (no encoder buffer: URAM stays with the ISP) |
-| Masters | encoder 0 / 1 -> S_AXI_HP0 / HP1, decoder 0 / 1 -> HP2 / HP3 (128 bit), MCU -> S_AXI_HPC1 (32 bit) |
+| Masters | encoder 0 / 1 -> S_AXI_HP0 / HP1, decoder 0 / 1 -> HP2 / HP3 (128 bit), MCU -> S_AXI_HPC1 (32 bit; with `KV260_PLC` to HPC0, see below) |
 | Register slices | two per master: `vcu_rs_*_v` next to the VCU (clock region X0Y0), `vcu_rs_*_p` next to the PS8 (X0Y1); pblocks in `constraints/kv260_vcu.xdc` |
 | Registers | 0x80000000, 1 MB, on M_AXI_HPM0_LPD (32 bit) through `vcu_lite_pc` (AXI4 -> AXI4-Lite) |
 | Clocks | `fb_clk` (MMCM on pl_clk0): 333.333 MHz masters (shared with the frame buffer writer), 33.333 MHz PLL reference, 100 MHz AXI-Lite and HPM0_LPD (one clock: no crossing on the register path) |
@@ -25,6 +25,14 @@ rgba2nv12 0x80100000, M02 compositor 0x80110000, and since 2026-12-22 M03 the IA
 0x80120000 (`IAS0_REG lpd`; it was at 0xA00A0000 on HPM0_FPD). The camera pipelines then run on `fb_clk` too
 (`ISP_CLK_MHZ` = `FRMBUF_CLK_MHZ`, `PIPE_CLK fb`, ISP_PLAN.md "Design decisions"), nothing is left on HPM0_FPD,
 and the PS port is off.
+
+The memory ports change with `KV260_PLC` too: the compositor has S_AXI_HPC1 to itself and rgba2nv12 has S_AXI_LPD, so
+the VCU's MCU port goes from its slice `vcu_rs_mcu_p` to one more slave port of `fb_interconnect` (S03 in
+`TRIPLE-CAM`), which widens it from 32 to 128 bit and shares S_AXI_HPC0 with the camera writers. It carries only
+firmware and code fetches. HPC1 is then 128 bit, so of the two 32-bit ports named under "Boot firmware" below only
+HPM0_LPD is left. The encoder and decoder ports (HP0 - HP3) stay as in the table.
+
+![KV260 PL design with KV260_VCU and KV260_PLC: blocks, clock domains and AXI ports](kv260_plc_block_diagram.png)
 
 Build `Kria-TRIPLE-CAM_vcu` (with `D9ISP_TOP {ias1 rpi}`): WNS +0.147 ns on the 333 MHz clock, WHS +0.010 ns.
 

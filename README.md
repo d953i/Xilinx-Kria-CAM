@@ -53,6 +53,11 @@ All three pipelines run on the 333.333 MHz frame buffer writer clock with 2 pixe
 Resources against the AMD cores: [docs/ISP_RESOURCES.md](docs/ISP_RESOURCES.md); modules of other open ISPs and
 what to add next: [docs/ISP_PLAN.md](docs/ISP_PLAN.md).
 
+Block diagram of the largest design, `TRIPLE-CAM` with the VCU and the display compositor (`KV260_VCU`, `KV260_PLC`;
+build `Kria-TRIPLE-CAM_plc5p_333b`): major blocks, clock domains and AXI ports.
+
+![KV260 PL design: blocks, clock domains and AXI ports](docs/kv260_plc_block_diagram.png)
+
 How to use (Vivado 2025.2):
   - Select camera by uncommenting appropriate define in create_project.tcl script
   - Create project by sourcesing create_project.tcl script in Vivado TCL console
