@@ -65,7 +65,8 @@ d9isp@b0400000 {
 
 `devicetree-kv260/triple-cam-d9isp.dtsi` turns `triple-cam-top.dts` / `triple-cam-top-vcu.dts` into
 `triple-cam-d9isp.dts` / `triple-cam-d9isp-vcu.dts` (IAS1 and RPi through d9isp, IAS0 unchanged on the AMD drivers);
-`configure_UbuntuBase.sh` picks them with `KV260_D9ISP=1`. The block set, pixels per clock, lanes and output bits
+`configure_UbuntuBase.sh` picks them with `KV260_D9ISP=1`. The `KV260_PLC` builds without an
+IAS0 scaler (`_plc5p_333b` and later) need `triple-cam-d9isp-plc.dts`, picked by the `_plc` in the project name. The block set, pixels per clock, lanes and output bits
 come from the `info` registers, not the device tree.
 
 ## Controls

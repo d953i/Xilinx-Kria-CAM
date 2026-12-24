@@ -212,4 +212,4 @@ that was too small.
   changes, also for the first stream after boot. A padded frame holds the same picture in the first 1920 bytes of
   each 3840-byte row of both planes, and the rest of each row stays untouched.
 - The d9isp driver (IAS1, IMX519) is not affected: one buffer, sized from the bytes per line for both planes. The
-  Ubuntu kernel on the SD card has the same AMD code and does not have the patch yet.
+  Ubuntu kernel (linux-xlnx 6.18) has the same fix as patch 0020 since 2026-12-24.
